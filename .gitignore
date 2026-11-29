@@ -1,0 +1,61 @@
+# C++ / CMake / MSVC 构建缓存与中间文件
+build/
+out/
+.vs/
+.vscode/
+.idea/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+*.obj
+*.lib
+*.exp
+*.ilk
+*.res
+*.pdb
+*.user
+*.suo
+*.cache
+
+# 交付包与发布产物
+__release_packages__/
+*.exe
+
+# 运行态数据、日志与锁文件
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+*.lock
+*.pid
+config.json
+
+# 与项目构建无关的测试文件、测试脚本与临时目录
+tests/
+test/
+*.Tests/
+*.Test/
+TestResults/
+test_*.py
+*_test.py
+test_*.ps1
+*_test.ps1
+*.tmp
+*.bak
+scratch/
+tmp/
+temp/
+
+# 与项目构建无关的草稿与过程文档
+docs/
+notes/
+*.draft.md
+TODO.md
+CHANGELOG.md
+NOTES.md
+
+# 操作系统缓存文件
+Thumbs.db
+Desktop.ini
+.DS_Store

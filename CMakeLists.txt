@@ -1,0 +1,75 @@
+cmake_minimum_required(VERSION 3.20)
+project(TrafficLens VERSION 1.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# 静态链接 MSVC CRT，确保单文件独立运行且无外部 VC++ 运行库依赖
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+set(SOURCES
+    src/main.cpp
+    src/storage/ConfigStore.cpp
+    src/storage/TrafficDatabase.cpp
+    src/probes/ProxyApiProbe.cpp
+    src/probes/EtwNetworkProbe.cpp
+    src/probes/WatchRuleMatcher.cpp
+    src/services/Localization.cpp
+    src/services/ProcessPathService.cpp
+    src/services/ProxyRuleGenerator.cpp
+    src/services/AutostartService.cpp
+    src/services/TelemetryCoordinator.cpp
+    src/services/TrayService.cpp
+    src/ui/MainWindow.cpp
+    src/ui/Dialogs.cpp
+    res/TrafficLens.rc
+)
+
+add_executable(TrafficLens WIN32 ${SOURCES})
+
+target_include_directories(TrafficLens PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/res
+)
+
+target_compile_definitions(TrafficLens PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    _WIN32_WINNT=0x0A00
+    NTDDI_VERSION=0x0A000000
+)
+
+if(MSVC)
+    target_compile_options(TrafficLens PRIVATE
+        /utf-8
+        /W4
+        /EHsc
+        $<$<CONFIG:Release>:/O2 /GL /Gy /Gw /DNDEBUG>
+    )
+    target_link_options(TrafficLens PRIVATE
+        /MANIFEST:NO
+        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /DEBUG:NONE>
+    )
+endif()
+
+target_link_libraries(TrafficLens PRIVATE
+    comctl32
+    comdlg32
+    shell32
+    shlwapi
+    ole32
+    uuid
+    advapi32
+    ws2_32
+    winhttp
+    uxtheme
+    dwmapi
+    psapi
+    gdiplus
+    winsqlite3
+)
