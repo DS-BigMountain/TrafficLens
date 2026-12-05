@@ -86,6 +86,8 @@ struct ThemePalette {
     static constexpr COLORREF RedPillFg     = RGB(185, 28, 28);   // #B91C1C
 
     static constexpr COLORREF Amber         = RGB(217, 119, 6);   // #D97706
+    static constexpr COLORREF AmberSoft     = RGB(254, 243, 199); // #FEF3C7
+    static constexpr COLORREF AmberFg       = RGB(180, 83, 9);    // #B45309
 };
 
 inline Gdiplus::Color ToGpColor(COLORREF c, BYTE alpha = 255) {
@@ -108,6 +110,7 @@ struct UiResources {
     HFONT fontTitle = nullptr;
     HFONT fontKpi = nullptr;
     HFONT fontKpiSm = nullptr;
+    HFONT fontKpiPct = nullptr;
     HFONT fontSmall = nullptr;
     HFONT fontHeader = nullptr;
     HFONT fontBadge = nullptr;
@@ -136,8 +139,9 @@ struct UiResources {
         fontSection  = mkFontHalfPt(21, FW_SEMIBOLD, L"Microsoft YaHei UI"); // 10.5pt Semibold
         fontBrand    = mkFontHalfPt(23, FW_BOLD,     L"Segoe UI");           // 11.5pt Bold
         fontTitle    = mkFontHalfPt(32, FW_SEMIBOLD, L"Microsoft YaHei UI"); // 16pt Semibold
-        fontKpi      = mkFontHalfPt(34, FW_BOLD,     L"Segoe UI");           // 17pt Bold tabular
+        fontKpi      = mkFontHalfPt(36, FW_BOLD,     L"Segoe UI");           // 18pt Bold tabular
         fontKpiSm    = mkFontHalfPt(22, FW_SEMIBOLD, L"Segoe UI");           // 11pt Semibold
+        fontKpiPct   = mkFontHalfPt(22, FW_BOLD,     L"Segoe UI");           // 11pt Bold percentage
         fontSmall    = mkFontHalfPt(17, FW_NORMAL,   L"Microsoft YaHei UI"); // 8.5pt
         fontHeader   = mkFontHalfPt(17, FW_SEMIBOLD, L"Microsoft YaHei UI"); // 8.5pt Semibold
         fontBadge    = mkFontHalfPt(15, FW_BOLD,     L"Segoe UI");           // 7.5pt Bold
@@ -163,6 +167,7 @@ struct UiResources {
         delObj(fontTitle);
         delObj(fontKpi);
         delObj(fontKpiSm);
+        delObj(fontKpiPct);
         delObj(fontSmall);
         delObj(fontHeader);
         delObj(fontBadge);

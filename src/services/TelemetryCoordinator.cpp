@@ -30,9 +30,7 @@ AppConfig TelemetryCoordinator::GetConfig() const {
 
 void TelemetryCoordinator::Start() {
     stopRequested_.store(false);
-    ProcessPathService::LoadPersistedPaths(database_.LoadProcessPaths());
     ApplyProbeMode();
-    RunAutoPruneIfNeeded(true);
     if (!flushThread_.joinable()) {
         flushThread_ = std::thread([this]() { FlushLoop(); });
     }
@@ -142,8 +140,12 @@ void TelemetryCoordinator::OnSnapshotAvailable(ProbeSnapshot snap) {
 }
 
 void TelemetryCoordinator::FlushLoop() {
+    // 将持久化路径加载与首次自动清理延后至后台线程执行，避免冷启动阻塞主窗口首帧显示
+    ProcessPathService::LoadPersistedPaths(database_.LoadProcessPaths());
+
+    bool startupPrunePending = (GetConfig().autoPruneDays > 0);
     while (!stopRequested_.load()) {
-        int sec = std::clamp(static_cast<int>(GetConfig().flushIntervalSeconds), 5, 120);
+        int sec = startupPrunePending ? 8 : std::clamp(static_cast<int>(GetConfig().flushIntervalSeconds), 5, 120);
         {
             std::unique_lock<std::mutex> lock(flushSleepMutex_);
             flushSleepCv_.wait_for(lock, std::chrono::seconds(sec), [this]() {
@@ -152,7 +154,8 @@ void TelemetryCoordinator::FlushLoop() {
         }
         if (stopRequested_.load()) break;
         FlushNow();
-        bool forcePrune = autoPruneRequested_.exchange(false);
+        bool forcePrune = autoPruneRequested_.exchange(false) || startupPrunePending;
+        startupPrunePending = false;
         RunAutoPruneIfNeeded(forcePrune);
     }
 }
@@ -181,7 +184,7 @@ void TelemetryCoordinator::RunAutoPruneIfNeeded(bool force) {
     }
     lastAutoPrune_ = now;
     std::string cutoff = OffsetDaysHourBucket(-days, false);
-    database_.DeleteBefore(cutoff);
+    database_.DeleteBefore(cutoff, false);
 }
 
 LiveSummary TelemetryCoordinator::GetLiveSummary(const std::string& scope) const {

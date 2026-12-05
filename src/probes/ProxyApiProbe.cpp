@@ -320,7 +320,7 @@ bool ProxyApiProbe::QueryTcpHttp(
     const std::string& path,
     std::string& outBody,
     std::string& outErr) {
-    HINTERNET hSession = WinHttpOpen(L"TrafficLens/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET hSession = WinHttpOpen(L"TrafficLens/1.1", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) {
         outErr = "WinHttpOpen 失败";
         return false;

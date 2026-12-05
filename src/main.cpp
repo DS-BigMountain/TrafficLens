@@ -26,9 +26,6 @@ void TrimProcessMemory() {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
-    // 降低后台采集进程 CPU 优先级，确保不干扰前台交互与全屏游戏
-    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-
     // 初始化 COM、Winsock 与 ComCtl32 v6
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     WSADATA wsaData{};
@@ -61,7 +58,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     // 仅默认运行态启用单实例互斥；指定独立 --data-dir 时允许隔离验证实例
     HANDLE hMutex = nullptr;
     if (dataDirOverride.empty()) {
-        for (int attempt = 0; attempt < (waitMutex ? 40 : 1); ++attempt) {
+        int maxAttempts = waitMutex ? 40 : 15;
+        for (int attempt = 0; attempt < maxAttempts; ++attempt) {
             hMutex = CreateMutexW(nullptr, TRUE, L"TrafficLens_SingleInstance_Mutex");
             if (hMutex && GetLastError() != ERROR_ALREADY_EXISTS) {
                 break;
@@ -70,9 +68,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 CloseHandle(hMutex);
                 hMutex = nullptr;
             }
-            if (waitMutex) {
-                Sleep(100);
+            // 若旧实例仍在正常驻留（托盘宿主窗口存在）且非提权重启等待，立即唤醒并退出
+            if (!waitMutex && FindWindowW(L"TrafficLensTrayHost", nullptr) != nullptr) {
+                break;
             }
+            // 旧实例正在退出清理阶段时短暂等待其释放互斥量
+            Sleep(100);
         }
         if (!hMutex) {
             // 优先唤醒已有运行实例的主窗口，仅在未找到托盘宿主窗口时弹提示
@@ -107,6 +108,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     bool explicitExit = false;
 
     auto ensureAndShowMainWindow = [&]() {
+        SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
         if (!mainWin) {
             mainWin = std::make_unique<MainWindow>(
                 hInst,
@@ -114,9 +116,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 uiState,
                 [&]() { return explicitExit; },
                 [&]() {
-                    // 窗口销毁收起至托盘后，释放对象并主动修剪工作集以保持极低后台内存
+                    // 窗口销毁收起至托盘后，释放对象、降低后台优先级并修剪工作集
                     coordinator.SetUiActive(false);
                     mainWin.reset();
+                    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
                     TrimProcessMemory();
                 },
                 [&]() {
@@ -143,13 +146,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     tray.Init();
 
     coordinator.SetUiActive(!startMinimized);
-    coordinator.Start();
-
     if (!startMinimized) {
         ensureAndShowMainWindow();
     } else {
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
         TrimProcessMemory();
     }
+    coordinator.Start();
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

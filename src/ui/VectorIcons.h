@@ -25,6 +25,7 @@ enum class VectorIconId {
     Layers,
     Activity,
     Search,
+    ChevronLeft,
     ChevronRight,
     ChevronDown,
     Plus,
@@ -35,7 +36,10 @@ enum class VectorIconId {
     Appearance,
     Shield,
     Close,
-    AppDefault
+    AppDefault,
+    Calendar,
+    Folder,
+    Check
 };
 
 inline void AddRoundRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
@@ -269,6 +273,15 @@ inline void DrawVectorIcon(
             g.DrawLine(&pen, scx + r * 0.72f, scy + r * 0.72f, x + size * 0.86f, y + size * 0.86f);
             break;
         }
+        case VectorIconId::ChevronLeft: {
+            Gdiplus::PointF pts[3] = {
+                { x + size * 0.64f, y + size * 0.22f },
+                { x + size * 0.34f, cy },
+                { x + size * 0.64f, y + size * 0.78f }
+            };
+            g.DrawLines(&pen, pts, 3);
+            break;
+        }
         case VectorIconId::ChevronRight: {
             Gdiplus::PointF pts[3] = {
                 { x + size * 0.36f, y + size * 0.22f },
@@ -367,6 +380,39 @@ inline void DrawVectorIcon(
             g.DrawLine(&pen, x + pad, y + size * 0.62f, x + size * 0.64f, y + size * 0.62f);
             break;
         }
+        case VectorIconId::Calendar: {
+            Gdiplus::GraphicsPath body;
+            AddRoundRectPath(body, x + size * 0.14f, y + size * 0.22f, size * 0.72f, size * 0.64f, size * 0.12f);
+            g.DrawPath(&pen, &body);
+            g.DrawLine(&pen, x + size * 0.14f, y + size * 0.42f, x + size * 0.86f, y + size * 0.42f);
+            g.DrawLine(&pen, x + size * 0.34f, y + size * 0.12f, x + size * 0.34f, y + size * 0.28f);
+            g.DrawLine(&pen, x + size * 0.66f, y + size * 0.12f, x + size * 0.66f, y + size * 0.28f);
+            break;
+        }
+        case VectorIconId::Folder: {
+            Gdiplus::GraphicsPath fp;
+            Gdiplus::PointF pts[6] = {
+                { x + size * 0.14f, y + size * 0.22f },
+                { x + size * 0.42f, y + size * 0.22f },
+                { x + size * 0.52f, y + size * 0.34f },
+                { x + size * 0.86f, y + size * 0.34f },
+                { x + size * 0.86f, y + size * 0.80f },
+                { x + size * 0.14f, y + size * 0.80f }
+            };
+            fp.AddLines(pts, 6);
+            fp.CloseFigure();
+            g.DrawPath(&pen, &fp);
+            break;
+        }
+        case VectorIconId::Check: {
+            Gdiplus::PointF pts[3] = {
+                { x + size * 0.20f, y + size * 0.52f },
+                { x + size * 0.42f, y + size * 0.74f },
+                { x + size * 0.80f, y + size * 0.28f }
+            };
+            g.DrawLines(&pen, pts, 3);
+            break;
+        }
         default: break;
     }
 }
@@ -393,6 +439,44 @@ inline void DrawFluentCheckboxAA(Gdiplus::Graphics& g, float x, float y, float s
         Gdiplus::Pen border(ToGpColor(ThemePalette::BorderStrong), 1.3f);
         g.DrawPath(&border, &box);
     }
+}
+
+inline void DrawFluentToggleAA(Gdiplus::Graphics& g, const RECT& rc, bool checked, bool hovered, UINT dpi) {
+    float sf = static_cast<float>(dpi) / 96.0f;
+    float w = static_cast<float>(rc.right - rc.left);
+    float h = static_cast<float>(rc.bottom - rc.top);
+    if (w < 16.0f || h < 10.0f) return;
+
+    float radius = h * 0.5f;
+    COLORREF trackFill = checked
+        ? (hovered ? ThemePalette::AccentDark : ThemePalette::Accent)
+        : (hovered ? ThemePalette::BorderStrong : ThemePalette::BgDockTrack);
+    COLORREF trackBorder = checked ? trackFill : ThemePalette::BorderStrong;
+    DrawRoundRectAA(g, rc, radius, ToGpColor(trackFill), ToGpColor(trackBorder), checked ? 0.0f : 1.0f);
+
+    float pad = 3.0f * sf;
+    float knobSz = std::max(6.0f, h - pad * 2.0f);
+    float kx = checked ? (static_cast<float>(rc.right) - pad - knobSz) : (static_cast<float>(rc.left) + pad);
+    float ky = static_cast<float>(rc.top) + (h - knobSz) * 0.5f;
+
+    Gdiplus::SolidBrush shBr(Gdiplus::Color(28, 15, 23, 42));
+    g.FillEllipse(&shBr, kx, ky + 1.0f * sf, knobSz, knobSz);
+    Gdiplus::SolidBrush knobBr(Gdiplus::Color(255, 255, 255, 255));
+    g.FillEllipse(&knobBr, kx, ky, knobSz, knobSz);
+}
+
+inline void DrawModernInputBoxAA(Gdiplus::Graphics& g, const RECT& rc, bool focused, bool disabled, UINT dpi) {
+    float sf = static_cast<float>(dpi) / 96.0f;
+    COLORREF fill = disabled ? ThemePalette::BgMuted : ThemePalette::BgSurface;
+    COLORREF border = disabled
+        ? ThemePalette::BorderSubtle
+        : (focused ? ThemePalette::Accent : ThemePalette::BorderStrong);
+    float bw = (focused && !disabled) ? 1.5f : 1.0f;
+    if (focused && !disabled) {
+        RECT halo{ rc.left - 1, rc.top - 1, rc.right + 1, rc.bottom + 1 };
+        DrawRoundRectAA(g, halo, 9.0f * sf, Gdiplus::Color(0, 0, 0, 0), ToGpColor(ThemePalette::Accent, 45), 2.0f);
+    }
+    DrawRoundRectAA(g, rc, 8.0f * sf, ToGpColor(fill), ToGpColor(border), bw);
 }
 
 inline void DrawSparklineChart(

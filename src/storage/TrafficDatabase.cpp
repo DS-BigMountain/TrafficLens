@@ -132,7 +132,7 @@ void TrafficDatabase::InitializeSchema() {
     const char* initSql = R"SQL(
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
-        PRAGMA cache_size=-1024;
+        PRAGMA cache_size=-4096;
         PRAGMA temp_store=MEMORY;
 
         CREATE TABLE IF NOT EXISTS traffic_hourly (
@@ -631,7 +631,7 @@ std::vector<DetailedFlowRow> TrafficDatabase::QueryDetailedFlows(
     return out;
 }
 
-int TrafficDatabase::DeleteBefore(const std::string& cutoffBucket) {
+int TrafficDatabase::DeleteBefore(const std::string& cutoffBucket, bool vacuum) {
     std::lock_guard<std::mutex> lock(dbMutex_);
     if (!db_) return 0;
 
@@ -671,7 +671,7 @@ int TrafficDatabase::DeleteBefore(const std::string& cutoffBucket) {
 
     sqlite3_exec(db_, ok ? "COMMIT;" : "ROLLBACK;", nullptr, nullptr, nullptr);
 
-    if (ok && deleted > 0) {
+    if (ok && deleted > 0 && vacuum) {
         sqlite3_exec(db_, "VACUUM;", nullptr, nullptr, nullptr);
     }
     return ok ? deleted : 0;

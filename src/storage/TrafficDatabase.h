@@ -49,7 +49,7 @@ public:
         const std::optional<std::string>& startBucket,
         const std::string& scope) const;
 
-    int DeleteBefore(const std::string& cutoffBucket);
+    int DeleteBefore(const std::string& cutoffBucket, bool vacuum = false);
     void ClearAllData();
     std::unordered_map<std::string, std::string> LoadProcessPaths() const;
     void SaveProcessPaths(const std::unordered_map<std::string, std::string>& paths);

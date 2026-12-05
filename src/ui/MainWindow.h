@@ -83,34 +83,16 @@ private:
         IDC_WATCH_EDIT_BTN = 1302,
         IDC_WATCH_DEL_BTN  = 1303,
 
-        IDC_SET_LANG_COMBO       = 1401,
-        IDC_SET_AUTOSTART_CHK    = 1402,
-        IDC_SET_MINTRAY_CHK      = 1403,
-        IDC_SET_PROBE_COMBO      = 1404,
         IDC_SET_ELEVATE_BTN      = 1405,
-        IDC_SET_PIPE_RADIO       = 1406,
-        IDC_SET_TCP_RADIO        = 1407,
         IDC_SET_HOST_EDIT        = 1408,
         IDC_SET_PORT_EDIT        = 1409,
         IDC_SET_SECRET_EDIT      = 1410,
         IDC_SET_TEST_BTN         = 1411,
-        IDC_SET_TEST_LABEL       = 1412,
-        IDC_SET_AUTOPRUNE_COMBO  = 1413,
         IDC_SET_MANUAL_DATE      = 1414,
         IDC_SET_MANUAL_PRUNE_BTN = 1415,
         IDC_SET_SAVE_BTN         = 1416,
         IDC_SET_OPEN_DIR_BTN     = 1417,
         IDC_SET_CLEAR_DB_BTN     = 1418,
-        IDC_SET_ADMIN_LABEL      = 1419,
-        IDC_SET_STATUS_LABEL     = 1420,
-
-        IDC_LBL_SET_LANG        = 1503,
-        IDC_LBL_SET_PROBE       = 1504,
-        IDC_LBL_SET_HOST        = 1505,
-        IDC_LBL_SET_PORT        = 1506,
-        IDC_LBL_SET_SECRET      = 1507,
-        IDC_LBL_SET_AUTOPRUNE   = 1508,
-        IDC_LBL_SET_MANUALPRUNE = 1509,
 
         // 右键菜单 & 限额菜单命令
         IDM_CTX_CLASH_DIRECT  = 3001,
@@ -132,7 +114,7 @@ private:
     // 自绘交互热区
     struct ClickRegion {
         RECT rect{};
-        int kind = 0; // 1=NavTab, 2=ScopeTile, 3=OvMode, 4=AuditDim, 5=RangeSeg, 6=OvLimitPill, 7=ProbeStatusPill, 8=ClearOvSearch, 9=ClearAuditSearch
+        int kind = 0; // 1=NavTab, 2=ScopeTile, 3=OvMode, 4=AuditDim, 5=RangeSeg, 6=OvLimitPill, 7=ProbeStatusPill, 8=ClearOvSearch, 9=ClearAuditSearch, 10=SetLang, 11=SetAutostart, 12=SetMinTray, 13=SetProbe, 14=SetEndpoint, 15=SetAutoPrune, 16=SetDateCal
         int index = 0;
         std::string tag;
     };
@@ -173,14 +155,25 @@ private:
     HWND btnWatchAdd_ = nullptr, btnWatchEdit_ = nullptr, btnWatchDel_ = nullptr;
     HWND lvWatchRules_ = nullptr, lvWatchDetail_ = nullptr;
 
-    HWND lblSetLang_ = nullptr, cmbSetLang_ = nullptr, chkAutostart_ = nullptr, chkMinTray_ = nullptr;
-    HWND lblSetProbe_ = nullptr, cmbSetProbe_ = nullptr, lblSetAdmin_ = nullptr, btnElevate_ = nullptr;
-    HWND radPipe_ = nullptr, radTcp_ = nullptr;
-    HWND lblSetHost_ = nullptr, edtSetHost_ = nullptr, lblSetPort_ = nullptr, edtSetPort_ = nullptr;
-    HWND lblSetSecret_ = nullptr, edtSetSecret_ = nullptr, btnTestConn_ = nullptr, lblTestResult_ = nullptr;
-    HWND lblSetAutoPrune_ = nullptr, cmbSetAutoPrune_ = nullptr;
-    HWND lblSetManualPrune_ = nullptr, dtpManualPrune_ = nullptr, btnManualPrune_ = nullptr;
-    HWND btnSaveSet_ = nullptr, btnOpenDir_ = nullptr, btnClearDb_ = nullptr, lblSetStatus_ = nullptr;
+    HWND btnElevate_ = nullptr;
+    HWND edtSetHost_ = nullptr, edtSetPort_ = nullptr, edtSetSecret_ = nullptr, btnTestConn_ = nullptr;
+    HWND edtSetManualDate_ = nullptr, btnManualPrune_ = nullptr;
+    HWND btnSaveSet_ = nullptr, btnOpenDir_ = nullptr, btnClearDb_ = nullptr;
+
+    // 设置页统一自绘控件状态
+    int setLangIdx_ = 0;         // 0=zh-CN, 1=en-US
+    bool setAutostart_ = false;
+    bool setMinTray_ = true;
+    int setProbeIdx_ = 0;        // 0=ProxyOnly, 1=EtwOnly, 2=Dual
+    bool setProxyTcp_ = false;   // false=AutoNamedPipe, true=ManualTcp
+    int setAutoPruneIdx_ = 0;    // 0..5 -> 0,7,30,90,180,365
+    SYSTEMTIME setManualDate_{};
+    std::wstring setTestResultText_;
+    int setTestResultState_ = 0; // 0=idle, 1=testing, 2=ok, 3=fail
+    std::wstring setStatusText_;
+    bool setStatusOk_ = false;
+    bool setDirty_ = false;
+    HWND focusedEdit_ = nullptr;
 
     // 布局几何缓存
     std::vector<ClickRegion> clickRegions_;
@@ -192,7 +185,11 @@ private:
     RECT rcLiveDownCard_{}, rcLiveUpCard_{};
     RECT rcAuditCard_{}, rcAuditDimDock_{}, rcAuditSearchBox_{}, rcAuditClearBtn_{};
     RECT rcWatchTopCard_{}, rcWatchBotCard_{};
-    RECT rcSetCard1_{}, rcSetCard2_{}, rcSetCard3_{}, rcSetCard4_{};
+    RECT rcSetCard1_{}, rcSetCard2_{}, rcSetCard3_{}, rcSetCard4_{}, rcSetActionBar_{};
+    RECT rcSetLangDock_{}, rcSetAutoRow_{}, rcSetTrayRow_{}, rcSetAutoToggle_{}, rcSetTrayToggle_{};
+    RECT rcSetProbeDock_{}, rcSetAdminPill_{}, rcSetProbeHint_{};
+    RECT rcSetEndpointDock_{}, rcSetHostBox_{}, rcSetPortBox_{}, rcSetSecretBox_{}, rcSetTestBox_{};
+    RECT rcSetAutoPruneDock_{}, rcSetDateBox_{}, rcSetDateCalBtn_{};
 
     // 数据模型缓存
     OverviewStats overviewStats_{};
@@ -310,10 +307,15 @@ private:
     void OnWatchCheckToggled(int rowIndex);
     void OnSaveSettings();
     void OnTestConnection();
+    void OnPickManualPruneDate();
     void OnManualPrune();
     void OnClearDatabase();
     void OnElevateRestart();
+    void MarkSettingsDirty();
 
+    static std::optional<std::string> GetStartBucketForRange(int rangeIndex);
+    static bool ParseIsoDateW(const std::wstring& s, SYSTEMTIME& out);
+    static std::wstring FormatIsoDateW(const SYSTEMTIME& st);
     std::optional<std::string> GetSelectedStartBucket() const;
     int GetSelectedOverviewLimit() const;
     std::wstring GetSelectedLimitLabelW() const;
