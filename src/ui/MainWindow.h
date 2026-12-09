@@ -28,10 +28,14 @@ struct SortState {
 struct UiSessionState {
     int activeNav = 0;           // 0=Overview, 1=Audit, 2=Watchlist, 3=Settings
     std::string scope = "PROXY"; // ALL, PROXY, DIRECT, SYSTEM
-    int rangeIndex = 2;          // 0=Today, 1=7d, 2=30d, 3=All
+    int rangeIndex = 2;          // 0=Today, 1=7d, 2=30d, 3=All, 4=Custom
+    SYSTEMTIME customStart{};
+    SYSTEMTIME customEnd{};
     int overviewMode = 0;        // 0=Combined, 1=Process, 2=Host
     int overviewLimitIndex = 1;  // 0=10, 1=20, 2=50, 3=100, 4=All
     std::wstring overviewSearch;
+    std::wstring liveDownSearch;
+    std::wstring liveUpSearch;
     int auditDim = 0;            // 0=process,1=host,2=dest_ip,3=dest_port,4=rule,5=outbound,6=live
     std::wstring auditSearch;
     std::string selectedWatchRuleId;
@@ -66,6 +70,8 @@ private:
         IDC_REFRESH_BTN = 1002,
         IDC_EXPORT_BTN  = 1003,
         IDC_OV_SEARCH   = 1004,
+        IDC_LIVE_DOWN_SEARCH = 1005,
+        IDC_LIVE_UP_SEARCH   = 1006,
 
         IDC_LV_OV_COMBINED  = 1101,
         IDC_LV_OV_SINGLE    = 1102,
@@ -114,7 +120,7 @@ private:
     // 自绘交互热区
     struct ClickRegion {
         RECT rect{};
-        int kind = 0; // 1=NavTab, 2=ScopeTile, 3=OvMode, 4=AuditDim, 5=RangeSeg, 6=OvLimitPill, 7=ProbeStatusPill, 8=ClearOvSearch, 9=ClearAuditSearch, 10=SetLang, 11=SetAutostart, 12=SetMinTray, 13=SetProbe, 14=SetEndpoint, 15=SetAutoPrune, 16=SetDateCal
+        int kind = 0; // 1=NavTab, 2=ScopeTile, 3=OvMode, 4=AuditDim, 5=RangeSeg, 6=OvLimitPill, 8=ClearOvSearch, 9=ClearAuditSearch, 10=SetLang, 11=SetAutostart, 12=SetMinTray, 13=SetProbe, 14=SetEndpoint, 15=SetAutoPrune, 16=SetDateCal, 17=ClearLiveDownSearch, 18=ClearLiveUpSearch
         int index = 0;
         std::string tag;
     };
@@ -146,7 +152,8 @@ private:
 
     // 子控件句柄
     HWND btnRefresh_ = nullptr, btnExport_ = nullptr;
-    HWND edtOvSearch_ = nullptr;
+    // 概览页控件
+    HWND edtOvSearch_ = nullptr, edtLiveDownSearch_ = nullptr, edtLiveUpSearch_ = nullptr;
     HWND lvOvCombined_ = nullptr, lvOvSingle_ = nullptr, lvLiveDown_ = nullptr, lvLiveUp_ = nullptr;
 
     HWND edtSearch_ = nullptr, lblLiveCount_ = nullptr;
@@ -179,10 +186,11 @@ private:
     std::vector<ClickRegion> clickRegions_;
     int hoveredRegionIdx_ = -1;
     bool mouseTracking_ = false;
-    RECT rcTopBar_{}, rcNavDock_{}, rcRangeDock_{}, rcProbePill_{}, rcContent_{};
+    RECT rcTopBar_{}, rcNavDock_{}, rcRangeDock_{}, rcContent_{};
     RECT rcScopeMatrixCard_{}, rcSparklineCard_{};
     RECT rcOvRankCard_{}, rcOvModeDock_{}, rcOvLimitPill_{}, rcOvSearchBox_{}, rcOvClearBtn_{}, rcOvCountLbl_{};
     RECT rcLiveDownCard_{}, rcLiveUpCard_{};
+    RECT rcLiveDownSearchBox_{}, rcLiveDownClearBtn_{}, rcLiveUpSearchBox_{}, rcLiveUpClearBtn_{};
     RECT rcAuditCard_{}, rcAuditDimDock_{}, rcAuditSearchBox_{}, rcAuditClearBtn_{};
     RECT rcWatchTopCard_{}, rcWatchBotCard_{};
     RECT rcSetCard1_{}, rcSetCard2_{}, rcSetCard3_{}, rcSetCard4_{}, rcSetActionBar_{};
@@ -295,6 +303,7 @@ private:
     void UpdateHeaderSortArrows(HWND lv, int lvId);
 
     void HandleRegionClick(const ClickRegion& reg);
+    void OnPickCustomDateRange();
     void ShowOvLimitPopupMenu();
     void HandleListRightClick(HWND lv, int rowIndex);
     bool ExtractRowContext(HWND lv, int rowIndex, RuleCandidateContext& outCtx, std::string& outDim, std::string& outCopyText);
@@ -313,10 +322,9 @@ private:
     void OnElevateRestart();
     void MarkSettingsDirty();
 
-    static std::optional<std::string> GetStartBucketForRange(int rangeIndex);
-    static bool ParseIsoDateW(const std::wstring& s, SYSTEMTIME& out);
-    static std::wstring FormatIsoDateW(const SYSTEMTIME& st);
-    std::optional<std::string> GetSelectedStartBucket() const;
+    TimeRangeSpec GetSelectedTimeRange() const;
+    std::pair<std::optional<std::string>, std::optional<std::string>> GetSelectedTimeBuckets() const;
+    std::wstring GetCustomRangeSegmentLabelW() const;
     int GetSelectedOverviewLimit() const;
     std::wstring GetSelectedLimitLabelW() const;
     std::string GetActiveAuditDimension() const;

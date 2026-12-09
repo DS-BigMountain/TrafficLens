@@ -7,22 +7,13 @@
 
 namespace tl {
 
-// CSV 导出模块枚举与参数配置
-enum class ExportModuleKind {
-    RawFlows = 0,
-    OverviewRanking = 1,
-    AuditReport = 2,
-    Watchlist = 3
-};
-
+// CSV 原始数据明细导出参数配置
 struct ExportCsvOptions {
-    ExportModuleKind module = ExportModuleKind::RawFlows;
-    int subIndex = 0;            // Overview: 0=Combined,1=Process,2=Host; Audit: 0..6; Watchlist: 0=Summary,1=Details
-    std::string scope = "ALL";   // ALL, PROXY, DIRECT, SYSTEM
-    int rangeIndex = 2;          // 0=Today, 1=7d, 2=30d, 3=All
+    std::string scope = "ALL"; // ALL, PROXY, DIRECT, SYSTEM
+    TimeRangeSpec range{};     // preset: 0=Today, 1=7d, 2=30d, 3=All, 4=Custom
 };
 
-// 模态打开 CSV 导出模块选择对话框，确认后返回 true 并填充 outOptions
+// 模态打开 CSV 原始明细导出对话框，确认后返回 true 并填充 outOptions
 bool ShowExportCsvDialog(
     HINSTANCE hInst,
     HWND owner,
@@ -30,12 +21,20 @@ bool ShowExportCsvDialog(
     const ExportCsvOptions& initial,
     ExportCsvOptions& outOptions);
 
-// 轻量 Fluent 2 自绘月历日期选择浮层，选中日期后返回 true 并写入 inOutDate
+// 轻量 Windows 11 风格自绘单日月历浮层，选中日期后返回 true 并写入 inOutDate
 bool ShowDatePickerPopup(
     HINSTANCE hInst,
     HWND owner,
     const RECT& anchorScreenRect,
     SYSTEMTIME& inOutDate);
+
+// 轻量 Windows 11 风格自绘日期范围选择浮层，确认后返回 true 并写入起止日期
+bool ShowDateRangePopup(
+    HINSTANCE hInst,
+    HWND owner,
+    const RECT& anchorScreenRect,
+    SYSTEMTIME& inOutStart,
+    SYSTEMTIME& inOutEnd);
 
 // 模态打开多内核分流规则生成器
 void ShowRuleBuilderDialog(

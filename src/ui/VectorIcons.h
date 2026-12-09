@@ -90,11 +90,9 @@ inline void DrawElevatedCard(
     COLORREF fillColor = ThemePalette::BgSurface,
     COLORREF borderColor = ThemePalette::BorderSubtle,
     float borderWidth = 1.0f) {
-    // 两层极柔和弥散投影，塑造现代卡片微浮层质感
-    RECT sh2{ rc.left, rc.top + 3, rc.right, rc.bottom + 4 };
-    DrawRoundRectAA(g, sh2, radius + 1.0f, Gdiplus::Color(7, 15, 23, 42), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+    // 极克制中性微阴影，贴合 Windows 11 Fluent 原生卡片层次
     RECT sh1{ rc.left, rc.top + 1, rc.right, rc.bottom + 2 };
-    DrawRoundRectAA(g, sh1, radius + 0.5f, Gdiplus::Color(11, 15, 23, 42), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+    DrawRoundRectAA(g, sh1, radius + 0.5f, Gdiplus::Color(9, 0, 0, 0), Gdiplus::Color(0, 0, 0, 0), 0.0f);
     DrawRoundRectAA(g, rc, radius, ToGpColor(fillColor), ToGpColor(borderColor), borderWidth);
 }
 
@@ -119,23 +117,20 @@ inline void DrawVectorIcon(
 
     switch (icon) {
         case VectorIconId::Logo: {
-            // TrafficLens 精密光学透镜徽标（蓝色渐变圆底 + 白色双弧聚焦环）
+            // TrafficLens 现代极简单色光学透镜徽标（深炭黑圆角底 + 纯白镜头轮廓）
             Gdiplus::GraphicsPath bgPath;
-            AddRoundRectPath(bgPath, x, y, size, size, size * 0.28f);
-            Gdiplus::LinearGradientBrush grad(
-                Gdiplus::PointF(x, y), Gdiplus::PointF(x + size, y + size),
-                Gdiplus::Color(255, 37, 99, 235), Gdiplus::Color(255, 79, 70, 229));
-            g.FillPath(&grad, &bgPath);
+            AddRoundRectPath(bgPath, x, y, size, size, size * 0.24f);
+            Gdiplus::SolidBrush bgBr(ToGpColor(ThemePalette::InkStrong));
+            g.FillPath(&bgBr, &bgPath);
 
             Gdiplus::Pen wp(Gdiplus::Color(255, 255, 255, 255), std::max(1.6f, size * 0.085f));
             wp.SetStartCap(Gdiplus::LineCapRound);
             wp.SetEndCap(Gdiplus::LineCapRound);
-            float r1 = size * 0.28f;
-            g.DrawEllipse(&wp, cx - r1, cy - r1, r1 * 2.0f, r1 * 2.0f);
-            g.DrawLine(&wp, cx + r1 * 0.72f, cy + r1 * 0.72f, x + size * 0.80f, y + size * 0.80f);
-            Gdiplus::SolidBrush dotBr(Gdiplus::Color(255, 147, 197, 253));
-            float dr = size * 0.10f;
-            g.FillEllipse(&dotBr, cx - dr, cy - dr, dr * 2.0f, dr * 2.0f);
+            float lcx = x + size * 0.46f;
+            float lcy = y + size * 0.46f;
+            float r1 = size * 0.23f;
+            g.DrawEllipse(&wp, lcx - r1, lcy - r1, r1 * 2.0f, r1 * 2.0f);
+            g.DrawLine(&wp, lcx + r1 * 0.72f, lcy + r1 * 0.72f, x + size * 0.78f, y + size * 0.78f);
             break;
         }
         case VectorIconId::Overview: {
@@ -419,11 +414,11 @@ inline void DrawVectorIcon(
 
 inline void DrawFluentCheckboxAA(Gdiplus::Graphics& g, float x, float y, float size, bool checked) {
     Gdiplus::GraphicsPath box;
-    AddRoundRectPath(box, x, y, size, size, size * 0.26f);
+    AddRoundRectPath(box, x, y, size, size, size * 0.22f);
     if (checked) {
-        Gdiplus::SolidBrush fill(ToGpColor(ThemePalette::Accent));
+        Gdiplus::SolidBrush fill(ToGpColor(GetSystemAccent().base));
         g.FillPath(&fill, &box);
-        Gdiplus::Pen checkPen(Gdiplus::Color(255, 255, 255, 255), std::max(1.7f, size * 0.12f));
+        Gdiplus::Pen checkPen(Gdiplus::Color(255, 255, 255, 255), std::max(1.6f, size * 0.115f));
         checkPen.SetStartCap(Gdiplus::LineCapRound);
         checkPen.SetEndCap(Gdiplus::LineCapRound);
         checkPen.SetLineJoin(Gdiplus::LineJoinRound);
@@ -436,7 +431,7 @@ inline void DrawFluentCheckboxAA(Gdiplus::Graphics& g, float x, float y, float s
     } else {
         Gdiplus::SolidBrush fill(ToGpColor(ThemePalette::BgSurface));
         g.FillPath(&fill, &box);
-        Gdiplus::Pen border(ToGpColor(ThemePalette::BorderStrong), 1.3f);
+        Gdiplus::Pen border(ToGpColor(ThemePalette::BorderStrong), 1.2f);
         g.DrawPath(&border, &box);
     }
 }
@@ -447,10 +442,11 @@ inline void DrawFluentToggleAA(Gdiplus::Graphics& g, const RECT& rc, bool checke
     float h = static_cast<float>(rc.bottom - rc.top);
     if (w < 16.0f || h < 10.0f) return;
 
+    const auto& acc = GetSystemAccent();
     float radius = h * 0.5f;
     COLORREF trackFill = checked
-        ? (hovered ? ThemePalette::AccentDark : ThemePalette::Accent)
-        : (hovered ? ThemePalette::BorderStrong : ThemePalette::BgDockTrack);
+        ? (hovered ? acc.hover : acc.base)
+        : (hovered ? ThemePalette::BgPressed : ThemePalette::BgDockTrack);
     COLORREF trackBorder = checked ? trackFill : ThemePalette::BorderStrong;
     DrawRoundRectAA(g, rc, radius, ToGpColor(trackFill), ToGpColor(trackBorder), checked ? 0.0f : 1.0f);
 
@@ -459,7 +455,7 @@ inline void DrawFluentToggleAA(Gdiplus::Graphics& g, const RECT& rc, bool checke
     float kx = checked ? (static_cast<float>(rc.right) - pad - knobSz) : (static_cast<float>(rc.left) + pad);
     float ky = static_cast<float>(rc.top) + (h - knobSz) * 0.5f;
 
-    Gdiplus::SolidBrush shBr(Gdiplus::Color(28, 15, 23, 42));
+    Gdiplus::SolidBrush shBr(Gdiplus::Color(24, 0, 0, 0));
     g.FillEllipse(&shBr, kx, ky + 1.0f * sf, knobSz, knobSz);
     Gdiplus::SolidBrush knobBr(Gdiplus::Color(255, 255, 255, 255));
     g.FillEllipse(&knobBr, kx, ky, knobSz, knobSz);
@@ -470,13 +466,9 @@ inline void DrawModernInputBoxAA(Gdiplus::Graphics& g, const RECT& rc, bool focu
     COLORREF fill = disabled ? ThemePalette::BgMuted : ThemePalette::BgSurface;
     COLORREF border = disabled
         ? ThemePalette::BorderSubtle
-        : (focused ? ThemePalette::Accent : ThemePalette::BorderStrong);
+        : (focused ? GetSystemAccent().base : ThemePalette::BorderStrong);
     float bw = (focused && !disabled) ? 1.5f : 1.0f;
-    if (focused && !disabled) {
-        RECT halo{ rc.left - 1, rc.top - 1, rc.right + 1, rc.bottom + 1 };
-        DrawRoundRectAA(g, halo, 9.0f * sf, Gdiplus::Color(0, 0, 0, 0), ToGpColor(ThemePalette::Accent, 45), 2.0f);
-    }
-    DrawRoundRectAA(g, rc, 8.0f * sf, ToGpColor(fill), ToGpColor(border), bw);
+    DrawRoundRectAA(g, rc, 6.0f * sf, ToGpColor(fill), ToGpColor(border), bw);
 }
 
 inline void DrawSparklineChart(
@@ -490,13 +482,13 @@ inline void DrawSparklineChart(
     float h = static_cast<float>(rc.bottom - rc.top);
     if (w < 20.0f || h < 16.0f) return;
 
-    // 极简水平参考虚线（无杂乱坐标轴）
-    Gdiplus::Pen gridPen(Gdiplus::Color(60, 148, 163, 184), 1.0f);
+    // 极简中性水平参考虚线
+    Gdiplus::Pen gridPen(Gdiplus::Color(55, 160, 160, 160), 1.0f);
     gridPen.SetDashStyle(Gdiplus::DashStyleDash);
     g.DrawLine(&gridPen, x, y + h * 0.35f, x + w, y + h * 0.35f);
     g.DrawLine(&gridPen, x, y + h * 0.70f, x + w, y + h * 0.70f);
 
-    Gdiplus::Pen basePen(Gdiplus::Color(90, 203, 213, 225), 1.0f);
+    Gdiplus::Pen basePen(Gdiplus::Color(90, 204, 204, 204), 1.0f);
     g.DrawLine(&basePen, x, y + h - 1.0f, x + w, y + h - 1.0f);
 
     constexpr size_t kSlots = 36;
@@ -547,18 +539,88 @@ inline void DrawSparklineChart(
         linePen.SetStartCap(Gdiplus::LineCapRound);
         linePen.SetEndCap(Gdiplus::LineCapRound);
         g.DrawCurve(&linePen, pts.data(), static_cast<INT>(pts.size()), 0.30f);
-
-        // 末端实时微光锚点
-        float r = static_cast<float>(MulDiv(3, static_cast<int>(dpi), 96));
-        Gdiplus::SolidBrush halo(ToGpColor(col, 55));
-        g.FillEllipse(&halo, pts.back().X - r * 2.0f, pts.back().Y - r * 2.0f, r * 4.0f, r * 4.0f);
-        Gdiplus::SolidBrush core(ToGpColor(col, 255));
-        g.FillEllipse(&core, pts.back().X - r, pts.back().Y - r, r * 2.0f, r * 2.0f);
     };
 
     float sf = static_cast<float>(dpi) / 96.0f;
-    drawSeries(upVals,   ThemePalette::Indigo,  36, 1.5f * sf);
-    drawSeries(downVals, ThemePalette::Emerald, 52, 1.8f * sf);
+    drawSeries(upVals,   ThemePalette::InkMedium, 18, 1.4f * sf);
+    drawSeries(downVals, ThemePalette::InkStrong, 32, 1.7f * sf);
+}
+
+// 无闪烁自绘现代按钮子类化器（拦截 WM_ERASEBKGND，平滑追踪悬停态）
+struct ModernButtonState {
+    bool hovered = false;
+    bool tracking = false;
+};
+
+constexpr UINT_PTR kModernButtonSubclassId = 2;
+
+inline LRESULT CALLBACK ModernButtonSubclassProc(
+    HWND hwnd,
+    UINT msg,
+    WPARAM wParam,
+    LPARAM lParam,
+    UINT_PTR uIdSubclass,
+    DWORD_PTR dwRefData) {
+    auto* st = reinterpret_cast<ModernButtonState*>(dwRefData);
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_MOUSEMOVE:
+            if (st && !st->tracking) {
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+                st->tracking = true;
+            }
+            if (st && !st->hovered) {
+                st->hovered = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        case WM_MOUSELEAVE:
+            if (st) {
+                st->tracking = false;
+                if (st->hovered) {
+                    st->hovered = false;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
+            break;
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT && IsWindowEnabled(hwnd)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            break;
+        case WM_ENABLE:
+            if (st && !wParam) {
+                st->hovered = false;
+                st->tracking = false;
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            break;
+        case WM_NCDESTROY:
+            delete st;
+            RemoveWindowSubclass(hwnd, ModernButtonSubclassProc, uIdSubclass);
+            break;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+inline void InstallModernButtonSubclass(HWND btn) {
+    if (!btn) return;
+    DWORD_PTR existing = 0;
+    if (GetWindowSubclass(btn, ModernButtonSubclassProc, kModernButtonSubclassId, &existing)) return;
+    auto* st = new ModernButtonState{};
+    SetWindowSubclass(btn, ModernButtonSubclassProc, kModernButtonSubclassId, reinterpret_cast<DWORD_PTR>(st));
+}
+
+inline bool IsModernButtonHovered(HWND btn) {
+    if (!btn || !IsWindowEnabled(btn)) return false;
+    DWORD_PTR refData = 0;
+    if (GetWindowSubclass(btn, ModernButtonSubclassProc, kModernButtonSubclassId, &refData) && refData) {
+        return reinterpret_cast<ModernButtonState*>(refData)->hovered;
+    }
+    return false;
 }
 
 inline void DrawModernButtonGdiPlus(
@@ -569,34 +631,44 @@ inline void DrawModernButtonGdiPlus(
     COLORREF parentBg,
     UINT dpi) {
     if (!dis) return;
-    HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    HDC targetDc = dis->hDC;
+    HDC hdc = CreateCompatibleDC(targetDc);
+    HBITMAP bmp = CreateCompatibleBitmap(targetDc, w, h);
+    HGDIOBJ oldBmp = SelectObject(hdc, bmp);
+    RECT localRc{ 0, 0, w, h };
 
     HBRUSH bgBr = CreateSolidBrush(parentBg);
-    FillRect(hdc, &rc, bgBr);
+    FillRect(hdc, &localRc, bgBr);
     DeleteObject(bgBr);
 
     bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
     bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    bool hovered  = !disabled && IsModernButtonHovered(dis->hwndItem);
 
+    const auto& acc = GetSystemAccent();
     COLORREF fill = ThemePalette::BgSurface;
     COLORREF border = ThemePalette::BorderStrong;
     COLORREF fg = ThemePalette::TextPrimary;
 
     if (kind == ModernButtonKind::Primary) {
-        fill   = disabled ? RGB(147, 197, 253) : (pressed ? ThemePalette::AccentDark : ThemePalette::Accent);
+        fill   = disabled ? acc.disabled : (pressed ? acc.pressed : (hovered ? acc.hover : acc.base));
         border = fill;
         fg     = RGB(255, 255, 255);
     } else if (kind == ModernButtonKind::Danger) {
-        fill   = disabled ? ThemePalette::BgCanvas : (pressed ? ThemePalette::RedPillBg : ThemePalette::RedSoft);
-        border = disabled ? ThemePalette::BorderSubtle : ThemePalette::RedBorder;
-        fg     = disabled ? ThemePalette::TextMuted : ThemePalette::Red;
+        fill   = disabled ? ThemePalette::BgMuted : (pressed ? ThemePalette::DangerHover : (hovered ? ThemePalette::DangerSoft : ThemePalette::BgSurface));
+        border = disabled ? ThemePalette::BorderSubtle : ThemePalette::DangerBorder;
+        fg     = disabled ? ThemePalette::TextMuted : ThemePalette::DangerFg;
     } else if (kind == ModernButtonKind::Ghost) {
-        fill   = pressed ? ThemePalette::BgMuted : parentBg;
-        border = pressed ? ThemePalette::BorderSubtle : parentBg;
+        fill   = pressed ? ThemePalette::BgPressed : (hovered ? ThemePalette::BgHover : parentBg);
+        border = (pressed || hovered) ? ThemePalette::BorderSubtle : parentBg;
         fg     = disabled ? ThemePalette::TextMuted : ThemePalette::TextSecondary;
     } else {
-        fill   = disabled ? ThemePalette::BgCanvas : (pressed ? ThemePalette::BgMuted : ThemePalette::BgSurface);
+        fill   = disabled ? ThemePalette::BgMuted : (pressed ? ThemePalette::BgPressed : (hovered ? ThemePalette::BgHover : ThemePalette::BgSurface));
         border = disabled ? ThemePalette::BorderSubtle : ThemePalette::BorderStrong;
         fg     = disabled ? ThemePalette::TextMuted : ThemePalette::TextPrimary;
     }
@@ -613,24 +685,24 @@ inline void DrawModernButtonGdiPlus(
     float iconSz = (len > 0 ? 13.0f : 14.5f) * sf;
     float gap = 6.0f * sf;
     float totalW = (icon != VectorIconId::None ? iconSz : 0.0f) + ((icon != VectorIconId::None && len > 0) ? gap : 0.0f) + static_cast<float>(txtSz.cx);
-    float startX = static_cast<float>(rc.left) + (static_cast<float>(rc.right - rc.left) - totalW) * 0.5f;
-    float iconY  = static_cast<float>(rc.top) + (static_cast<float>(rc.bottom - rc.top) - iconSz) * 0.5f;
+    float startX = (static_cast<float>(w) - totalW) * 0.5f;
+    float iconY  = (static_cast<float>(h) - iconSz) * 0.5f;
 
-    // 严格在独立作用域内完成全部 GDI+ 矢量绘制，析构释放 HDC 后再执行 GDI ClearType 文本绘制
+    // 独立作用域完成全部 GDI+ 矢量绘制，析构后再执行 GDI ClearType 文本绘制
     {
         Gdiplus::Graphics g(hdc);
         g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-        RECT btnRc{ rc.left, rc.top, rc.right, rc.bottom - (kind == ModernButtonKind::Primary ? 1 : 0) };
+        RECT btnRc{ 0, 0, w, h - (kind == ModernButtonKind::Primary ? 1 : 0) };
         if (kind == ModernButtonKind::Primary && !disabled && !pressed) {
-            RECT sh{ rc.left, rc.top + 1, rc.right, rc.bottom };
-            DrawRoundRectAA(g, sh, 8.0f * sf, Gdiplus::Color(28, 37, 99, 235), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+            RECT sh{ 0, 1, w, h };
+            DrawRoundRectAA(g, sh, 6.0f * sf, Gdiplus::Color(16, 0, 0, 0), Gdiplus::Color(0, 0, 0, 0), 0.0f);
         }
-        DrawRoundRectAA(g, btnRc, 8.0f * sf, ToGpColor(fill), ToGpColor(border), kind == ModernButtonKind::Primary ? 0.0f : 1.0f);
+        DrawRoundRectAA(g, btnRc, 6.0f * sf, ToGpColor(fill), ToGpColor(border), kind == ModernButtonKind::Primary ? 0.0f : 1.0f);
 
         if (icon != VectorIconId::None) {
-            DrawVectorIcon(g, icon, startX, iconY, iconSz, fg, (len > 0 ? 1.6f : 1.65f) * sf);
+            DrawVectorIcon(g, icon, startX, iconY, iconSz, fg, (len > 0 ? 1.55f : 1.65f) * sf);
         }
     }
 
@@ -639,14 +711,18 @@ inline void DrawModernButtonGdiPlus(
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, fg);
         if (icon != VectorIconId::None) {
-            RECT txtRc{ static_cast<LONG>(std::round(startX + iconSz + gap)), rc.top, rc.right - 4, rc.bottom };
+            RECT txtRc{ static_cast<LONG>(std::round(startX + iconSz + gap)), 0, w - 4, h };
             DrawTextW(hdc, buf, len, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else {
-            RECT txtRc = rc;
-            DrawTextW(hdc, buf, len, &txtRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            DrawTextW(hdc, buf, len, &localRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         SelectObject(hdc, oldFont);
     }
+
+    BitBlt(targetDc, rc.left, rc.top, w, h, hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(hdc);
 }
 
 // 现代无竖线平铺 ListView 表头子类化器
@@ -733,7 +809,7 @@ inline LRESULT CALLBACK ModernHeaderSubclassProc(
                         float sz = 9.0f * sf;
                         float ix = static_cast<float>(tr.right) - sz;
                         float iy = static_cast<float>(tr.top) + (static_cast<float>(tr.bottom - tr.top) - sz) * 0.5f;
-                        Gdiplus::Pen sp(ToGpColor(ThemePalette::Accent), 1.5f * sf);
+                        Gdiplus::Pen sp(ToGpColor(ThemePalette::TextPrimary), 1.5f * sf);
                         sp.SetStartCap(Gdiplus::LineCapRound);
                         sp.SetEndCap(Gdiplus::LineCapRound);
                         if (sortUp) {

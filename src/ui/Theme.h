@@ -1,8 +1,10 @@
 #pragma once
 
 #include <windows.h>
+#include <dwmapi.h>
 #include <objidl.h>
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 #pragma warning(push)
@@ -40,55 +42,129 @@ private:
 };
 
 struct ThemePalette {
-    // 精密浅色阶梯表面（Linear Light / Fluent 2 风格）
-    static constexpr COLORREF BgCanvas      = RGB(244, 246, 250); // #F4F6FA
+    // Windows 11 Fluent 中性黑白灰表面体系（零冷蓝偏色）
+    static constexpr COLORREF BgCanvas      = RGB(243, 243, 243); // #F3F3F3
     static constexpr COLORREF BgSurface     = RGB(255, 255, 255); // #FFFFFF
-    static constexpr COLORREF BgSurfaceAlt  = RGB(248, 250, 252); // #F8FAFC
-    static constexpr COLORREF BgDockTrack   = RGB(238, 242, 247); // #EEF2F7
-    static constexpr COLORREF BgMuted       = RGB(241, 245, 249); // #F1F5F9
-    static constexpr COLORREF BgHover       = RGB(248, 250, 252); // #F8FAFC
-    static constexpr COLORREF BgRowAlt      = RGB(251, 252, 254); // #FBFCFE
-    static constexpr COLORREF BgChildRow    = RGB(247, 249, 252); // #F7F9FC
-    static constexpr COLORREF BgRowSelected = RGB(239, 246, 255); // #EFF6FF
+    static constexpr COLORREF BgSurfaceAlt  = RGB(249, 249, 249); // #F9F9F9
+    static constexpr COLORREF BgDockTrack   = RGB(235, 235, 235); // #EBEBEB
+    static constexpr COLORREF BgMuted       = RGB(240, 240, 240); // #F0F0F0
+    static constexpr COLORREF BgHover       = RGB(245, 245, 245); // #F5F5F5
+    static constexpr COLORREF BgPressed     = RGB(232, 232, 232); // #E8E8E8
+    static constexpr COLORREF BgRowAlt      = RGB(252, 252, 252); // #FCFCFC
+    static constexpr COLORREF BgChildRow    = RGB(248, 248, 248); // #F8F8F8
+    static constexpr COLORREF BgRowSelected = RGB(238, 238, 238); // #EEEEEE
 
-    static constexpr COLORREF BorderSubtle  = RGB(226, 232, 240); // #E2E8F0
-    static constexpr COLORREF BorderStrong  = RGB(203, 213, 225); // #CBD5E1
-    static constexpr COLORREF Hairline      = RGB(241, 245, 249); // #F1F5F9
+    // 中性边框与分割线
+    static constexpr COLORREF BorderSubtle  = RGB(229, 229, 229); // #E5E5E5
+    static constexpr COLORREF BorderStrong  = RGB(204, 204, 204); // #CCCCCC
+    static constexpr COLORREF Hairline      = RGB(240, 240, 240); // #F0F0F0
 
-    static constexpr COLORREF TextPrimary   = RGB(15, 23, 42);    // #0F172A
-    static constexpr COLORREF TextBody      = RGB(51, 65, 85);    // #334155
-    static constexpr COLORREF TextSecondary = RGB(100, 116, 139); // #64748B
-    static constexpr COLORREF TextMuted     = RGB(148, 163, 184); // #94A3B8
+    // 中性字色阶梯
+    static constexpr COLORREF TextPrimary   = RGB(26, 26, 26);    // #1A1A1A
+    static constexpr COLORREF TextBody      = RGB(64, 64, 64);    // #404040
+    static constexpr COLORREF TextSecondary = RGB(96, 96, 96);    // #606060
+    static constexpr COLORREF TextMuted     = RGB(138, 138, 138); // #8A8A8A
 
-    static constexpr COLORREF Accent        = RGB(37, 99, 235);   // #2563EB
-    static constexpr COLORREF AccentLight   = RGB(59, 130, 246);  // #3B82F6
-    static constexpr COLORREF AccentDark    = RGB(29, 78, 216);   // #1D4ED8
-    static constexpr COLORREF AccentSoft    = RGB(239, 246, 255); // #EFF6FF
-    static constexpr COLORREF AccentPillBg  = RGB(219, 234, 254); // #DBEAFE
-    static constexpr COLORREF AccentPillFg  = RGB(29, 78, 216);   // #1D4ED8
+    // 黑白灰图表、进度条与标签色阶
+    static constexpr COLORREF InkStrong     = RGB(38, 38, 38);    // #262626
+    static constexpr COLORREF InkMedium     = RGB(115, 115, 115); // #737373
+    static constexpr COLORREF PillBg        = RGB(242, 242, 242); // #F2F2F2
+    static constexpr COLORREF PillStrongBg  = RGB(234, 234, 234); // #EAEAEA
+    static constexpr COLORREF PillBorder    = RGB(218, 218, 218); // #DADADA
+    static constexpr COLORREF PillFg        = RGB(51, 51, 51);    // #333333
 
-    static constexpr COLORREF Emerald       = RGB(16, 185, 129);  // #10B981
-    static constexpr COLORREF Green         = RGB(5, 150, 105);   // #059669
-    static constexpr COLORREF GreenSoft     = RGB(236, 253, 245); // #ECFDF5
-    static constexpr COLORREF GreenPillBg   = RGB(209, 250, 229); // #D1FAE5
-    static constexpr COLORREF GreenPillFg   = RGB(4, 120, 87);    // #047857
+    // Windows 11 原生克制语义色（仅用于危险操作与连接测试结果）
+    static constexpr COLORREF DangerFg      = RGB(196, 43, 28);   // #C42B1C
+    static constexpr COLORREF DangerSoft    = RGB(253, 244, 244); // #FDF4F4
+    static constexpr COLORREF DangerHover   = RGB(250, 232, 232); // #FAE8E8
+    static constexpr COLORREF DangerBorder  = RGB(230, 185, 180); // #E6B9B4
 
-    static constexpr COLORREF Indigo        = RGB(99, 102, 241);  // #6366F1
-    static constexpr COLORREF Purple        = RGB(124, 58, 237);  // #7C3AED
-    static constexpr COLORREF PurpleSoft    = RGB(245, 243, 255); // #F5F3FF
-    static constexpr COLORREF PurplePillBg  = RGB(237, 233, 254); // #EDE9FE
-    static constexpr COLORREF PurplePillFg  = RGB(109, 40, 217);  // #6D28D9
+    static constexpr COLORREF SuccessFg     = RGB(15, 123, 15);   // #0F7B0F
+    static constexpr COLORREF SuccessSoft   = RGB(243, 249, 243); // #F3F9F3
+    static constexpr COLORREF SuccessBorder = RGB(198, 224, 198); // #C6E0C6
 
-    static constexpr COLORREF Red           = RGB(220, 38, 38);   // #DC2626
-    static constexpr COLORREF RedSoft       = RGB(254, 242, 242); // #FEF2F2
-    static constexpr COLORREF RedBorder     = RGB(252, 165, 165); // #FCA5A5
-    static constexpr COLORREF RedPillBg     = RGB(254, 226, 226); // #FEE2E2
-    static constexpr COLORREF RedPillFg     = RGB(185, 28, 28);   // #B91C1C
-
-    static constexpr COLORREF Amber         = RGB(217, 119, 6);   // #D97706
-    static constexpr COLORREF AmberSoft     = RGB(254, 243, 199); // #FEF3C7
-    static constexpr COLORREF AmberFg       = RGB(180, 83, 9);    // #B45309
+    // Windows 11 默认系统强调色兜底值
+    static constexpr COLORREF WinDefaultAccent = RGB(0, 103, 192); // #0067C0
 };
+
+struct SystemAccent {
+    COLORREF base     = ThemePalette::WinDefaultAccent;
+    COLORREF hover    = RGB(0, 92, 173);
+    COLORREF pressed  = RGB(0, 78, 148);
+    COLORREF soft     = RGB(235, 243, 250);
+    COLORREF disabled = RGB(166, 197, 224);
+};
+
+inline COLORREF BlendRgb(COLORREF a, COLORREF b, double tB) {
+    double t = std::clamp(tB, 0.0, 1.0);
+    auto mix = [t](BYTE ca, BYTE cb) -> BYTE {
+        return static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(ca * (1.0 - t) + cb * t)), 0, 255));
+    };
+    return RGB(
+        mix(GetRValue(a), GetRValue(b)),
+        mix(GetGValue(a), GetGValue(b)),
+        mix(GetBValue(a), GetBValue(b)));
+}
+
+inline SystemAccent QueryWindowsSystemAccent() {
+    COLORREF raw = ThemePalette::WinDefaultAccent;
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        DWORD val = 0;
+        DWORD sz = sizeof(val);
+        DWORD type = 0;
+        if (RegQueryValueExW(hKey, L"AccentColor", nullptr, &type, reinterpret_cast<BYTE*>(&val), &sz) == ERROR_SUCCESS && type == REG_DWORD) {
+            // AccentColor 存储格式为 0xAABBGGRR，与 Win32 COLORREF (0x00BBGGRR) 一致
+            raw = static_cast<COLORREF>(val & 0x00FFFFFFu);
+        } else {
+            sz = sizeof(val);
+            if (RegQueryValueExW(hKey, L"ColorizationColor", nullptr, &type, reinterpret_cast<BYTE*>(&val), &sz) == ERROR_SUCCESS && type == REG_DWORD) {
+                // ColorizationColor 存储格式为 0xAARRGGBB
+                raw = RGB((val >> 16) & 0xFFu, (val >> 8) & 0xFFu, val & 0xFFu);
+            }
+        }
+        RegCloseKey(hKey);
+    }
+
+    // 保障主按钮白字对比度：若系统强调色过浅，则适度压深至可读亮度区间
+    double lum = (0.299 * GetRValue(raw) + 0.587 * GetGValue(raw) + 0.114 * GetBValue(raw)) / 255.0;
+    COLORREF base = raw;
+    if (lum > 0.50) {
+        double darken = std::clamp((lum - 0.42) / std::max(0.01, lum), 0.12, 0.55);
+        base = BlendRgb(raw, RGB(0, 0, 0), darken);
+    }
+
+    SystemAccent out;
+    out.base     = base;
+    out.hover    = BlendRgb(base, RGB(0, 0, 0), 0.10);
+    out.pressed  = BlendRgb(base, RGB(0, 0, 0), 0.22);
+    out.soft     = BlendRgb(base, RGB(255, 255, 255), 0.88);
+    out.disabled = BlendRgb(base, RGB(220, 220, 220), 0.58);
+    return out;
+}
+
+inline const SystemAccent& GetSystemAccent(bool refresh = false) {
+    static bool initialized = false;
+    static SystemAccent cached{};
+    if (!initialized || refresh) {
+        cached = QueryWindowsSystemAccent();
+        initialized = true;
+    }
+    return cached;
+}
+
+inline void ApplyNativeWindowFrame(HWND hwnd, COLORREF captionBg) {
+    if (!hwnd) return;
+    BOOL darkMode = FALSE;
+    DwmSetWindowAttribute(hwnd, 20, &darkMode, sizeof(darkMode));
+    DWORD cornerPref = 2; // DWMWCP_ROUND
+    DwmSetWindowAttribute(hwnd, 33, &cornerPref, sizeof(cornerPref));
+    COLORREF borderColor = ThemePalette::BorderSubtle;
+    DwmSetWindowAttribute(hwnd, 34, &borderColor, sizeof(borderColor));
+    DwmSetWindowAttribute(hwnd, 35, &captionBg, sizeof(captionBg));
+    COLORREF textColor = ThemePalette::TextPrimary;
+    DwmSetWindowAttribute(hwnd, 36, &textColor, sizeof(textColor));
+}
 
 inline Gdiplus::Color ToGpColor(COLORREF c, BYTE alpha = 255) {
     return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
@@ -141,10 +217,10 @@ struct UiResources {
         fontTitle    = mkFontHalfPt(32, FW_SEMIBOLD, L"Microsoft YaHei UI"); // 16pt Semibold
         fontKpi      = mkFontHalfPt(36, FW_BOLD,     L"Segoe UI");           // 18pt Bold tabular
         fontKpiSm    = mkFontHalfPt(22, FW_SEMIBOLD, L"Segoe UI");           // 11pt Semibold
-        fontKpiPct   = mkFontHalfPt(22, FW_BOLD,     L"Segoe UI");           // 11pt Bold percentage
+        fontKpiPct   = mkFontHalfPt(21, FW_SEMIBOLD, L"Segoe UI");           // 10.5pt Semibold
         fontSmall    = mkFontHalfPt(17, FW_NORMAL,   L"Microsoft YaHei UI"); // 8.5pt
         fontHeader   = mkFontHalfPt(17, FW_SEMIBOLD, L"Microsoft YaHei UI"); // 8.5pt Semibold
-        fontBadge    = mkFontHalfPt(15, FW_BOLD,     L"Segoe UI");           // 7.5pt Bold
+        fontBadge    = mkFontHalfPt(15, FW_SEMIBOLD, L"Segoe UI");           // 7.5pt Semibold
         fontMono     = mkFontHalfPt(19, FW_NORMAL,   L"Consolas");           // 9.5pt Mono
 
         brCanvas     = CreateSolidBrush(ThemePalette::BgCanvas);

@@ -256,8 +256,9 @@ std::vector<LiveConnectionRow> TelemetryCoordinator::GetLiveConnections() const 
 
 std::vector<WatchStatRow> TelemetryCoordinator::ComputeWatchStats(
     const std::optional<std::string>& startBucket,
-    const std::string& scope) const {
-    auto flows = database_.QueryDetailedFlows(startBucket, scope);
+    const std::string& scope,
+    const std::optional<std::string>& endBucket) const {
+    auto flows = database_.QueryDetailedFlows(startBucket, scope, endBucket);
     auto liveConnections = GetLiveConnections();
     int64_t scopeGrandTotal = 0;
     for (const auto& f : flows) scopeGrandTotal += f.TotalBytes();
@@ -303,8 +304,9 @@ std::vector<WatchStatRow> TelemetryCoordinator::ComputeWatchStats(
 std::vector<DetailedFlowRow> TelemetryCoordinator::GetWatchMatchedFlows(
     const WatchRule& rule,
     const std::optional<std::string>& startBucket,
-    const std::string& scope) const {
-    auto flows = database_.QueryDetailedFlows(startBucket, scope);
+    const std::string& scope,
+    const std::optional<std::string>& endBucket) const {
+    auto flows = database_.QueryDetailedFlows(startBucket, scope, endBucket);
     CompiledWatchRule compiled(rule);
     std::vector<DetailedFlowRow> matched;
     for (auto& f : flows) {

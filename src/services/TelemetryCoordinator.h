@@ -63,12 +63,14 @@ public:
 
     std::vector<WatchStatRow> ComputeWatchStats(
         const std::optional<std::string>& startBucket,
-        const std::string& scope) const;
+        const std::string& scope,
+        const std::optional<std::string>& endBucket = std::nullopt) const;
 
     std::vector<DetailedFlowRow> GetWatchMatchedFlows(
         const WatchRule& rule,
         const std::optional<std::string>& startBucket,
-        const std::string& scope) const;
+        const std::string& scope,
+        const std::optional<std::string>& endBucket = std::nullopt) const;
 
     void FlushNow();
 

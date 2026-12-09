@@ -109,8 +109,8 @@ void DrawProcessCellWithIconAA(
                 g,
                 expanded ? VectorIconId::ChevronDown : VectorIconId::ChevronRight,
                 cx, cy, chevSz,
-                expanded ? ThemePalette::Accent : ThemePalette::TextSecondary,
-                1.7f * sf);
+                expanded ? ThemePalette::TextPrimary : ThemePalette::TextSecondary,
+                1.65f * sf);
         }
         if (!hIcon) {
             DrawVectorIcon(
@@ -171,11 +171,27 @@ void DrawTreeChildGuideAA(HDC hdc, const RECT& cellRc, bool isLastChild, UINT dp
 
 void DrawTrafficPillAA(HDC hdc, const RECT& cellRc, const std::string& type, HFONT badgeFont, UINT dpi) {
     if (cellRc.right <= cellRc.left || cellRc.bottom <= cellRc.top) return;
-    COLORREF bg = ThemePalette::AccentPillBg;
-    COLORREF fg = ThemePalette::AccentPillFg;
-    if (type == "DIRECT") { bg = ThemePalette::GreenPillBg; fg = ThemePalette::GreenPillFg; }
-    else if (type == "SYSTEM") { bg = ThemePalette::PurplePillBg; fg = ThemePalette::PurplePillFg; }
-    else if (type == "REJECT" || type == "REJECT-DROP") { bg = ThemePalette::RedPillBg; fg = ThemePalette::RedPillFg; }
+    const auto& acc = GetSystemAccent();
+    COLORREF bg = acc.soft;
+    COLORREF border = BlendRgb(acc.base, RGB(255, 255, 255), 0.65);
+    COLORREF fg = acc.base;
+    if (type == "DIRECT") {
+        bg = ThemePalette::BgSurfaceAlt;
+        border = ThemePalette::BorderSubtle;
+        fg = ThemePalette::TextBody;
+    } else if (type == "SYSTEM") {
+        bg = ThemePalette::PillBg;
+        border = ThemePalette::PillBorder;
+        fg = ThemePalette::PillFg;
+    } else if (type == "REJECT" || type == "REJECT-DROP") {
+        bg = ThemePalette::DangerSoft;
+        border = ThemePalette::DangerBorder;
+        fg = ThemePalette::DangerFg;
+    } else if (type != "PROXY") {
+        bg = ThemePalette::PillStrongBg;
+        border = ThemePalette::PillBorder;
+        fg = ThemePalette::TextPrimary;
+    }
 
     std::wstring label = Utf8ToWide(type);
     HGDIOBJ oldFont = SelectObject(hdc, badgeFont);
@@ -196,7 +212,7 @@ void DrawTrafficPillAA(HDC hdc, const RECT& cellRc, const std::string& type, HFO
         Gdiplus::Graphics g(hdc);
         g.SetClip(Gdiplus::Rect(cellRc.left, cellRc.top, cellRc.right - cellRc.left, cellRc.bottom - cellRc.top));
         g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-        DrawRoundRectAA(g, pillRc, 6.0f * sf, ToGpColor(bg), ToGpColor(bg, 0), 0.0f);
+        DrawRoundRectAA(g, pillRc, 5.0f * sf, ToGpColor(bg), ToGpColor(border), 1.0f);
     }
 
     oldFont = SelectObject(hdc, badgeFont);
@@ -293,26 +309,6 @@ std::wstring FmtShareW(double pct) {
     return buf;
 }
 
-std::string CsvEscapeLocal(const std::string& s) {
-    if (s.find(',') != std::string::npos || s.find('"') != std::string::npos ||
-        s.find('\n') != std::string::npos || s.find('\r') != std::string::npos) {
-        std::string out = "\"";
-        for (char c : s) {
-            if (c == '"') out += "\"\"";
-            else out.push_back(c);
-        }
-        out.push_back('"');
-        return out;
-    }
-    return s;
-}
-
-std::string FmtShareCsv(double pct) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.2f", pct);
-    return buf;
-}
-
 } // namespace
 
 MainWindow::MainWindow(
@@ -399,13 +395,8 @@ bool MainWindow::CreateAndShow() {
         nullptr, nullptr, hInst_, this);
     if (!hwnd_) return false;
 
-    // 与顶部导航栏融为一体的纯白 Windows 11 标题栏着色（DWMWA_CAPTION_COLOR = 35）
-    BOOL darkMode = FALSE;
-    DwmSetWindowAttribute(hwnd_, 20, &darkMode, sizeof(darkMode));
-    COLORREF captionColor = ThemePalette::BgSurface;
-    DwmSetWindowAttribute(hwnd_, 35, &captionColor, sizeof(captionColor));
-    COLORREF borderColor = ThemePalette::BorderSubtle;
-    DwmSetWindowAttribute(hwnd_, 34, &borderColor, sizeof(borderColor));
+    // 与顶部导航栏融为一体的纯白 Windows 11 原生标题栏与边框
+    ApplyNativeWindowFrame(hwnd_, ThemePalette::BgSurface);
 
     ShowWindow(hwnd_, SW_SHOW);
     UpdateWindow(hwnd_);
@@ -459,6 +450,7 @@ void MainWindow::CreateChildControls() {
     auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, DWORD exStyle, int id, HFONT font = nullptr) {
         HWND c = CreateWindowExW(exStyle, cls, txt, style | WS_CHILD, 0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst_, nullptr);
         SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : res_.fontRegular), TRUE);
+        if ((style & BS_OWNERDRAW) != 0) InstallModernButtonSubclass(c);
         return c;
     };
 
@@ -466,9 +458,11 @@ void MainWindow::CreateChildControls() {
     btnRefresh_ = mk(L"BUTTON", L"", BS_OWNERDRAW, 0, IDC_REFRESH_BTN);
     btnExport_  = mk(L"BUTTON", L"", BS_OWNERDRAW, 0, IDC_EXPORT_BTN);
 
-    // 概览页控件（含排行搜索筛选框与四张实时/排行表格）
-    edtOvSearch_  = mk(L"EDIT", state_.overviewSearch.c_str(), ES_AUTOHSCROLL, 0, IDC_OV_SEARCH);
-    lvOvCombined_ = CreateListView(IDC_LV_OV_COMBINED);
+    // 概览页控件（含排行搜索筛选框、实时下载/上传筛选框与四张表格）
+    edtOvSearch_       = mk(L"EDIT", state_.overviewSearch.c_str(), ES_AUTOHSCROLL, 0, IDC_OV_SEARCH);
+    edtLiveDownSearch_ = mk(L"EDIT", state_.liveDownSearch.c_str(), ES_AUTOHSCROLL, 0, IDC_LIVE_DOWN_SEARCH);
+    edtLiveUpSearch_   = mk(L"EDIT", state_.liveUpSearch.c_str(), ES_AUTOHSCROLL, 0, IDC_LIVE_UP_SEARCH);
+    lvOvCombined_      = CreateListView(IDC_LV_OV_COMBINED);
     lvOvSingle_   = CreateListView(IDC_LV_OV_SINGLE);
     lvLiveDown_   = CreateListView(IDC_LV_LIVE_DOWN);
     lvLiveUp_     = CreateListView(IDC_LV_LIVE_UP);
@@ -610,6 +604,8 @@ void MainWindow::ApplyLocalization() {
 
     // 概览与审计搜索框使用原生 Cue Banner 占位提示
     SendMessageW(edtOvSearch_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(T("Overview.SearchPlaceholder").c_str()));
+    SendMessageW(edtLiveDownSearch_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(T("Overview.LiveSearchPlaceholder").c_str()));
+    SendMessageW(edtLiveUpSearch_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(T("Overview.LiveSearchPlaceholder").c_str()));
     SendMessageW(edtSearch_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(T("Audit.Search").c_str()));
 
     UpdateListColumnHeaders(lvOvCombined_, {
@@ -747,7 +743,9 @@ void MainWindow::UpdatePageVisibility() {
     ShowWindow(btnRefresh_, topShow);
     ShowWindow(btnExport_, topShow);
 
-    ShowWindow(edtOvSearch_,  isOv ? SW_SHOW : SW_HIDE);
+    ShowWindow(edtOvSearch_,       isOv ? SW_SHOW : SW_HIDE);
+    ShowWindow(edtLiveDownSearch_, isOv ? SW_SHOW : SW_HIDE);
+    ShowWindow(edtLiveUpSearch_,   isOv ? SW_SHOW : SW_HIDE);
     ShowWindow(lvOvCombined_, (isOv && state_.overviewMode == 0) ? SW_SHOW : SW_HIDE);
     ShowWindow(lvOvSingle_,   (isOv && state_.overviewMode != 0) ? SW_SHOW : SW_HIDE);
     ShowWindow(lvLiveDown_,   isOv ? SW_SHOW : SW_HIDE);
@@ -804,7 +802,7 @@ void MainWindow::ApplyDpiChange(UINT newDpi, const RECT* suggestedRect) {
     if (oldImg) ImageList_Destroy(oldImg);
 
     HWND regularCtrls[] = {
-        btnRefresh_, btnExport_, edtOvSearch_, edtSearch_,
+        btnRefresh_, btnExport_, edtOvSearch_, edtLiveDownSearch_, edtLiveUpSearch_, edtSearch_,
         btnWatchAdd_, btnWatchEdit_, btnWatchDel_,
         btnElevate_, edtSetHost_, edtSetPort_, edtSetSecret_, btnTestConn_,
         edtSetManualDate_, btnManualPrune_,
@@ -842,15 +840,7 @@ void MainWindow::LayoutControls(int clientW, int clientH) {
     rcContent_ = { pad, topBarH + S(14), clientW - pad, clientH - pad };
     clickRegions_.clear();
 
-    // 1. 顶部探针状态胶囊（品牌字右侧，点击直达设置）
-    int pillLeft = S(150);
-    int pillW = S(compact ? 102 : 114);
-    int pillH = S(28);
-    int pillY = (topBarH - pillH) / 2;
-    rcProbePill_ = { pillLeft, pillY, pillLeft + pillW, pillY + pillH };
-    clickRegions_.push_back({ rcProbePill_, 7, 0, {} });
-
-    // 2. 顶部右侧操作集群（先定位右侧，确保居中导航坞绝不与之重叠）
+    // 1. 顶部右侧操作集群（先定位右侧，确保居中导航坞绝不与之重叠）
     int btnH = S(32);
     int btnY = (topBarH - btnH) / 2;
     int rx = clientW - pad;
@@ -861,19 +851,22 @@ void MainWindow::LayoutControls(int clientW, int clientH) {
     MoveWindow(btnRefresh_, rx - refreshW, btnY, refreshW, btnH, TRUE);
     rx -= refreshW + S(8);
 
-    int rangeSegW = S(compact ? 42 : 48);
+    int rangeSegW = S(compact ? 42 : 46);
+    int customSegW = (state_.rangeIndex == 4) ? S(compact ? 84 : 94) : S(compact ? 48 : 54);
     int rangeDockPad = S(3);
-    int rangeDockW = rangeSegW * 4 + rangeDockPad * 2;
+    int rangeDockW = rangeSegW * 4 + customSegW + rangeDockPad * 2;
     rcRangeDock_ = { rx - rangeDockW, btnY, rx, btnY + btnH };
     if (state_.activeNav != 3) {
-        for (int i = 0; i < 4; ++i) {
-            int sx = rcRangeDock_.left + rangeDockPad + i * rangeSegW;
-            clickRegions_.push_back({ { sx, btnY + rangeDockPad, sx + rangeSegW, btnY + btnH - rangeDockPad }, 5, i, {} });
+        int sx = rcRangeDock_.left + rangeDockPad;
+        for (int i = 0; i < 5; ++i) {
+            int segW = (i == 4) ? customSegW : rangeSegW;
+            clickRegions_.push_back({ { sx, btnY + rangeDockPad, sx + segW, btnY + btnH - rangeDockPad }, 5, i, {} });
+            sx += segW;
         }
     }
 
-    // 3. 顶部居中 Fluent 2 导航分段坞（自适应安全留白）
-    int leftBound = rcProbePill_.right + S(10);
+    // 2. 顶部居中导航分段坞（自适应安全留白）
+    int leftBound = pad;
     int rightBound = (state_.activeNav != 3) ? (rcRangeDock_.left - S(10)) : (clientW - pad);
     int maxNavW = std::max<int>(S(260), rightBound - leftBound);
     int navDockPad = S(4);
@@ -989,7 +982,25 @@ void MainWindow::LayoutControls(int clientW, int clientH) {
         ListView_SetColumnWidth(lvOvSingle_, 4, sDown);
         ListView_SetColumnWidth(lvOvSingle_, 5, sUp);
 
-        // 右侧双实时列表
+        // 右侧双实时列表及标题行右侧紧凑搜索框
+        auto layoutLiveSearch = [&](const RECT& cardRc, const std::wstring& kw, HWND edt, RECT& outBox, RECT& outClear, int clearKind) {
+            int srchH = S(26);
+            int srchY = cardRc.top + S(9);
+            int minLeft = cardRc.left + S(124);
+            int rightEdge = cardRc.right - S(12);
+            int maxW = std::max<int>(S(96), rightEdge - minLeft);
+            int srchW = std::min<int>(maxW, std::clamp((rightBodyW * 42) / 100, S(130), S(210)));
+            outBox = { rightEdge - srchW, srchY, rightEdge, srchY + srchH };
+            outClear = { outBox.right - S(24), srchY + S(3), outBox.right - S(3), srchY + srchH - S(3) };
+            if (!kw.empty()) {
+                clickRegions_.push_back({ outClear, clearKind, 0, {} });
+            }
+            int edtRight = kw.empty() ? (outBox.right - S(8)) : (outClear.left - S(2));
+            MoveWindow(edt, outBox.left + S(26), srchY + S(4), std::max<int>(S(40), edtRight - (outBox.left + S(26))), S(18), TRUE);
+        };
+        layoutLiveSearch(rcLiveDownCard_, state_.liveDownSearch, edtLiveDownSearch_, rcLiveDownSearchBox_, rcLiveDownClearBtn_, 17);
+        layoutLiveSearch(rcLiveUpCard_,   state_.liveUpSearch,   edtLiveUpSearch_,   rcLiveUpSearchBox_,   rcLiveUpClearBtn_,   18);
+
         int liveLvW = rightBodyW - S(24);
         int dTblTop = rcLiveDownCard_.top + S(42);
         int uTblTop = rcLiveUpCard_.top + S(42);
@@ -1134,8 +1145,8 @@ void MainWindow::LayoutControls(int clientW, int clientH) {
         int gy = rcContent_.top + S(2);
         int colGap = S(compact ? 14 : 16);
         int rowGap = S(14);
-        int barH = S(52);
-        int barGap = S(12);
+        int barH = S(42);
+        int barGap = S(14);
 
         int availCardsH = std::max<int>(S(380), ch - S(2) - barH - barGap);
         int row1H = std::clamp((availCardsH - rowGap) * 40 / 100, S(162), S(196));
@@ -1258,10 +1269,10 @@ void MainWindow::LayoutControls(int clientW, int clientH) {
         MoveWindow(btnOpenDir_, c4Left, maintY, openW, S(32), TRUE);
         MoveWindow(btnClearDb_, c4Left + openW + S(12), maintY, clrW, S(32), TRUE);
 
-        // 底部统一操作栏：右侧主保存按钮
+        // 底部操作区：右对齐主保存按钮（无冗余状态圆点与底栏卡片）
         int saveW = S(124);
         int saveH = S(34);
-        MoveWindow(btnSaveSet_, rcSetActionBar_.right - S(18) - saveW, rcSetActionBar_.top + (barH - saveH) / 2, saveW, saveH, TRUE);
+        MoveWindow(btnSaveSet_, rcSetActionBar_.right - saveW, rcSetActionBar_.top + (barH - saveH) / 2, saveW, saveH, TRUE);
     }
 }
 
@@ -1305,7 +1316,6 @@ void MainWindow::OnPaint() {
 }
 
 void MainWindow::PaintTopCommandBar(HDC hdc, Gdiplus::Graphics& g) {
-    auto S = [&](int px) { return res_.S(px); };
     float sf = res_.Sf(1.0f);
 
     FillRect(hdc, &rcTopBar_, res_.brSurface);
@@ -1316,52 +1326,10 @@ void MainWindow::PaintTopCommandBar(HDC hdc, Gdiplus::Graphics& g) {
     SelectObject(hdc, oldPen);
     DeleteObject(sep);
 
-    // 1. 左侧品牌徽标与名称
-    float logoSz = 26.0f * sf;
-    float logoX = 20.0f * sf;
-    float logoY = (static_cast<float>(rcTopBar_.bottom) - logoSz) * 0.5f;
-    DrawVectorIcon(g, VectorIconId::Logo, logoX, logoY, logoSz, ThemePalette::Accent, 1.8f * sf);
+    HGDIOBJ oldFont = SelectObject(hdc, res_.fontRegular);
 
-    RECT brandRc{ S(54), 0, S(154), rcTopBar_.bottom };
-    HGDIOBJ oldFont = SelectObject(hdc, res_.fontBrand);
-    SetTextColor(hdc, ThemePalette::TextPrimary);
-    DrawTextW(hdc, L"TrafficLens", -1, &brandRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-    // 2. 紧凑探针状态胶囊
-    bool pillHovered = false;
-    for (size_t i = 0; i < clickRegions_.size(); ++i) {
-        if (clickRegions_[i].kind == 7 && static_cast<int>(i) == hoveredRegionIdx_) pillHovered = true;
-    }
-    bool anyConnected = (liveSummary_.proxyEnabled && liveSummary_.proxyConnected) ||
-                        (liveSummary_.etwEnabled && liveSummary_.etwConnected);
-    COLORREF dotCol = anyConnected ? ThemePalette::Emerald : ThemePalette::Amber;
-    DrawRoundRectAA(g, rcProbePill_, 14.0f * sf,
-        ToGpColor(pillHovered ? ThemePalette::BgMuted : ThemePalette::BgSurfaceAlt),
-        ToGpColor(ThemePalette::BorderSubtle), 1.0f);
-
-    float dotR = 3.5f * sf;
-    float dotCx = static_cast<float>(rcProbePill_.left) + 12.0f * sf;
-    float dotCy = (static_cast<float>(rcProbePill_.top) + static_cast<float>(rcProbePill_.bottom)) * 0.5f;
-    Gdiplus::SolidBrush halo(ToGpColor(dotCol, 60));
-    g.FillEllipse(&halo, dotCx - dotR * 1.9f, dotCy - dotR * 1.9f, dotR * 3.8f, dotR * 3.8f);
-    Gdiplus::SolidBrush dotBr(ToGpColor(dotCol));
-    g.FillEllipse(&dotBr, dotCx - dotR, dotCy - dotR, dotR * 2.0f, dotR * 2.0f);
-
-    std::wstring probeLbl;
-    if (liveSummary_.proxyEnabled && liveSummary_.etwEnabled) {
-        probeLbl = Localization::TW("Status.Proxy") + L" + ETW";
-    } else if (liveSummary_.etwEnabled) {
-        probeLbl = L"ETW · " + Localization::TW(liveSummary_.etwConnected ? "Status.Running" : (EtwNetworkProbe::IsAdministrator() ? "Status.Waiting" : "Status.NeedAdmin"));
-    } else {
-        probeLbl = Localization::TW("Status.Proxy") + L" · " + Localization::TW(liveSummary_.proxyConnected ? "Status.Connected" : "Status.Waiting");
-    }
-    RECT pTxtRc{ rcProbePill_.left + S(22), rcProbePill_.top, rcProbePill_.right - S(8), rcProbePill_.bottom };
-    SelectObject(hdc, res_.fontSmall);
-    SetTextColor(hdc, ThemePalette::TextBody);
-    DrawTextW(hdc, probeLbl.c_str(), -1, &pTxtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    // 3. 居中 Fluent 2 导航分段坞
-    DrawRoundRectAA(g, rcNavDock_, 10.0f * sf, ToGpColor(ThemePalette::BgDockTrack), ToGpColor(ThemePalette::BorderSubtle, 120), 1.0f);
+    // 1. 居中 Windows 11 风格中性导航分段坞
+    DrawRoundRectAA(g, rcNavDock_, 8.0f * sf, ToGpColor(ThemePalette::BgDockTrack), ToGpColor(ThemePalette::BorderSubtle), 1.0f);
 
     static constexpr const char* NavKeys[4] = { "Nav.Overview", "Nav.Audit", "Nav.Watchlist", "Nav.Settings" };
     static constexpr VectorIconId NavIcons[4] = {
@@ -1376,10 +1344,10 @@ void MainWindow::PaintTopCommandBar(HDC hdc, Gdiplus::Graphics& g) {
 
         if (active) {
             RECT sh{ r.rect.left, r.rect.top + 1, r.rect.right, r.rect.bottom + 1 };
-            DrawRoundRectAA(g, sh, 8.0f * sf, Gdiplus::Color(18, 15, 23, 42), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-            DrawRoundRectAA(g, r.rect, 8.0f * sf, ToGpColor(ThemePalette::BgSurface), Gdiplus::Color(140, 226, 232, 240), 1.0f);
+            DrawRoundRectAA(g, sh, 6.0f * sf, Gdiplus::Color(14, 0, 0, 0), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+            DrawRoundRectAA(g, r.rect, 6.0f * sf, ToGpColor(ThemePalette::BgSurface), ToGpColor(ThemePalette::BorderStrong, 150), 1.0f);
         } else if (hovered) {
-            DrawRoundRectAA(g, r.rect, 8.0f * sf, Gdiplus::Color(150, 255, 255, 255), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+            DrawRoundRectAA(g, r.rect, 6.0f * sf, Gdiplus::Color(150, 255, 255, 255), Gdiplus::Color(0, 0, 0, 0), 0.0f);
         }
 
         std::wstring lbl = Localization::TW(NavKeys[r.index]);
@@ -1394,18 +1362,18 @@ void MainWindow::PaintTopCommandBar(HDC hdc, Gdiplus::Graphics& g) {
         float iy = static_cast<float>(r.rect.top) + (static_cast<float>(r.rect.bottom - r.rect.top) - iconSz) * 0.5f;
 
         DrawVectorIcon(g, NavIcons[r.index], sx, iy, iconSz,
-            active ? ThemePalette::Accent : ThemePalette::TextSecondary, 1.6f * sf);
+            active ? ThemePalette::TextPrimary : ThemePalette::TextSecondary, 1.55f * sf);
 
         RECT tr{ static_cast<LONG>(std::round(sx + iconSz + iconGap)), r.rect.top, r.rect.right - 2, r.rect.bottom };
         SetTextColor(hdc, active ? ThemePalette::TextPrimary : ThemePalette::TextSecondary);
         DrawTextW(hdc, lbl.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
 
-    // 4. 右侧 4 段式时间周期快速切换（非设置页显示）
+    // 3. 右侧 5 段式时间周期快速切换（含自定义日期范围，非设置页显示）
     if (state_.activeNav != 3) {
-        DrawRoundRectAA(g, rcRangeDock_, 8.0f * sf, ToGpColor(ThemePalette::BgDockTrack), ToGpColor(ThemePalette::BorderSubtle, 120), 1.0f);
-        static constexpr const char* RangeKeys[4] = {
-            "Toolbar.Range.Today", "Toolbar.Range.7d", "Toolbar.Range.30d", "Toolbar.Range.All"
+        DrawRoundRectAA(g, rcRangeDock_, 6.0f * sf, ToGpColor(ThemePalette::BgDockTrack), ToGpColor(ThemePalette::BorderSubtle), 1.0f);
+        static constexpr const char* RangeKeys[5] = {
+            "Toolbar.Range.Today", "Toolbar.Range.7d", "Toolbar.Range.30d", "Toolbar.Range.All", "Toolbar.Range.Custom"
         };
         for (size_t i = 0; i < clickRegions_.size(); ++i) {
             const auto& r = clickRegions_[i];
@@ -1413,14 +1381,14 @@ void MainWindow::PaintTopCommandBar(HDC hdc, Gdiplus::Graphics& g) {
             bool active = (state_.rangeIndex == r.index);
             bool hovered = (static_cast<int>(i) == hoveredRegionIdx_);
             if (active) {
-                DrawRoundRectAA(g, r.rect, 6.0f * sf, ToGpColor(ThemePalette::BgSurface), Gdiplus::Color(150, 226, 232, 240), 1.0f);
+                DrawRoundRectAA(g, r.rect, 5.0f * sf, ToGpColor(ThemePalette::BgSurface), ToGpColor(ThemePalette::BorderStrong, 150), 1.0f);
             } else if (hovered) {
-                DrawRoundRectAA(g, r.rect, 6.0f * sf, Gdiplus::Color(140, 255, 255, 255), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+                DrawRoundRectAA(g, r.rect, 5.0f * sf, Gdiplus::Color(150, 255, 255, 255), Gdiplus::Color(0, 0, 0, 0), 0.0f);
             }
             SelectObject(hdc, active ? res_.fontHeader : res_.fontSmall);
             SetTextColor(hdc, active ? ThemePalette::TextPrimary : ThemePalette::TextSecondary);
-            std::wstring lbl = Localization::TW(RangeKeys[r.index]);
-            DrawTextW(hdc, lbl.c_str(), -1, const_cast<LPRECT>(&r.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            std::wstring lbl = (r.index == 4 && active) ? GetCustomRangeSegmentLabelW() : Localization::TW(RangeKeys[r.index]);
+            DrawTextW(hdc, lbl.c_str(), -1, const_cast<LPRECT>(&r.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
     }
 
@@ -1433,7 +1401,7 @@ void MainWindow::PaintOverviewCanvas(HDC hdc, Gdiplus::Graphics& g) {
     HGDIOBJ oldFont = SelectObject(hdc, res_.fontRegular);
 
     // 1. 左侧：统一口径 KPI 矩阵卡片
-    DrawElevatedCard(g, rcScopeMatrixCard_, 14.0f * sf);
+    DrawElevatedCard(g, rcScopeMatrixCard_, 10.0f * sf);
 
     int64_t proxyTotal = overviewStats_.ProxyTotalBytes();
     int64_t allTotal = proxyTotal + overviewStats_.directBytes + overviewStats_.systemEtwBytes;
@@ -1444,58 +1412,46 @@ void MainWindow::PaintOverviewCanvas(HDC hdc, Gdiplus::Graphics& g) {
 
         bool selected = (state_.scope == reg.tag);
         bool hovered = (static_cast<int>(i) == hoveredRegionIdx_);
+        bool isProxy = (reg.tag == "PROXY");
+        const auto& acc = GetSystemAccent();
 
-        COLORREF accentCol = ThemePalette::TextPrimary;
-        COLORREF softFill  = ThemePalette::BgMuted;
-        COLORREF badgeBg   = ThemePalette::BgDockTrack;
-        VectorIconId icon  = VectorIconId::Layers;
+        VectorIconId icon = VectorIconId::Layers;
         std::wstring label;
         int64_t valBytes = 0;
 
         if (reg.tag == "ALL") {
             label = Localization::TW("Kpi.AllTotal");
             valBytes = allTotal;
-            accentCol = ThemePalette::TextPrimary;
-            softFill  = ThemePalette::BgSurfaceAlt;
-            badgeBg   = ThemePalette::BgDockTrack;
-            icon      = VectorIconId::Layers;
-        } else if (reg.tag == "PROXY") {
+            icon = VectorIconId::Layers;
+        } else if (isProxy) {
             label = Localization::TW("Kpi.ProxyTotal");
             valBytes = proxyTotal;
-            accentCol = ThemePalette::Accent;
-            softFill  = ThemePalette::AccentSoft;
-            badgeBg   = ThemePalette::AccentPillBg;
-            icon      = VectorIconId::Globe;
+            icon = VectorIconId::Globe;
         } else if (reg.tag == "DIRECT") {
             label = Localization::TW("Kpi.DirectTotal");
             valBytes = overviewStats_.directBytes;
-            accentCol = ThemePalette::Green;
-            softFill  = ThemePalette::GreenSoft;
-            badgeBg   = ThemePalette::GreenPillBg;
-            icon      = VectorIconId::Direct;
+            icon = VectorIconId::Direct;
         } else if (reg.tag == "SYSTEM") {
             label = Localization::TW("Kpi.SystemTotal");
             valBytes = overviewStats_.systemEtwBytes;
-            accentCol = ThemePalette::Purple;
-            softFill  = ThemePalette::PurpleSoft;
-            badgeBg   = ThemePalette::PurplePillBg;
-            icon      = VectorIconId::Shield;
+            icon = VectorIconId::Shield;
         }
 
         if (selected) {
-            DrawRoundRectAA(g, reg.rect, 10.0f * sf, ToGpColor(softFill), ToGpColor(accentCol, 150), 1.5f);
+            COLORREF selFill = isProxy ? acc.soft : ThemePalette::BgHover;
+            COLORREF selBorder = isProxy ? acc.base : ThemePalette::InkStrong;
+            DrawRoundRectAA(g, reg.rect, 7.0f * sf, ToGpColor(selFill), ToGpColor(selBorder), 1.25f);
         } else if (hovered) {
-            DrawRoundRectAA(g, reg.rect, 10.0f * sf, ToGpColor(ThemePalette::BgHover), ToGpColor(ThemePalette::BorderSubtle), 1.0f);
+            DrawRoundRectAA(g, reg.rect, 7.0f * sf, ToGpColor(ThemePalette::BgSurfaceAlt), ToGpColor(ThemePalette::BorderSubtle), 1.0f);
         }
 
-        // 图标徽章 + 口径名称 + 占比标签
+        // 极简图标 + 口径名称 + 占比（代理流量复用按钮系统强调色，其余保持黑白灰）
         int padX = S(14);
-        float badgeSz = 22.0f * sf;
+        float icSz = 14.0f * sf;
         float bx = static_cast<float>(reg.rect.left + padX);
-        float by = static_cast<float>(reg.rect.top + S(12));
-        Gdiplus::SolidBrush bbr(ToGpColor(badgeBg));
-        g.FillEllipse(&bbr, bx, by, badgeSz, badgeSz);
-        DrawVectorIcon(g, icon, bx + 4.5f * sf, by + 4.5f * sf, 13.0f * sf, accentCol, 1.5f * sf);
+        float by = static_cast<float>(reg.rect.top + S(16));
+        COLORREF iconCol = isProxy ? acc.base : (selected ? ThemePalette::TextPrimary : ThemePalette::TextSecondary);
+        DrawVectorIcon(g, icon, bx, by, icSz, iconCol, 1.5f * sf);
 
         int pctReserveW = S(12);
         if (reg.tag != "ALL" && allTotal > 0) {
@@ -1507,58 +1463,58 @@ void MainWindow::PaintOverviewCanvas(HDC hdc, Gdiplus::Graphics& g) {
             int pctW = pctSz.cx + S(4);
             pctReserveW = pctW + S(16);
             RECT pctRc{ reg.rect.right - S(12) - pctW, reg.rect.top + S(10), reg.rect.right - S(12), reg.rect.top + S(36) };
-            SetTextColor(hdc, accentCol);
+            SetTextColor(hdc, isProxy ? acc.base : (selected ? ThemePalette::TextPrimary : ThemePalette::TextSecondary));
             DrawTextW(hdc, pctStr.c_str(), -1, &pctRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
 
         RECT lblRc{
-            reg.rect.left + padX + S(28),
+            reg.rect.left + padX + S(20),
             reg.rect.top + S(12),
-            std::max<LONG>(reg.rect.left + padX + S(36), reg.rect.right - pctReserveW),
+            std::max<LONG>(reg.rect.left + padX + S(32), reg.rect.right - pctReserveW),
             reg.rect.top + S(34)
         };
         SelectObject(hdc, res_.fontSmall);
-        SetTextColor(hdc, ThemePalette::TextSecondary);
+        SetTextColor(hdc, isProxy ? acc.base : (selected ? ThemePalette::TextBody : ThemePalette::TextSecondary));
         DrawTextW(hdc, label.c_str(), -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         RECT valRc{ reg.rect.left + padX, reg.rect.top + S(42), reg.rect.right - S(10), reg.rect.bottom - S(10) };
         SelectObject(hdc, res_.fontKpi);
-        SetTextColor(hdc, selected || reg.tag == "ALL" ? accentCol : ThemePalette::TextPrimary);
+        SetTextColor(hdc, (isProxy && selected) ? acc.base : ThemePalette::TextPrimary);
         DrawTextW(hdc, FormatBytesW(valBytes).c_str(), -1, &valRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     // 2. 右侧：实时吞吐波形遥测卡
-    DrawElevatedCard(g, rcSparklineCard_, 14.0f * sf);
+    DrawElevatedCard(g, rcSparklineCard_, 10.0f * sf);
     int spPad = S(16);
     int topRowY = rcSparklineCard_.top + S(12);
     int midX = (rcSparklineCard_.left + rcSparklineCard_.right) / 2;
 
     // 左半：下载速率
-    DrawVectorIcon(g, VectorIconId::DownArrow, static_cast<float>(rcSparklineCard_.left + spPad), static_cast<float>(topRowY + S(4)), 13.0f * sf, ThemePalette::Emerald, 1.8f * sf);
+    DrawVectorIcon(g, VectorIconId::DownArrow, static_cast<float>(rcSparklineCard_.left + spPad), static_cast<float>(topRowY + S(4)), 13.0f * sf, ThemePalette::InkStrong, 1.75f * sf);
     RECT dnValRc{ rcSparklineCard_.left + spPad + S(18), topRowY, midX - S(6), topRowY + S(22) };
     SelectObject(hdc, res_.fontKpiSm);
     SetTextColor(hdc, ThemePalette::TextPrimary);
     DrawTextW(hdc, FormatRateW(liveSummary_.liveDownloadBps).c_str(), -1, &dnValRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // 右半：上传速率
-    DrawVectorIcon(g, VectorIconId::UpArrow, static_cast<float>(midX + S(6)), static_cast<float>(topRowY + S(4)), 13.0f * sf, ThemePalette::Indigo, 1.8f * sf);
+    DrawVectorIcon(g, VectorIconId::UpArrow, static_cast<float>(midX + S(6)), static_cast<float>(topRowY + S(4)), 13.0f * sf, ThemePalette::InkMedium, 1.75f * sf);
     RECT upValRc{ midX + S(24), topRowY, rcSparklineCard_.right - spPad, topRowY + S(22) };
-    SetTextColor(hdc, ThemePalette::TextBody);
+    SetTextColor(hdc, ThemePalette::TextSecondary);
     DrawTextW(hdc, FormatRateW(liveSummary_.liveUploadBps).c_str(), -1, &upValRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     RECT sparkRc{ rcSparklineCard_.left + spPad, rcSparklineCard_.top + S(40), rcSparklineCard_.right - spPad, rcSparklineCard_.bottom - S(10) };
     DrawSparklineChart(g, sparkRc, rateHistory_, res_.dpi);
 
     // 3. 左下主体：全高流量消耗排行卡片
-    DrawElevatedCard(g, rcOvRankCard_, 14.0f * sf);
-    DrawVectorIcon(g, VectorIconId::Audit, static_cast<float>(rcOvRankCard_.left + S(16)), static_cast<float>(rcOvRankCard_.top + S(16)), 15.0f * sf, ThemePalette::Accent, 1.8f * sf);
+    DrawElevatedCard(g, rcOvRankCard_, 10.0f * sf);
+    DrawVectorIcon(g, VectorIconId::Audit, static_cast<float>(rcOvRankCard_.left + S(16)), static_cast<float>(rcOvRankCard_.top + S(16)), 15.0f * sf, ThemePalette::TextBody, 1.7f * sf);
     RECT rankTitleRc{ rcOvRankCard_.left + S(38), rcOvRankCard_.top + S(10), rcOvModeDock_.left - S(10), rcOvRankCard_.top + S(38) };
     SelectObject(hdc, res_.fontSection);
     SetTextColor(hdc, ThemePalette::TextPrimary);
     DrawTextW(hdc, Localization::TW("Overview.RankTitle").c_str(), -1, &rankTitleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     // 分段模式坞
-    DrawRoundRectAA(g, rcOvModeDock_, 8.0f * sf, ToGpColor(ThemePalette::BgDockTrack), ToGpColor(ThemePalette::BorderSubtle, 120), 1.0f);
+    DrawRoundRectAA(g, rcOvModeDock_, 6.0f * sf, ToGpColor(ThemePalette::BgDockTrack), ToGpColor(ThemePalette::BorderSubtle), 1.0f);
     static constexpr const char* ModeKeys[3] = { "Overview.Mode.Combined", "Overview.Mode.Process", "Overview.Mode.Host" };
     for (size_t i = 0; i < clickRegions_.size(); ++i) {
         const auto& reg = clickRegions_[i];
@@ -1566,9 +1522,9 @@ void MainWindow::PaintOverviewCanvas(HDC hdc, Gdiplus::Graphics& g) {
         bool active = (state_.overviewMode == reg.index);
         bool hovered = (static_cast<int>(i) == hoveredRegionIdx_);
         if (active) {
-            DrawRoundRectAA(g, reg.rect, 6.0f * sf, ToGpColor(ThemePalette::BgSurface), Gdiplus::Color(150, 226, 232, 240), 1.0f);
+            DrawRoundRectAA(g, reg.rect, 5.0f * sf, ToGpColor(ThemePalette::BgSurface), ToGpColor(ThemePalette::BorderStrong, 150), 1.0f);
         } else if (hovered) {
-            DrawRoundRectAA(g, reg.rect, 6.0f * sf, Gdiplus::Color(140, 255, 255, 255), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+            DrawRoundRectAA(g, reg.rect, 5.0f * sf, Gdiplus::Color(150, 255, 255, 255), Gdiplus::Color(0, 0, 0, 0), 0.0f);
         }
         SelectObject(hdc, active ? res_.fontHeader : res_.fontSmall);
         SetTextColor(hdc, active ? ThemePalette::TextPrimary : ThemePalette::TextSecondary);
@@ -1580,8 +1536,8 @@ void MainWindow::PaintOverviewCanvas(HDC hdc, Gdiplus::Graphics& g) {
     for (size_t i = 0; i < clickRegions_.size(); ++i) {
         if (clickRegions_[i].kind == 6 && static_cast<int>(i) == hoveredRegionIdx_) limHover = true;
     }
-    DrawRoundRectAA(g, rcOvLimitPill_, 8.0f * sf,
-        ToGpColor(limHover ? ThemePalette::BgMuted : ThemePalette::BgSurface),
+    DrawRoundRectAA(g, rcOvLimitPill_, 6.0f * sf,
+        ToGpColor(limHover ? ThemePalette::BgHover : ThemePalette::BgSurface),
         ToGpColor(ThemePalette::BorderStrong), 1.0f);
     RECT limTxtRc{ rcOvLimitPill_.left + S(10), rcOvLimitPill_.top, rcOvLimitPill_.right - S(20), rcOvLimitPill_.bottom };
     SelectObject(hdc, res_.fontSmall);
@@ -1593,7 +1549,11 @@ void MainWindow::PaintOverviewCanvas(HDC hdc, Gdiplus::Graphics& g) {
         10.0f * sf, ThemePalette::TextSecondary, 1.5f * sf);
 
     // 第 2 行：概览排行圆角搜索筛选框 + 矢量放大镜 + 清除按钮 + 命中计数
-    DrawRoundRectAA(g, rcOvSearchBox_, 8.0f * sf, ToGpColor(ThemePalette::BgSurfaceAlt), ToGpColor(ThemePalette::BorderStrong), 1.0f);
+    bool ovSearchFocused = (focusedEdit_ == edtOvSearch_);
+    DrawRoundRectAA(g, rcOvSearchBox_, 6.0f * sf,
+        ToGpColor(ThemePalette::BgSurfaceAlt),
+        ToGpColor(ovSearchFocused ? GetSystemAccent().base : ThemePalette::BorderStrong),
+        ovSearchFocused ? 1.5f : 1.0f);
     float ovSrchIcon = 12.5f * sf;
     DrawVectorIcon(g, VectorIconId::Search,
         static_cast<float>(rcOvSearchBox_.left) + 10.0f * sf,
@@ -1618,37 +1578,63 @@ void MainWindow::PaintOverviewCanvas(HDC hdc, Gdiplus::Graphics& g) {
         ? Localization::F1W("Overview.ResultCount", std::to_wstring(ovCount))
         : Localization::F1W("Overview.FilteredCount", std::to_wstring(ovCount));
     SelectObject(hdc, res_.fontSmall);
-    SetTextColor(hdc, state_.overviewSearch.empty() ? ThemePalette::TextMuted : ThemePalette::Accent);
+    SetTextColor(hdc, state_.overviewSearch.empty() ? ThemePalette::TextMuted : ThemePalette::TextPrimary);
     DrawTextW(hdc, ovCntText.c_str(), -1, &rcOvCountLbl_, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // 4. 右侧双堆叠实时卡片（实时下载 / 实时上传）
-    auto drawLiveHeader = [&](const RECT& cardRc, VectorIconId ic, COLORREF accent, COLORREF badgeBg, std::string_view key) {
-        DrawElevatedCard(g, cardRc, 14.0f * sf);
-        float bSz = 22.0f * sf;
-        float bx = static_cast<float>(cardRc.left + S(14));
-        float by = static_cast<float>(cardRc.top + S(11));
-        Gdiplus::SolidBrush bbr(ToGpColor(badgeBg));
-        g.FillEllipse(&bbr, bx, by, bSz, bSz);
-        DrawVectorIcon(g, ic, bx + 4.5f * sf, by + 4.5f * sf, 13.0f * sf, accent, 1.7f * sf);
+    // 4. 右侧双堆叠实时卡片（极简单色图标 + 标题 + 右侧紧凑筛选框）
+    auto drawLiveHeader = [&](const RECT& cardRc, VectorIconId ic, COLORREF iconCol, std::string_view key,
+                              const RECT& srchBox, const RECT& clrBtn, HWND edt, const std::wstring& kw, int clearKind) {
+        DrawElevatedCard(g, cardRc, 10.0f * sf);
+        float icSz = 14.0f * sf;
+        float bx = static_cast<float>(cardRc.left + S(16));
+        float by = static_cast<float>(cardRc.top + S(15));
+        DrawVectorIcon(g, ic, bx, by, icSz, iconCol, 1.7f * sf);
 
-        RECT tr{ cardRc.left + S(44), cardRc.top + S(10), cardRc.right - S(16), cardRc.top + S(36) };
+        RECT tr{ cardRc.left + S(36), cardRc.top + S(9), std::max<LONG>(cardRc.left + S(60), srchBox.left - S(8)), cardRc.top + S(35) };
         SelectObject(hdc, res_.fontSection);
         SetTextColor(hdc, ThemePalette::TextPrimary);
-        DrawTextW(hdc, Localization::TW(key).c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(hdc, Localization::TW(key).c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        bool focused = (focusedEdit_ == edt);
+        DrawRoundRectAA(g, srchBox, 6.0f * sf,
+            ToGpColor(ThemePalette::BgSurfaceAlt),
+            ToGpColor(focused ? GetSystemAccent().base : ThemePalette::BorderStrong),
+            focused ? 1.5f : 1.0f);
+        float sIcon = 12.0f * sf;
+        DrawVectorIcon(g, VectorIconId::Search,
+            static_cast<float>(srchBox.left) + 8.5f * sf,
+            static_cast<float>(srchBox.top) + (static_cast<float>(srchBox.bottom - srchBox.top) - sIcon) * 0.5f,
+            sIcon, ThemePalette::TextMuted, 1.45f * sf);
+        if (!kw.empty()) {
+            bool clrHover = false;
+            for (size_t i = 0; i < clickRegions_.size(); ++i) {
+                if (clickRegions_[i].kind == clearKind && static_cast<int>(i) == hoveredRegionIdx_) clrHover = true;
+            }
+            if (clrHover) {
+                DrawRoundRectAA(g, clrBtn, 4.0f * sf, ToGpColor(ThemePalette::BgDockTrack), ToGpColor(ThemePalette::BgDockTrack, 0), 0.0f);
+            }
+            float cxSz = 9.5f * sf;
+            DrawVectorIcon(g, VectorIconId::Close,
+                static_cast<float>(clrBtn.left) + (static_cast<float>(clrBtn.right - clrBtn.left) - cxSz) * 0.5f,
+                static_cast<float>(clrBtn.top) + (static_cast<float>(clrBtn.bottom - clrBtn.top) - cxSz) * 0.5f,
+                cxSz, clrHover ? ThemePalette::TextPrimary : ThemePalette::TextMuted, 1.45f * sf);
+        }
     };
 
-    drawLiveHeader(rcLiveDownCard_, VectorIconId::DownArrow, ThemePalette::Green,  ThemePalette::GreenPillBg,  "Overview.LiveDownload");
-    drawLiveHeader(rcLiveUpCard_,   VectorIconId::UpArrow,   ThemePalette::Indigo, ThemePalette::PurplePillBg, "Overview.LiveUpload");
+    drawLiveHeader(rcLiveDownCard_, VectorIconId::DownArrow, ThemePalette::InkStrong, "Overview.LiveDownload",
+        rcLiveDownSearchBox_, rcLiveDownClearBtn_, edtLiveDownSearch_, state_.liveDownSearch, 17);
+    drawLiveHeader(rcLiveUpCard_,   VectorIconId::UpArrow,   ThemePalette::InkMedium, "Overview.LiveUpload",
+        rcLiveUpSearchBox_, rcLiveUpClearBtn_, edtLiveUpSearch_, state_.liveUpSearch, 18);
 
     SelectObject(hdc, oldFont);
 }
 
 void MainWindow::PaintAuditCanvas(HDC hdc, Gdiplus::Graphics& g) {
     float sf = res_.Sf(1.0f);
-    DrawElevatedCard(g, rcAuditCard_, 14.0f * sf);
+    DrawElevatedCard(g, rcAuditCard_, 10.0f * sf);
 
-    // 7 维度 Fluent 分段坞
-    DrawRoundRectAA(g, rcAuditDimDock_, 9.0f * sf, ToGpColor(ThemePalette::BgDockTrack), ToGpColor(ThemePalette::BorderSubtle, 120), 1.0f);
+    // 7 维度中性分段坞
+    DrawRoundRectAA(g, rcAuditDimDock_, 6.0f * sf, ToGpColor(ThemePalette::BgDockTrack), ToGpColor(ThemePalette::BorderSubtle), 1.0f);
     static constexpr const char* DimKeys[7] = {
         "Audit.Dim.Process", "Audit.Dim.Host", "Audit.Dim.Ip",
         "Audit.Dim.Port", "Audit.Dim.Rule", "Audit.Dim.Outbound", "Audit.Dim.Live"
@@ -1660,23 +1646,27 @@ void MainWindow::PaintAuditCanvas(HDC hdc, Gdiplus::Graphics& g) {
         bool active = (state_.auditDim == reg.index);
         bool hovered = (static_cast<int>(i) == hoveredRegionIdx_);
         if (active) {
-            DrawRoundRectAA(g, reg.rect, 7.0f * sf, ToGpColor(ThemePalette::BgSurface), Gdiplus::Color(150, 226, 232, 240), 1.0f);
+            DrawRoundRectAA(g, reg.rect, 5.0f * sf, ToGpColor(ThemePalette::BgSurface), ToGpColor(ThemePalette::BorderStrong, 150), 1.0f);
         } else if (hovered) {
-            DrawRoundRectAA(g, reg.rect, 7.0f * sf, Gdiplus::Color(140, 255, 255, 255), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+            DrawRoundRectAA(g, reg.rect, 5.0f * sf, Gdiplus::Color(150, 255, 255, 255), Gdiplus::Color(0, 0, 0, 0), 0.0f);
         }
         SelectObject(hdc, active ? res_.fontHeader : res_.fontSmall);
-        SetTextColor(hdc, active ? ThemePalette::Accent : ThemePalette::TextSecondary);
+        SetTextColor(hdc, active ? ThemePalette::TextPrimary : ThemePalette::TextSecondary);
         DrawTextW(hdc, Localization::TW(DimKeys[reg.index]).c_str(), -1, const_cast<LPRECT>(&reg.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     SelectObject(hdc, of);
 
-    // 现代无凹陷圆角搜索框 + 矢量放大镜图标 + 清除按钮
-    DrawRoundRectAA(g, rcAuditSearchBox_, 9.0f * sf, ToGpColor(ThemePalette::BgSurfaceAlt), ToGpColor(ThemePalette::BorderStrong), 1.0f);
+    // 现代圆角搜索框 + 矢量放大镜图标 + 清除按钮
+    bool auSearchFocused = (focusedEdit_ == edtSearch_);
+    DrawRoundRectAA(g, rcAuditSearchBox_, 6.0f * sf,
+        ToGpColor(ThemePalette::BgSurfaceAlt),
+        ToGpColor(auSearchFocused ? GetSystemAccent().base : ThemePalette::BorderStrong),
+        auSearchFocused ? 1.5f : 1.0f);
     float iconSz = 13.5f * sf;
     DrawVectorIcon(g, VectorIconId::Search,
         static_cast<float>(rcAuditSearchBox_.left) + 11.0f * sf,
         static_cast<float>(rcAuditSearchBox_.top) + (static_cast<float>(rcAuditSearchBox_.bottom - rcAuditSearchBox_.top) - iconSz) * 0.5f,
-        iconSz, ThemePalette::TextMuted, 1.6f * sf);
+        iconSz, ThemePalette::TextMuted, 1.55f * sf);
     if (!state_.auditSearch.empty()) {
         bool clrHover = false;
         for (size_t i = 0; i < clickRegions_.size(); ++i) {
@@ -1696,19 +1686,14 @@ void MainWindow::PaintAuditCanvas(HDC hdc, Gdiplus::Graphics& g) {
 void MainWindow::PaintWatchlistCanvas(HDC hdc, Gdiplus::Graphics& g) {
     auto S = [&](int px) { return res_.S(px); };
     float sf = res_.Sf(1.0f);
-    DrawElevatedCard(g, rcWatchTopCard_, 14.0f * sf);
-    DrawElevatedCard(g, rcWatchBotCard_, 14.0f * sf);
+    DrawElevatedCard(g, rcWatchTopCard_, 10.0f * sf);
+    DrawElevatedCard(g, rcWatchBotCard_, 10.0f * sf);
 
-    float bSz = 24.0f * sf;
-    float bx = static_cast<float>(rcWatchTopCard_.left + S(16));
-    float by = static_cast<float>(rcWatchTopCard_.top + S(15));
-    Gdiplus::SolidBrush bbr(ToGpColor(ThemePalette::AccentPillBg));
-    g.FillEllipse(&bbr, bx, by, bSz, bSz);
-    DrawVectorIcon(g, VectorIconId::Watchlist, bx + 5.0f * sf, by + 5.0f * sf, 14.0f * sf, ThemePalette::Accent, 1.6f * sf);
+    DrawVectorIcon(g, VectorIconId::Watchlist, static_cast<float>(rcWatchTopCard_.left + S(16)), static_cast<float>(rcWatchTopCard_.top + S(20)), 15.0f * sf, ThemePalette::TextBody, 1.6f * sf);
 
     HGDIOBJ of = SelectObject(hdc, res_.fontSection);
     SetTextColor(hdc, ThemePalette::TextPrimary);
-    RECT r1{ rcWatchTopCard_.left + S(48), rcWatchTopCard_.top + S(13), rcWatchTopCard_.left + S(320), rcWatchTopCard_.top + S(43) };
+    RECT r1{ rcWatchTopCard_.left + S(38), rcWatchTopCard_.top + S(13), rcWatchTopCard_.left + S(320), rcWatchTopCard_.top + S(43) };
     DrawTextW(hdc, Localization::TW("Watch.RulesTitle").c_str(), -1, &r1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     std::wstring detailTitle = Localization::TW("Watch.DetailEmpty");
@@ -1727,16 +1712,11 @@ void MainWindow::PaintSettingsCanvas(HDC hdc, Gdiplus::Graphics& g) {
     int p = S(20);
     HGDIOBJ oldFont = SelectObject(hdc, res_.fontRegular);
 
-    auto drawCardHeader = [&](const RECT& rc, VectorIconId ic, COLORREF accent, COLORREF bgPill, std::string_view titleKey) {
-        DrawElevatedCard(g, rc, 14.0f * sf);
-        float bSz = 26.0f * sf;
-        float bx = static_cast<float>(rc.left + p);
-        float by = static_cast<float>(rc.top + S(14));
-        Gdiplus::SolidBrush bbr(ToGpColor(bgPill));
-        g.FillEllipse(&bbr, bx, by, bSz, bSz);
-        DrawVectorIcon(g, ic, bx + 5.5f * sf, by + 5.5f * sf, 15.0f * sf, accent, 1.6f * sf);
+    auto drawCardHeader = [&](const RECT& rc, VectorIconId ic, std::string_view titleKey) {
+        DrawElevatedCard(g, rc, 10.0f * sf);
+        DrawVectorIcon(g, ic, static_cast<float>(rc.left + p), static_cast<float>(rc.top + S(19)), 16.0f * sf, ThemePalette::TextBody, 1.55f * sf);
 
-        RECT tr{ rc.left + p + S(34), rc.top + S(13), rc.right - p, rc.top + S(41) };
+        RECT tr{ rc.left + p + S(24), rc.top + S(13), rc.right - p, rc.top + S(41) };
         SelectObject(hdc, res_.fontSection);
         SetTextColor(hdc, ThemePalette::TextPrimary);
         DrawTextW(hdc, Localization::TW(titleKey).c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -1746,8 +1726,8 @@ void MainWindow::PaintSettingsCanvas(HDC hdc, Gdiplus::Graphics& g) {
         g.DrawLine(&divPen, static_cast<float>(rc.left + p), divY, static_cast<float>(rc.right - p), divY);
     };
 
-    auto drawSegDock = [&](const RECT& dockRc, int kind, int activeIdx, const std::vector<std::wstring>& labels, bool useAccentText = false) {
-        DrawRoundRectAA(g, dockRc, 8.0f * sf, ToGpColor(ThemePalette::BgDockTrack), ToGpColor(ThemePalette::BorderSubtle, 120), 1.0f);
+    auto drawSegDock = [&](const RECT& dockRc, int kind, int activeIdx, const std::vector<std::wstring>& labels) {
+        DrawRoundRectAA(g, dockRc, 6.0f * sf, ToGpColor(ThemePalette::BgDockTrack), ToGpColor(ThemePalette::BorderSubtle), 1.0f);
         for (size_t i = 0; i < clickRegions_.size(); ++i) {
             const auto& reg = clickRegions_[i];
             if (reg.kind != kind) continue;
@@ -1755,13 +1735,13 @@ void MainWindow::PaintSettingsCanvas(HDC hdc, Gdiplus::Graphics& g) {
             bool hovered = (static_cast<int>(i) == hoveredRegionIdx_);
             if (active) {
                 RECT sh{ reg.rect.left, reg.rect.top + 1, reg.rect.right, reg.rect.bottom + 1 };
-                DrawRoundRectAA(g, sh, 6.0f * sf, Gdiplus::Color(16, 15, 23, 42), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-                DrawRoundRectAA(g, reg.rect, 6.0f * sf, ToGpColor(ThemePalette::BgSurface), Gdiplus::Color(150, 226, 232, 240), 1.0f);
+                DrawRoundRectAA(g, sh, 5.0f * sf, Gdiplus::Color(12, 0, 0, 0), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+                DrawRoundRectAA(g, reg.rect, 5.0f * sf, ToGpColor(ThemePalette::BgSurface), ToGpColor(ThemePalette::BorderStrong, 150), 1.0f);
             } else if (hovered) {
-                DrawRoundRectAA(g, reg.rect, 6.0f * sf, Gdiplus::Color(150, 255, 255, 255), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+                DrawRoundRectAA(g, reg.rect, 5.0f * sf, Gdiplus::Color(150, 255, 255, 255), Gdiplus::Color(0, 0, 0, 0), 0.0f);
             }
             SelectObject(hdc, active ? res_.fontHeader : res_.fontSmall);
-            SetTextColor(hdc, active ? (useAccentText ? ThemePalette::Accent : ThemePalette::TextPrimary) : ThemePalette::TextSecondary);
+            SetTextColor(hdc, active ? ThemePalette::TextPrimary : ThemePalette::TextSecondary);
             if (reg.index >= 0 && reg.index < static_cast<int>(labels.size())) {
                 DrawTextW(hdc, labels[static_cast<size_t>(reg.index)].c_str(), -1, const_cast<LPRECT>(&reg.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
@@ -1774,18 +1754,18 @@ void MainWindow::PaintSettingsCanvas(HDC hdc, Gdiplus::Graphics& g) {
     };
 
     // ---------------- Card 1: 界面与常驻 ----------------
-    drawCardHeader(rcSetCard1_, VectorIconId::Appearance, ThemePalette::Accent, ThemePalette::AccentPillBg, "Settings.AppearanceSection");
+    drawCardHeader(rcSetCard1_, VectorIconId::Appearance, "Settings.AppearanceSection");
     {
         RECT lblRc{ rcSetCard1_.left + p, rcSetLangDock_.top, rcSetLangDock_.left - S(10), rcSetLangDock_.bottom };
         SelectObject(hdc, res_.fontRegular);
         SetTextColor(hdc, ThemePalette::TextBody);
         DrawTextW(hdc, Localization::TW("Settings.LanguageLabel").c_str(), -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        drawSegDock(rcSetLangDock_, 10, setLangIdx_, { L"简体中文", L"English" }, true);
+        drawSegDock(rcSetLangDock_, 10, setLangIdx_, { L"简体中文", L"English" });
 
         auto drawToggleRow = [&](const RECT& rowRc, const RECT& swRc, int kind, std::string_view key, bool checked) {
             bool hov = isRegionHovered(kind);
             if (hov) {
-                DrawRoundRectAA(g, rowRc, 8.0f * sf, ToGpColor(ThemePalette::BgHover), ToGpColor(ThemePalette::BorderSubtle, 120), 1.0f);
+                DrawRoundRectAA(g, rowRc, 6.0f * sf, ToGpColor(ThemePalette::BgHover), ToGpColor(ThemePalette::BorderSubtle, 120), 1.0f);
             }
             RECT txtRc{ rcSetCard1_.left + p, rowRc.top, swRc.left - S(12), rowRc.bottom };
             SelectObject(hdc, res_.fontRegular);
@@ -1798,7 +1778,7 @@ void MainWindow::PaintSettingsCanvas(HDC hdc, Gdiplus::Graphics& g) {
     }
 
     // ---------------- Card 2: 采集探针 ----------------
-    drawCardHeader(rcSetCard2_, VectorIconId::Shield, ThemePalette::Purple, ThemePalette::PurplePillBg, "Settings.ProbeSection");
+    drawCardHeader(rcSetCard2_, VectorIconId::Shield, "Settings.ProbeSection");
     {
         RECT pLblRc{ rcSetCard2_.left + p, rcSetProbeDock_.top, rcSetProbeDock_.left - S(8), rcSetProbeDock_.bottom };
         SelectObject(hdc, res_.fontRegular);
@@ -1809,7 +1789,7 @@ void MainWindow::PaintSettingsCanvas(HDC hdc, Gdiplus::Graphics& g) {
             Localization::TW("Settings.Probe.ProxyShort"),
             Localization::TW("Settings.Probe.EtwShort"),
             Localization::TW("Settings.Probe.DualShort")
-        }, true);
+        });
 
         RECT privLblRc{ rcSetCard2_.left + p, rcSetAdminPill_.top, rcSetProbeDock_.left - S(8), rcSetAdminPill_.bottom };
         SelectObject(hdc, res_.fontRegular);
@@ -1825,7 +1805,7 @@ void MainWindow::PaintSettingsCanvas(HDC hdc, Gdiplus::Graphics& g) {
         LONG fitPrivW = std::min<LONG>(maxPrivW, privSz.cx + S(24));
         RECT privBoxRc{ rcSetAdminPill_.left, rcSetAdminPill_.top, rcSetAdminPill_.left + fitPrivW, rcSetAdminPill_.bottom };
 
-        DrawRoundRectAA(g, privBoxRc, 8.0f * sf, ToGpColor(ThemePalette::BgSurfaceAlt), ToGpColor(ThemePalette::BorderSubtle), 1.0f);
+        DrawRoundRectAA(g, privBoxRc, 6.0f * sf, ToGpColor(ThemePalette::BgSurfaceAlt), ToGpColor(ThemePalette::BorderSubtle), 1.0f);
         SetTextColor(hdc, ThemePalette::TextPrimary);
         DrawTextW(hdc, privText.c_str(), -1, &privBoxRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
@@ -1836,12 +1816,12 @@ void MainWindow::PaintSettingsCanvas(HDC hdc, Gdiplus::Graphics& g) {
     }
 
     // ---------------- Card 3: 代理控制接口 ----------------
-    drawCardHeader(rcSetCard3_, VectorIconId::Plug, ThemePalette::Green, ThemePalette::GreenPillBg, "Settings.ProxySection");
+    drawCardHeader(rcSetCard3_, VectorIconId::Plug, "Settings.ProxySection");
     {
         drawSegDock(rcSetEndpointDock_, 14, setProxyTcp_ ? 1 : 0, {
             Localization::TW("Settings.AutoPipe"),
             Localization::TW("Settings.ManualTcp")
-        }, true);
+        });
 
         bool tcpDisabled = !setProxyTcp_;
         SelectObject(hdc, res_.fontRegular);
@@ -1864,15 +1844,15 @@ void MainWindow::PaintSettingsCanvas(HDC hdc, Gdiplus::Graphics& g) {
             COLORREF boxBorder = ThemePalette::BorderSubtle;
             COLORREF boxFg = ThemePalette::TextSecondary;
             if (setTestResultState_ == 2) {
-                boxBg = ThemePalette::GreenSoft;
-                boxBorder = ThemePalette::GreenPillBg;
-                boxFg = ThemePalette::GreenPillFg;
+                boxBg = ThemePalette::SuccessSoft;
+                boxBorder = ThemePalette::SuccessBorder;
+                boxFg = ThemePalette::SuccessFg;
             } else if (setTestResultState_ == 3) {
-                boxBg = ThemePalette::RedSoft;
-                boxBorder = ThemePalette::RedBorder;
-                boxFg = ThemePalette::RedPillFg;
+                boxBg = ThemePalette::DangerSoft;
+                boxBorder = ThemePalette::DangerBorder;
+                boxFg = ThemePalette::DangerFg;
             }
-            DrawRoundRectAA(g, rcSetTestBox_, 8.0f * sf, ToGpColor(boxBg), ToGpColor(boxBorder), 1.0f);
+            DrawRoundRectAA(g, rcSetTestBox_, 6.0f * sf, ToGpColor(boxBg), ToGpColor(boxBorder), 1.0f);
             RECT tr{ rcSetTestBox_.left + S(10), rcSetTestBox_.top + S(6), rcSetTestBox_.right - S(10), rcSetTestBox_.bottom - S(6) };
             SelectObject(hdc, res_.fontSmall);
             SetTextColor(hdc, boxFg);
@@ -1881,7 +1861,7 @@ void MainWindow::PaintSettingsCanvas(HDC hdc, Gdiplus::Graphics& g) {
     }
 
     // ---------------- Card 4: 数据管理 ----------------
-    drawCardHeader(rcSetCard4_, VectorIconId::Database, ThemePalette::Indigo, ThemePalette::AccentPillBg, "Settings.DataSection");
+    drawCardHeader(rcSetCard4_, VectorIconId::Database, "Settings.DataSection");
     {
         RECT apLbl{ rcSetCard4_.left + p, rcSetCard4_.top + S(52), rcSetCard4_.right - p, rcSetCard4_.top + S(70) };
         SelectObject(hdc, res_.fontSmall);
@@ -1895,7 +1875,7 @@ void MainWindow::PaintSettingsCanvas(HDC hdc, Gdiplus::Graphics& g) {
             Localization::TW("Settings.AutoPrune.90dShort"),
             Localization::TW("Settings.AutoPrune.180dShort"),
             Localization::TW("Settings.AutoPrune.365dShort")
-        }, true);
+        });
 
         RECT mpLbl{ rcSetCard4_.left + p, rcSetDateBox_.top - S(22), rcSetCard4_.right - p, rcSetDateBox_.top - S(4) };
         SelectObject(hdc, res_.fontSmall);
@@ -1905,52 +1885,29 @@ void MainWindow::PaintSettingsCanvas(HDC hdc, Gdiplus::Graphics& g) {
         DrawModernInputBoxAA(g, rcSetDateBox_, focusedEdit_ == edtSetManualDate_, false, res_.dpi);
         bool calHover = isRegionHovered(16);
         if (calHover) {
-            DrawRoundRectAA(g, rcSetDateCalBtn_, 6.0f * sf, ToGpColor(ThemePalette::BgMuted), ToGpColor(ThemePalette::BorderSubtle), 1.0f);
+            DrawRoundRectAA(g, rcSetDateCalBtn_, 5.0f * sf, ToGpColor(ThemePalette::BgHover), ToGpColor(ThemePalette::BorderSubtle), 1.0f);
         }
         float calSz = 14.0f * sf;
         float calX = static_cast<float>(rcSetDateCalBtn_.left) + (static_cast<float>(rcSetDateCalBtn_.right - rcSetDateCalBtn_.left) - calSz) * 0.5f;
         float calY = static_cast<float>(rcSetDateCalBtn_.top) + (static_cast<float>(rcSetDateCalBtn_.bottom - rcSetDateCalBtn_.top) - calSz) * 0.5f;
         DrawVectorIcon(g, VectorIconId::Calendar, calX, calY, calSz,
-            calHover ? ThemePalette::Accent : ThemePalette::TextSecondary, 1.5f * sf);
+            calHover ? ThemePalette::TextPrimary : ThemePalette::TextSecondary, 1.5f * sf);
 
         Gdiplus::Pen divPen(ToGpColor(ThemePalette::Hairline), 1.0f);
         float sepY = static_cast<float>(rcSetDateBox_.bottom + S(12));
         g.DrawLine(&divPen, static_cast<float>(rcSetCard4_.left + p), sepY, static_cast<float>(rcSetCard4_.right - p), sepY);
     }
 
-    // ---------------- Bottom Unified Action Bar ----------------
-    DrawElevatedCard(g, rcSetActionBar_, 12.0f * sf);
-    {
-        float dotR = 4.0f * sf;
-        float dotCx = static_cast<float>(rcSetActionBar_.left + S(20));
-        float dotCy = (static_cast<float>(rcSetActionBar_.top) + static_cast<float>(rcSetActionBar_.bottom)) * 0.5f;
-        COLORREF dotCol = ThemePalette::TextMuted;
-        COLORREF txtCol = ThemePalette::TextSecondary;
-        std::wstring msgText;
-
-        if (!setStatusText_.empty()) {
-            msgText = setStatusText_;
-            dotCol = setStatusOk_ ? ThemePalette::Emerald : ThemePalette::Amber;
-            txtCol = setStatusOk_ ? ThemePalette::GreenPillFg : ThemePalette::AmberFg;
-        } else if (setDirty_) {
-            msgText = Localization::TW("Settings.UnsavedHint");
-            dotCol = ThemePalette::Amber;
-            txtCol = ThemePalette::AmberFg;
-        } else {
-            msgText = Localization::TW("Settings.ReadyHint");
-            dotCol = ThemePalette::Emerald;
-            txtCol = ThemePalette::TextSecondary;
-        }
-
-        Gdiplus::SolidBrush haloBr(ToGpColor(dotCol, 55));
-        g.FillEllipse(&haloBr, dotCx - dotR * 1.8f, dotCy - dotR * 1.8f, dotR * 3.6f, dotR * 3.6f);
-        Gdiplus::SolidBrush dotBr(ToGpColor(dotCol));
-        g.FillEllipse(&dotBr, dotCx - dotR, dotCy - dotR, dotR * 2.0f, dotR * 2.0f);
-
-        RECT stRc{ rcSetActionBar_.left + S(34), rcSetActionBar_.top, rcSetActionBar_.right - S(156), rcSetActionBar_.bottom };
-        SelectObject(hdc, res_.fontRegular);
+    // ---------------- Bottom Action Row（仅在存在未保存更改或操作反馈时显示纯文本，无圆点/无底栏卡片） ----------------
+    if (!setStatusText_.empty() || setDirty_) {
+        std::wstring msgText = !setStatusText_.empty() ? setStatusText_ : Localization::TW("Settings.UnsavedHint");
+        COLORREF txtCol = !setStatusText_.empty()
+            ? (setStatusOk_ ? ThemePalette::TextBody : ThemePalette::DangerFg)
+            : ThemePalette::TextSecondary;
+        RECT stRc{ rcSetActionBar_.left, rcSetActionBar_.top, rcSetActionBar_.right - S(138), rcSetActionBar_.bottom };
+        SelectObject(hdc, res_.fontSmall);
         SetTextColor(hdc, txtCol);
-        DrawTextW(hdc, msgText.c_str(), -1, &stRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextW(hdc, msgText.c_str(), -1, &stRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     SelectObject(hdc, oldFont);
@@ -2088,22 +2045,23 @@ LRESULT MainWindow::HandleListViewCustomDraw(NMLVCUSTOMDRAW* cd) {
                 }
             }
 
-            // 2. 合并式渐变流量占用条
+            // 2. 流量占用条（代理口径复用按钮系统强调色，其余保持中性单色）
             if ((lvId == IDC_LV_OV_SINGLE || lvId == IDC_LV_AUDIT) && col == 2) {
                 const auto& vec = (lvId == IDC_LV_OV_SINGLE) ? ovSingleData_ : auditData_;
                 if (row >= 0 && row < static_cast<int>(vec.size())) {
                     HBRUSH br = CreateSolidBrush(bg);
                     FillRect(cd->nmcd.hdc, &subRc, br);
                     DeleteObject(br);
-                    COLORREF cStart = ThemePalette::AccentLight, cEnd = ThemePalette::Accent;
-                    if (state_.scope == "DIRECT") { cStart = ThemePalette::Emerald; cEnd = ThemePalette::Green; }
-                    else if (state_.scope == "SYSTEM") { cStart = ThemePalette::Indigo; cEnd = ThemePalette::Purple; }
-                    DrawUsageBarCellAA(cd->nmcd.hdc, subRc, vec[row].sharePercent / 100.0, FormatBytesW(vec[row].TotalBytes()), cStart, cEnd, res_.fontRegular, res_.dpi);
+                    const auto& acc = GetSystemAccent();
+                    COLORREF barStart = (state_.scope == "PROXY") ? acc.base : ThemePalette::InkStrong;
+                    COLORREF barEnd   = (state_.scope == "PROXY") ? acc.hover : ThemePalette::TextBody;
+                    DrawUsageBarCellAA(cd->nmcd.hdc, subRc, vec[row].sharePercent / 100.0, FormatBytesW(vec[row].TotalBytes()),
+                        barStart, barEnd, res_.fontRegular, res_.dpi);
                     return CDRF_SKIPDEFAULT;
                 }
             }
 
-            // 3. 实时下载 / 上传彩色类型标签列 (col=2) 与渐变速率条 (col=3)
+            // 3. 实时下载 / 上传中性类型标签列 (col=2) 与单色速率条 (col=3)
             if (lvId == IDC_LV_LIVE_DOWN || lvId == IDC_LV_LIVE_UP) {
                 const auto& vec = (lvId == IDC_LV_LIVE_DOWN) ? liveDownData_ : liveUpData_;
                 if (row >= 0 && row < static_cast<int>(vec.size())) {
@@ -2118,8 +2076,8 @@ LRESULT MainWindow::HandleListViewCustomDraw(NMLVCUSTOMDRAW* cd) {
                         HBRUSH br = CreateSolidBrush(bg);
                         FillRect(cd->nmcd.hdc, &subRc, br);
                         DeleteObject(br);
-                        COLORREF c1 = (lvId == IDC_LV_LIVE_DOWN) ? ThemePalette::Emerald : ThemePalette::Indigo;
-                        COLORREF c2 = (lvId == IDC_LV_LIVE_DOWN) ? ThemePalette::Green   : ThemePalette::Purple;
+                        COLORREF c1 = (lvId == IDC_LV_LIVE_DOWN) ? ThemePalette::InkStrong : ThemePalette::InkMedium;
+                        COLORREF c2 = (lvId == IDC_LV_LIVE_DOWN) ? ThemePalette::TextBody  : ThemePalette::TextMuted;
                         DrawSpeedBarCellAA(cd->nmcd.hdc, subRc, vec[row].ratio, c1, c2, res_.dpi);
                         return CDRF_SKIPDEFAULT;
                     }
@@ -2226,38 +2184,22 @@ void MainWindow::OnUiTimerTick() {
     RefreshCurrentView(false);
 }
 
-std::optional<std::string> MainWindow::GetStartBucketForRange(int rangeIndex) {
-    switch (rangeIndex) {
-        case 0: return OffsetDaysHourBucket(0, true);
-        case 1: return OffsetDaysHourBucket(-7, false);
-        case 2: return OffsetDaysHourBucket(-30, false);
-        default: return std::nullopt;
-    }
+TimeRangeSpec MainWindow::GetSelectedTimeRange() const {
+    TimeRangeSpec spec;
+    spec.preset = std::clamp(state_.rangeIndex, 0, 4);
+    spec.customStart = state_.customStart;
+    spec.customEnd = state_.customEnd;
+    spec.EnsureValidCustomDates();
+    return spec;
 }
 
-std::optional<std::string> MainWindow::GetSelectedStartBucket() const {
-    return GetStartBucketForRange(state_.rangeIndex);
+std::pair<std::optional<std::string>, std::optional<std::string>> MainWindow::GetSelectedTimeBuckets() const {
+    return ResolveTimeRangeBuckets(GetSelectedTimeRange());
 }
 
-std::wstring MainWindow::FormatIsoDateW(const SYSTEMTIME& st) {
-    wchar_t buf[32];
-    std::swprintf(buf, 32, L"%04u-%02u-%02u", st.wYear, st.wMonth, st.wDay);
-    return buf;
-}
-
-bool MainWindow::ParseIsoDateW(const std::wstring& s, SYSTEMTIME& out) {
-    int y = 0, m = 0, d = 0;
-    if (swscanf_s(s.c_str(), L"%d-%d-%d", &y, &m, &d) != 3) return false;
-    if (y < 2000 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
-    static constexpr int kDays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    int maxD = kDays[m - 1];
-    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) maxD = 29;
-    if (d > maxD) return false;
-    out = {};
-    out.wYear = static_cast<WORD>(y);
-    out.wMonth = static_cast<WORD>(m);
-    out.wDay = static_cast<WORD>(d);
-    return true;
+std::wstring MainWindow::GetCustomRangeSegmentLabelW() const {
+    TimeRangeSpec spec = GetSelectedTimeRange();
+    return FormatShortDateW(spec.customStart) + L"-" + FormatShortDateW(spec.customEnd);
 }
 
 int MainWindow::GetSelectedOverviewLimit() const {
@@ -2732,7 +2674,7 @@ void MainWindow::TriggerAsyncDbRefresh() {
     }
 
     int nav = state_.activeNav;
-    auto startBucket = GetSelectedStartBucket();
+    auto [startBucket, endBucket] = GetSelectedTimeBuckets();
     std::string scope = state_.scope;
     int ovMode = state_.overviewMode;
     int ovLimit = GetSelectedOverviewLimit();
@@ -2744,7 +2686,7 @@ void MainWindow::TriggerAsyncDbRefresh() {
     HWND targetHwnd = hwnd_;
     auto token = aliveToken_;
 
-    std::thread([this, gen, nav, startBucket, scope, ovMode, ovLimit, ovSearchKw, auditDimIdx, auditDim, auditSearchKw, selWatchRuleId, targetHwnd, token]() {
+    std::thread([this, gen, nav, startBucket, endBucket, scope, ovMode, ovLimit, ovSearchKw, auditDimIdx, auditDim, auditSearchKw, selWatchRuleId, targetHwnd, token]() {
         auto payload = std::make_unique<AsyncDbPayload>();
         payload->generation = gen;
         payload->nav = nav;
@@ -2752,21 +2694,21 @@ void MainWindow::TriggerAsyncDbRefresh() {
         payload->auditDim = auditDimIdx;
 
         if (nav == 0) {
-            payload->overview = coordinator_.Database().GetOverview(startBucket);
+            payload->overview = coordinator_.Database().GetOverview(startBucket, endBucket);
             if (ovMode == 0) {
-                payload->ovTree = coordinator_.Database().QueryProcessTree(startBucket, scope, ovSearchKw, ovLimit);
+                payload->ovTree = coordinator_.Database().QueryProcessTree(startBucket, scope, ovSearchKw, ovLimit, endBucket);
             } else {
                 std::string dim = (ovMode == 1) ? "process" : "host";
-                payload->ovSingle = coordinator_.Database().QueryTopByDimension(dim, startBucket, scope, ovSearchKw, ovLimit);
+                payload->ovSingle = coordinator_.Database().QueryTopByDimension(dim, startBucket, scope, ovSearchKw, ovLimit, endBucket);
             }
         } else if (nav == 1 && auditDim != "live") {
-            payload->auditRows = coordinator_.Database().QueryTopByDimension(auditDim, startBucket, scope, auditSearchKw, 100);
+            payload->auditRows = coordinator_.Database().QueryTopByDimension(auditDim, startBucket, scope, auditSearchKw, 100, endBucket);
         } else if (nav == 2) {
-            payload->watchRows = coordinator_.ComputeWatchStats(startBucket, scope);
+            payload->watchRows = coordinator_.ComputeWatchStats(startBucket, scope, endBucket);
             if (!selWatchRuleId.empty()) {
                 for (const auto& wr : payload->watchRows) {
                     if (wr.rule.id == selWatchRuleId) {
-                        payload->watchDetails = coordinator_.GetWatchMatchedFlows(wr.rule, startBucket, scope);
+                        payload->watchDetails = coordinator_.GetWatchMatchedFlows(wr.rule, startBucket, scope, endBucket);
                         break;
                     }
                 }
@@ -2874,32 +2816,48 @@ void MainWindow::RefreshLivePanels() {
     }
 
     if (state_.activeNav == 0) {
+        std::string downKw = TrimAscii(WideToUtf8(state_.liveDownSearch));
+        std::string upKw   = TrimAscii(WideToUtf8(state_.liveUpSearch));
+        auto matchesLiveKw = [](const LiveConnectionRow& c, const std::string& kw) {
+            if (kw.empty()) return true;
+            return ContainsIgnoreCase(c.process, kw) ||
+                   ContainsIgnoreCase(c.host, kw) ||
+                   ContainsIgnoreCase(c.destIp, kw) ||
+                   ContainsIgnoreCase(std::to_string(c.destPort), kw) ||
+                   ContainsIgnoreCase(c.outbound, kw) ||
+                   ContainsIgnoreCase(c.trafficType, kw);
+        };
+
         std::unordered_map<std::string, LiveRateRankRow> downMap, upMap;
         for (const auto& c : scoped) {
             std::string k = c.trafficType + "|" + c.process + "|" + c.TargetDisplay();
-            auto& d = downMap[k];
-            if (d.process.empty()) {
-                d.trafficType = c.trafficType;
-                d.process = c.process;
-                d.host = c.host;
-                d.destIp = c.destIp;
-                d.destPort = c.destPort;
-                d.outbound = c.outbound;
+            if (matchesLiveKw(c, downKw)) {
+                auto& d = downMap[k];
+                if (d.process.empty()) {
+                    d.trafficType = c.trafficType;
+                    d.process = c.process;
+                    d.host = c.host;
+                    d.destIp = c.destIp;
+                    d.destPort = c.destPort;
+                    d.outbound = c.outbound;
+                }
+                d.rateBps += c.downloadRateBps;
+                d.totalDirectionBytes += c.downloadBytes;
             }
-            d.rateBps += c.downloadRateBps;
-            d.totalDirectionBytes += c.downloadBytes;
 
-            auto& u = upMap[k];
-            if (u.process.empty()) {
-                u.trafficType = c.trafficType;
-                u.process = c.process;
-                u.host = c.host;
-                u.destIp = c.destIp;
-                u.destPort = c.destPort;
-                u.outbound = c.outbound;
+            if (matchesLiveKw(c, upKw)) {
+                auto& u = upMap[k];
+                if (u.process.empty()) {
+                    u.trafficType = c.trafficType;
+                    u.process = c.process;
+                    u.host = c.host;
+                    u.destIp = c.destIp;
+                    u.destPort = c.destPort;
+                    u.outbound = c.outbound;
+                }
+                u.rateBps += c.uploadRateBps;
+                u.totalDirectionBytes += c.uploadBytes;
             }
-            u.rateBps += c.uploadRateBps;
-            u.totalDirectionBytes += c.uploadBytes;
         }
 
         auto buildRank = [](std::unordered_map<std::string, LiveRateRankRow>& m) {
@@ -3301,17 +3259,21 @@ void MainWindow::HandleRegionClick(const ClickRegion& reg) {
             RefreshCurrentView(true);
         }
     } else if (reg.kind == 5) {
-        if (state_.rangeIndex != reg.index) {
+        if (reg.index == 4) {
+            OnPickCustomDateRange();
+        } else if (state_.rangeIndex != reg.index) {
+            bool wasCustom = (state_.rangeIndex == 4);
             state_.rangeIndex = reg.index;
+            if (wasCustom) {
+                RECT rc{};
+                GetClientRect(hwnd_, &rc);
+                LayoutControls(rc.right - rc.left, rc.bottom - rc.top);
+            }
             RefreshCurrentView(true);
             InvalidateRect(hwnd_, &rcTopBar_, FALSE);
         }
     } else if (reg.kind == 6) {
         ShowOvLimitPopupMenu();
-    } else if (reg.kind == 7) {
-        state_.activeNav = 3;
-        LoadSettingsIntoUi();
-        UpdatePageVisibility();
     } else if (reg.kind == 8) {
         SetWindowTextW(edtOvSearch_, L"");
         SetFocus(edtOvSearch_);
@@ -3353,6 +3315,34 @@ void MainWindow::HandleRegionClick(const ClickRegion& reg) {
         }
     } else if (reg.kind == 16) {
         OnPickManualPruneDate();
+    } else if (reg.kind == 17) {
+        SetWindowTextW(edtLiveDownSearch_, L"");
+        SetFocus(edtLiveDownSearch_);
+    } else if (reg.kind == 18) {
+        SetWindowTextW(edtLiveUpSearch_, L"");
+        SetFocus(edtLiveUpSearch_);
+    }
+}
+
+void MainWindow::OnPickCustomDateRange() {
+    TimeRangeSpec cur = GetSelectedTimeRange();
+    POINT tl{ rcRangeDock_.left, rcRangeDock_.top };
+    POINT br{ rcRangeDock_.right, rcRangeDock_.bottom };
+    ClientToScreen(hwnd_, &tl);
+    ClientToScreen(hwnd_, &br);
+    RECT anchorScreen{ tl.x, tl.y, br.x, br.y };
+
+    SYSTEMTIME s = cur.customStart;
+    SYSTEMTIME e = cur.customEnd;
+    if (ShowDateRangePopup(hInst_, hwnd_, anchorScreen, s, e)) {
+        state_.rangeIndex = 4;
+        state_.customStart = s;
+        state_.customEnd = e;
+        RECT rc{};
+        GetClientRect(hwnd_, &rc);
+        LayoutControls(rc.right - rc.left, rc.bottom - rc.top);
+        RefreshCurrentView(true);
+        InvalidateRect(hwnd_, &rcTopBar_, FALSE);
     }
 }
 
@@ -3506,21 +3496,8 @@ void MainWindow::ExecuteContextCommand(int cmdId) {
 
 void MainWindow::OnExportCsv() {
     ExportCsvOptions initOpt;
-    if (state_.activeNav == 0) {
-        initOpt.module = ExportModuleKind::OverviewRanking;
-        initOpt.subIndex = state_.overviewMode;
-    } else if (state_.activeNav == 1) {
-        initOpt.module = ExportModuleKind::AuditReport;
-        initOpt.subIndex = state_.auditDim;
-    } else if (state_.activeNav == 2) {
-        initOpt.module = ExportModuleKind::Watchlist;
-        initOpt.subIndex = 0;
-    } else {
-        initOpt.module = ExportModuleKind::RawFlows;
-        initOpt.subIndex = 0;
-    }
     initOpt.scope = state_.scope;
-    initOpt.rangeIndex = state_.rangeIndex;
+    initOpt.range = GetSelectedTimeRange();
 
     ExportCsvOptions chosen;
     if (!ShowExportCsvDialog(hInst_, hwnd_, coordinator_.GetConfig().probeMode, initOpt, chosen)) {
@@ -3529,25 +3506,20 @@ void MainWindow::OnExportCsv() {
 
     coordinator_.FlushNow();
 
-    static constexpr const wchar_t* OvTag[3] = { L"Combined", L"Process", L"Host" };
-    static constexpr const wchar_t* AuTag[7] = { L"Process", L"Host", L"DestIP", L"Port", L"Rule", L"Outbound", L"Live" };
-    static constexpr const char* AuDims[6]   = { "process", "host", "dest_ip", "dest_port", "rule", "outbound" };
-
-    std::wstring modTag = L"Flows";
-    if (chosen.module == ExportModuleKind::OverviewRanking) {
-        modTag = std::wstring(L"Overview_") + OvTag[std::clamp(chosen.subIndex, 0, 2)];
-    } else if (chosen.module == ExportModuleKind::AuditReport) {
-        modTag = std::wstring(L"Audit_") + AuTag[std::clamp(chosen.subIndex, 0, 6)];
-    } else if (chosen.module == ExportModuleKind::Watchlist) {
-        modTag = (chosen.subIndex == 1) ? L"Watchlist_MatchedFlows" : L"Watchlist_Rules";
-    }
-
     SYSTEMTIME st{};
     GetLocalTime(&st);
     wchar_t fileBuf[MAX_PATH]{};
-    std::swprintf(fileBuf, MAX_PATH, L"TrafficLens_%s_%s_%04u%02u%02u_%02u%02u.csv",
-        modTag.c_str(), Utf8ToWide(chosen.scope).c_str(),
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    if (chosen.range.preset == 4) {
+        chosen.range.EnsureValidCustomDates();
+        std::swprintf(fileBuf, MAX_PATH, L"TrafficLens_RawFlows_%s_%04u%02u%02u-%04u%02u%02u.csv",
+            Utf8ToWide(chosen.scope).c_str(),
+            chosen.range.customStart.wYear, chosen.range.customStart.wMonth, chosen.range.customStart.wDay,
+            chosen.range.customEnd.wYear, chosen.range.customEnd.wMonth, chosen.range.customEnd.wDay);
+    } else {
+        std::swprintf(fileBuf, MAX_PATH, L"TrafficLens_RawFlows_%s_%04u%02u%02u_%02u%02u.csv",
+            Utf8ToWide(chosen.scope).c_str(),
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    }
 
     std::wstring title = Localization::TW("Export.Title");
     OPENFILENAMEW ofn{};
@@ -3562,124 +3534,16 @@ void MainWindow::OnExportCsv() {
 
     if (!GetSaveFileNameW(&ofn)) return;
 
-    auto startBucket = GetStartBucketForRange(chosen.rangeIndex);
-    bool ok = false;
-
-    if (chosen.module == ExportModuleKind::RawFlows) {
-        ok = coordinator_.Database().ExportCsv(fileBuf, startBucket, chosen.scope);
-    } else {
-        std::ofstream ofs(fileBuf, std::ios::binary | std::ios::trunc);
-        if (ofs) {
-            const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
-            ofs.write(reinterpret_cast<const char*>(bom), 3);
-
-            if (chosen.module == ExportModuleKind::OverviewRanking) {
-                if (chosen.subIndex == 0) {
-                    ofs << "Process,Host,DestIP,DestPort,Outbound,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n";
-                    auto tree = coordinator_.Database().QueryProcessTree(startBucket, chosen.scope, {}, 0);
-                    for (const auto& node : tree) {
-                        for (const auto& ch : node.children) {
-                            ofs << CsvEscapeLocal(ch.process) << ','
-                                << CsvEscapeLocal(ch.HostDisplay()) << ','
-                                << CsvEscapeLocal(ch.destIp) << ','
-                                << ch.destPort << ','
-                                << CsvEscapeLocal(ch.outbound) << ','
-                                << ch.downloadBytes << ','
-                                << ch.uploadBytes << ','
-                                << ch.TotalBytes() << ','
-                                << FmtShareCsv(ch.sharePercent) << "\r\n";
-                        }
-                    }
-                } else {
-                    std::string dim = (chosen.subIndex == 1) ? "process" : "host";
-                    ofs << "Item,OutboundDistribution,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n";
-                    auto rows = coordinator_.Database().QueryTopByDimension(dim, startBucket, chosen.scope, {}, 0);
-                    for (const auto& r : rows) {
-                        ofs << CsvEscapeLocal(r.name) << ','
-                            << CsvEscapeLocal(r.outboundSummary) << ','
-                            << r.downloadBytes << ','
-                            << r.uploadBytes << ','
-                            << r.TotalBytes() << ','
-                            << FmtShareCsv(r.sharePercent) << "\r\n";
-                    }
-                }
-            } else if (chosen.module == ExportModuleKind::AuditReport) {
-                if (chosen.subIndex == 6) {
-                    ofs << "Source,TrafficType,Process,Host,DestIP,DestPort,Protocol,Rule,Outbound,DownloadRateBps,UploadRateBps,DownloadBytes,UploadBytes,TotalBytes\r\n";
-                    auto conns = coordinator_.GetLiveConnections();
-                    for (const auto& c : conns) {
-                        if (chosen.scope == "PROXY" && c.trafficType != "PROXY") continue;
-                        if (chosen.scope == "DIRECT" && c.trafficType != "DIRECT") continue;
-                        if (chosen.scope == "SYSTEM" && c.trafficType != "SYSTEM") continue;
-                        ofs << CsvEscapeLocal(c.source) << ','
-                            << CsvEscapeLocal(c.trafficType) << ','
-                            << CsvEscapeLocal(c.process) << ','
-                            << CsvEscapeLocal(c.host) << ','
-                            << CsvEscapeLocal(c.destIp) << ','
-                            << c.destPort << ','
-                            << CsvEscapeLocal(c.protocol) << ','
-                            << CsvEscapeLocal(c.rule) << ','
-                            << CsvEscapeLocal(c.outbound) << ','
-                            << c.downloadRateBps << ','
-                            << c.uploadRateBps << ','
-                            << c.downloadBytes << ','
-                            << c.uploadBytes << ','
-                            << c.TotalBytes() << "\r\n";
-                    }
-                } else {
-                    std::string dim = AuDims[std::clamp(chosen.subIndex, 0, 5)];
-                    ofs << "Dimension,Item,OutboundDistribution,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n";
-                    auto rows = coordinator_.Database().QueryTopByDimension(dim, startBucket, chosen.scope, {}, 0);
-                    for (const auto& r : rows) {
-                        ofs << CsvEscapeLocal(dim) << ','
-                            << CsvEscapeLocal(r.name) << ','
-                            << CsvEscapeLocal(r.outboundSummary) << ','
-                            << r.downloadBytes << ','
-                            << r.uploadBytes << ','
-                            << r.TotalBytes() << ','
-                            << FmtShareCsv(r.sharePercent) << "\r\n";
-                    }
-                }
-            } else if (chosen.module == ExportModuleKind::Watchlist) {
-                auto watchRows = coordinator_.ComputeWatchStats(startBucket, chosen.scope);
-                if (chosen.subIndex == 0) {
-                    ofs << "RuleName,Condition,Enabled,ActiveConnections,LiveDownloadBps,LiveUploadBps,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n";
-                    for (const auto& r : watchRows) {
-                        ofs << CsvEscapeLocal(r.rule.name) << ','
-                            << CsvEscapeLocal(r.TargetSummary()) << ','
-                            << (r.rule.enabled ? "true" : "false") << ','
-                            << r.activeMatchCount << ','
-                            << r.liveDownloadBps << ','
-                            << r.liveUploadBps << ','
-                            << r.downloadBytes << ','
-                            << r.uploadBytes << ','
-                            << r.TotalBytes() << ','
-                            << FmtShareCsv(r.sharePercent) << "\r\n";
-                    }
-                } else {
-                    ofs << "RuleName,Source,TrafficType,Process,Host,DestIP,DestPort,Protocol,Outbound,DownloadBytes,UploadBytes,TotalBytes\r\n";
-                    for (const auto& wr : watchRows) {
-                        auto flows = coordinator_.GetWatchMatchedFlows(wr.rule, startBucket, chosen.scope);
-                        for (const auto& f : flows) {
-                            ofs << CsvEscapeLocal(wr.rule.name) << ','
-                                << CsvEscapeLocal(f.source) << ','
-                                << CsvEscapeLocal(f.trafficType) << ','
-                                << CsvEscapeLocal(f.process) << ','
-                                << CsvEscapeLocal(f.host) << ','
-                                << CsvEscapeLocal(f.destIp) << ','
-                                << f.destPort << ','
-                                << CsvEscapeLocal(f.protocol) << ','
-                                << CsvEscapeLocal(f.outbound) << ','
-                                << f.downloadBytes << ','
-                                << f.uploadBytes << ','
-                                << f.TotalBytes() << "\r\n";
-                        }
-                    }
-                }
-            }
-            ok = ofs.good();
-        }
-    }
+    auto [startBucket, endBucket] = ResolveTimeRangeBuckets(chosen.range);
+    auto cfg = coordinator_.GetConfig();
+    auto cachedPaths = ProcessPathService::SnapshotCachedPathsUtf8();
+    bool ok = coordinator_.Database().ExportCsv(
+        fileBuf,
+        startBucket,
+        endBucket,
+        chosen.scope,
+        cfg.watchRules,
+        cachedPaths);
 
     if (ok) {
         MessageBoxW(hwnd_, Localization::F1W("Export.Done", fileBuf).c_str(), L"TrafficLens", MB_OK | MB_ICONINFORMATION);
@@ -3745,7 +3609,8 @@ void MainWindow::OnWatchSelectionChanged() {
     if (nextId == state_.selectedWatchRuleId) return;
     state_.selectedWatchRuleId = nextId;
     if (idx >= 0 && idx < static_cast<int>(watchRulesData_.size())) {
-        watchDetailData_ = coordinator_.GetWatchMatchedFlows(watchRulesData_[static_cast<size_t>(idx)].rule, GetSelectedStartBucket(), state_.scope);
+        auto [startBucket, endBucket] = GetSelectedTimeBuckets();
+        watchDetailData_ = coordinator_.GetWatchMatchedFlows(watchRulesData_[static_cast<size_t>(idx)].rule, startBucket, state_.scope, endBucket);
         ApplySortToData(IDC_LV_WATCH_DETAIL);
         PopulateWatchDetailList();
     } else {
@@ -3939,6 +3804,11 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             SyncUiActivityState();
             return 0;
 
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            GetSystemAccent(true);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+
         case WM_TIMER:
             if (wParam == TIMER_UI_REFRESH) OnUiTimerTick();
             else if (wParam == TIMER_SEARCH_DEBOUNCE) {
@@ -3992,7 +3862,8 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             else if (dis->CtlID == IDC_SET_SAVE_BTN) { kind = ModernButtonKind::Primary;   ic = VectorIconId::Check; }
             else if (dis->CtlID == IDC_SET_CLEAR_DB_BTN) { kind = ModernButtonKind::Danger; ic = VectorIconId::Trash; }
 
-            DrawModernButtonGdiPlus(dis, kind, ic, res_.fontRegular, ThemePalette::BgSurface, res_.dpi);
+            COLORREF btnParentBg = (dis->CtlID == IDC_SET_SAVE_BTN) ? ThemePalette::BgCanvas : ThemePalette::BgSurface;
+            DrawModernButtonGdiPlus(dis, kind, ic, res_.fontRegular, btnParentBg, res_.dpi);
             return TRUE;
         }
 
@@ -4007,7 +3878,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             HDC hdc = reinterpret_cast<HDC>(wParam);
             HWND ctrl = reinterpret_cast<HWND>(lParam);
             int id = GetDlgCtrlID(ctrl);
-            if (id == IDC_AUDIT_SEARCH || id == IDC_OV_SEARCH) {
+            if (id == IDC_AUDIT_SEARCH || id == IDC_OV_SEARCH || id == IDC_LIVE_DOWN_SEARCH || id == IDC_LIVE_UP_SEARCH) {
                 SetBkColor(hdc, ThemePalette::BgSurfaceAlt);
                 SetTextColor(hdc, ThemePalette::TextPrimary);
                 return reinterpret_cast<LRESULT>(res_.brSurfaceAlt);
@@ -4053,8 +3924,18 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
             }
             if (found != hoveredRegionIdx_) {
+                int prev = hoveredRegionIdx_;
                 hoveredRegionIdx_ = found;
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                if (prev >= 0 && prev < static_cast<int>(clickRegions_.size())) {
+                    RECT pr = clickRegions_[static_cast<size_t>(prev)].rect;
+                    InflateRect(&pr, 3, 3);
+                    InvalidateRect(hwnd_, &pr, FALSE);
+                }
+                if (found >= 0 && found < static_cast<int>(clickRegions_.size())) {
+                    RECT fr = clickRegions_[static_cast<size_t>(found)].rect;
+                    InflateRect(&fr, 3, 3);
+                    InvalidateRect(hwnd_, &fr, FALSE);
+                }
             }
             return 0;
         }
@@ -4062,8 +3943,13 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_MOUSELEAVE: {
             mouseTracking_ = false;
             if (hoveredRegionIdx_ != -1) {
+                int prev = hoveredRegionIdx_;
                 hoveredRegionIdx_ = -1;
-                InvalidateRect(hwnd_, nullptr, FALSE);
+                if (prev >= 0 && prev < static_cast<int>(clickRegions_.size())) {
+                    RECT pr = clickRegions_[static_cast<size_t>(prev)].rect;
+                    InflateRect(&pr, 3, 3);
+                    InvalidateRect(hwnd_, &pr, FALSE);
+                }
             }
             return 0;
         }
@@ -4091,6 +3977,12 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (PtInRect(&rcSetDateBox_, pt)) { SetFocus(edtSetManualDate_); return 0; }
             } else if (state_.activeNav == 0 && PtInRect(&rcOvSearchBox_, pt)) {
                 SetFocus(edtOvSearch_);
+                return 0;
+            } else if (state_.activeNav == 0 && PtInRect(&rcLiveDownSearchBox_, pt)) {
+                SetFocus(edtLiveDownSearch_);
+                return 0;
+            } else if (state_.activeNav == 0 && PtInRect(&rcLiveUpSearchBox_, pt)) {
+                SetFocus(edtLiveUpSearch_);
                 return 0;
             } else if (state_.activeNav == 1 && PtInRect(&rcAuditSearchBox_, pt)) {
                 SetFocus(edtSearch_);
@@ -4130,6 +4022,28 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     InvalidateRect(hwnd_, &rcOvSearchBox_, FALSE);
                 }
                 SetTimer(hwnd_, TIMER_SEARCH_DEBOUNCE, 180, nullptr);
+            } else if (id == IDC_LIVE_DOWN_SEARCH && code == EN_CHANGE) {
+                bool wasEmpty = state_.liveDownSearch.empty();
+                state_.liveDownSearch = GetEditTextW(edtLiveDownSearch_);
+                bool isEmpty = state_.liveDownSearch.empty();
+                if (wasEmpty != isEmpty) {
+                    RECT rc{};
+                    GetClientRect(hwnd_, &rc);
+                    LayoutControls(rc.right - rc.left, rc.bottom - rc.top);
+                    InvalidateRect(hwnd_, &rcLiveDownSearchBox_, FALSE);
+                }
+                RefreshLivePanels();
+            } else if (id == IDC_LIVE_UP_SEARCH && code == EN_CHANGE) {
+                bool wasEmpty = state_.liveUpSearch.empty();
+                state_.liveUpSearch = GetEditTextW(edtLiveUpSearch_);
+                bool isEmpty = state_.liveUpSearch.empty();
+                if (wasEmpty != isEmpty) {
+                    RECT rc{};
+                    GetClientRect(hwnd_, &rc);
+                    LayoutControls(rc.right - rc.left, rc.bottom - rc.top);
+                    InvalidateRect(hwnd_, &rcLiveUpSearchBox_, FALSE);
+                }
+                RefreshLivePanels();
             } else if (id == IDC_AUDIT_SEARCH && code == EN_CHANGE) {
                 bool wasEmpty = state_.auditSearch.empty();
                 state_.auditSearch = GetEditTextW(edtSearch_);
@@ -4151,6 +4065,14 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 OnWatchEdit();
             } else if (id == IDC_WATCH_DEL_BTN && code == BN_CLICKED) {
                 OnWatchDelete();
+            } else if ((id == IDC_OV_SEARCH || id == IDC_LIVE_DOWN_SEARCH || id == IDC_LIVE_UP_SEARCH || id == IDC_AUDIT_SEARCH) &&
+                       (code == EN_SETFOCUS || code == EN_KILLFOCUS)) {
+                focusedEdit_ = (code == EN_SETFOCUS) ? reinterpret_cast<HWND>(lParam) : nullptr;
+                const RECT* dirty = &rcAuditSearchBox_;
+                if (id == IDC_OV_SEARCH) dirty = &rcOvSearchBox_;
+                else if (id == IDC_LIVE_DOWN_SEARCH) dirty = &rcLiveDownSearchBox_;
+                else if (id == IDC_LIVE_UP_SEARCH) dirty = &rcLiveUpSearchBox_;
+                InvalidateRect(hwnd_, dirty, FALSE);
             } else if ((id == IDC_SET_HOST_EDIT || id == IDC_SET_PORT_EDIT || id == IDC_SET_SECRET_EDIT || id == IDC_SET_MANUAL_DATE) &&
                        (code == EN_SETFOCUS || code == EN_KILLFOCUS)) {
                 focusedEdit_ = (code == EN_SETFOCUS) ? reinterpret_cast<HWND>(lParam) : nullptr;

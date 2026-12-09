@@ -1,5 +1,7 @@
 #include "TrafficDatabase.h"
+#include "../probes/WatchRuleMatcher.h"
 #include "../services/Localization.h"
+#include "../services/ProcessPathService.h"
 // Windows SDK 10.0.26100.0 winsqlite3.h 缺失 sqlite3_filename 前置 typedef 的兼容补丁
 typedef const char* sqlite3_filename;
 #include <winsqlite/winsqlite3.h>
@@ -28,7 +30,8 @@ std::string ColText(sqlite3_stmt* stmt, int col, const char* fallback = "") {
 }
 
 std::string CsvEscape(const std::string& s) {
-    if (s.find(',') != std::string::npos || s.find('"') != std::string::npos || s.find('\n') != std::string::npos) {
+    if (s.find(',') != std::string::npos || s.find('"') != std::string::npos ||
+        s.find('\n') != std::string::npos || s.find('\r') != std::string::npos) {
         std::string out = "\"";
         for (char c : s) {
             if (c == '"') out += "\"\"";
@@ -43,6 +46,7 @@ std::string CsvEscape(const std::string& s) {
 struct QueryFilter {
     std::string whereSql;
     std::optional<std::string> startBucket;
+    std::optional<std::string> endBucket;
     std::optional<std::string> keywordLike;
 };
 
@@ -58,6 +62,7 @@ std::string EscapeLikePattern(const std::string& raw) {
 
 QueryFilter BuildFilter(
     const std::optional<std::string>& startBucket,
+    const std::optional<std::string>& endBucket,
     const std::string& scope,
     const std::string& keyword) {
     QueryFilter f;
@@ -65,6 +70,10 @@ QueryFilter BuildFilter(
     if (startBucket.has_value() && !startBucket->empty()) {
         clauses.push_back("hour_bucket >= ?");
         f.startBucket = *startBucket;
+    }
+    if (endBucket.has_value() && !endBucket->empty()) {
+        clauses.push_back("hour_bucket <= ?");
+        f.endBucket = *endBucket;
     }
     if (scope == "PROXY") clauses.push_back("traffic_type = 'PROXY'");
     else if (scope == "DIRECT") clauses.push_back("traffic_type = 'DIRECT'");
@@ -91,6 +100,9 @@ int BindFilterParams(sqlite3_stmt* stmt, const QueryFilter& f) {
     int idx = 1;
     if (f.startBucket.has_value()) {
         sqlite3_bind_text(stmt, idx++, f.startBucket->c_str(), -1, SQLITE_TRANSIENT);
+    }
+    if (f.endBucket.has_value()) {
+        sqlite3_bind_text(stmt, idx++, f.endBucket->c_str(), -1, SQLITE_TRANSIENT);
     }
     if (f.keywordLike.has_value()) {
         for (int i = 0; i < 6; ++i) {
@@ -268,7 +280,9 @@ void TrafficDatabase::FlushBatch(
     }
 }
 
-OverviewStats TrafficDatabase::GetOverview(const std::optional<std::string>& startBucket) const {
+OverviewStats TrafficDatabase::GetOverview(
+    const std::optional<std::string>& startBucket,
+    const std::optional<std::string>& endBucket) const {
     std::lock_guard<std::mutex> lock(dbMutex_);
     OverviewStats stats;
     if (!db_) return stats;
@@ -285,16 +299,13 @@ OverviewStats TrafficDatabase::GetOverview(const std::optional<std::string>& sta
         }
     }
 
+    QueryFilter f = BuildFilter(startBucket, endBucket, "ALL", {});
     std::string sql = "SELECT traffic_type, COALESCE(SUM(upload_bytes), 0), COALESCE(SUM(download_bytes), 0) "
-                      "FROM traffic_hourly ";
-    if (startBucket.has_value() && !startBucket->empty()) sql += "WHERE hour_bucket >= ? ";
-    sql += "GROUP BY traffic_type;";
+                      "FROM traffic_hourly WHERE " + f.whereSql + " GROUP BY traffic_type;";
 
     StmtGuard q;
     if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &q.stmt, nullptr) == SQLITE_OK) {
-        if (startBucket.has_value() && !startBucket->empty()) {
-            sqlite3_bind_text(q.stmt, 1, startBucket->c_str(), -1, SQLITE_TRANSIENT);
-        }
+        BindFilterParams(q.stmt, f);
         while (sqlite3_step(q.stmt) == SQLITE_ROW) {
             std::string t = ColText(q.stmt, 0);
             int64_t up = sqlite3_column_int64(q.stmt, 1);
@@ -318,7 +329,8 @@ std::vector<AggregateRow> TrafficDatabase::QueryTopByDimension(
     const std::optional<std::string>& startBucket,
     const std::string& scope,
     const std::string& searchKeyword,
-    int limit) const {
+    int limit,
+    const std::optional<std::string>& endBucket) const {
     std::lock_guard<std::mutex> lock(dbMutex_);
     std::vector<AggregateRow> out;
     if (!db_) return out;
@@ -330,8 +342,8 @@ std::vector<AggregateRow> TrafficDatabase::QueryTopByDimension(
     else if (dimension == "rule") expr = "rule";
     else if (dimension == "outbound") expr = "outbound";
 
-    QueryFilter f = BuildFilter(startBucket, scope, searchKeyword);
-    QueryFilter scopeOnly = BuildFilter(startBucket, scope, {});
+    QueryFilter f = BuildFilter(startBucket, endBucket, scope, searchKeyword);
+    QueryFilter scopeOnly = BuildFilter(startBucket, endBucket, scope, {});
 
     int64_t grandTotal = 0;
     {
@@ -444,12 +456,13 @@ void TrafficDatabase::FormatOutboundDistribution(
 std::vector<CombinedTrafficRow> TrafficDatabase::QueryTopCombined(
     const std::optional<std::string>& startBucket,
     const std::string& scope,
-    int limit) const {
+    int limit,
+    const std::optional<std::string>& endBucket) const {
     std::lock_guard<std::mutex> lock(dbMutex_);
     std::vector<CombinedTrafficRow> out;
     if (!db_) return out;
 
-    QueryFilter f = BuildFilter(startBucket, scope, {});
+    QueryFilter f = BuildFilter(startBucket, endBucket, scope, {});
 
     int64_t grandTotal = 0;
     {
@@ -493,13 +506,14 @@ std::vector<ProcessTreeNode> TrafficDatabase::QueryProcessTree(
     const std::optional<std::string>& startBucket,
     const std::string& scope,
     const std::string& searchKeyword,
-    int limit) const {
+    int limit,
+    const std::optional<std::string>& endBucket) const {
     std::lock_guard<std::mutex> lock(dbMutex_);
     std::vector<ProcessTreeNode> nodes;
     if (!db_) return nodes;
 
-    QueryFilter f = BuildFilter(startBucket, scope, searchKeyword);
-    QueryFilter scopeOnly = BuildFilter(startBucket, scope, {});
+    QueryFilter f = BuildFilter(startBucket, endBucket, scope, searchKeyword);
+    QueryFilter scopeOnly = BuildFilter(startBucket, endBucket, scope, {});
 
     int64_t grandTotal = 0;
     {
@@ -596,12 +610,13 @@ std::vector<ProcessTreeNode> TrafficDatabase::QueryProcessTree(
 
 std::vector<DetailedFlowRow> TrafficDatabase::QueryDetailedFlows(
     const std::optional<std::string>& startBucket,
-    const std::string& scope) const {
+    const std::string& scope,
+    const std::optional<std::string>& endBucket) const {
     std::lock_guard<std::mutex> lock(dbMutex_);
     std::vector<DetailedFlowRow> out;
     if (!db_) return out;
 
-    QueryFilter f = BuildFilter(startBucket, scope, {});
+    QueryFilter f = BuildFilter(startBucket, endBucket, scope, {});
     std::string sql = "SELECT source, traffic_type, process, host, dest_ip, dest_port, protocol, rule, outbound, "
                       "COALESCE(SUM(upload_bytes), 0) AS up_b, COALESCE(SUM(download_bytes), 0) AS down_b "
                       "FROM traffic_hourly WHERE " + f.whereSql +
@@ -624,6 +639,44 @@ std::vector<DetailedFlowRow> TrafficDatabase::QueryDetailedFlows(
             r.outbound = ColText(q.stmt, 8);
             r.uploadBytes = sqlite3_column_int64(q.stmt, 9);
             r.downloadBytes = sqlite3_column_int64(q.stmt, 10);
+            out.push_back(std::move(r));
+        }
+    }
+
+    return out;
+}
+
+std::vector<RawFlowExportRow> TrafficDatabase::QueryRawHourlyFlows(
+    const std::optional<std::string>& startBucket,
+    const std::optional<std::string>& endBucket,
+    const std::string& scope) const {
+    std::lock_guard<std::mutex> lock(dbMutex_);
+    std::vector<RawFlowExportRow> out;
+    if (!db_) return out;
+
+    QueryFilter f = BuildFilter(startBucket, endBucket, scope, {});
+    std::string sql = "SELECT hour_bucket, source, traffic_type, process, host, dest_ip, dest_port, "
+                      "protocol, rule, outbound, upload_bytes, download_bytes "
+                      "FROM traffic_hourly WHERE " + f.whereSql +
+                      " ORDER BY hour_bucket DESC, (upload_bytes + download_bytes) DESC;";
+
+    StmtGuard q;
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &q.stmt, nullptr) == SQLITE_OK) {
+        BindFilterParams(q.stmt, f);
+        while (sqlite3_step(q.stmt) == SQLITE_ROW) {
+            RawFlowExportRow r;
+            r.hourBucket = ColText(q.stmt, 0);
+            r.source = ColText(q.stmt, 1);
+            r.trafficType = ColText(q.stmt, 2);
+            r.process = ColText(q.stmt, 3);
+            r.host = ColText(q.stmt, 4);
+            r.destIp = ColText(q.stmt, 5);
+            r.destPort = sqlite3_column_int(q.stmt, 6);
+            r.protocol = ColText(q.stmt, 7);
+            r.rule = ColText(q.stmt, 8);
+            r.outbound = ColText(q.stmt, 9);
+            r.uploadBytes = sqlite3_column_int64(q.stmt, 10);
+            r.downloadBytes = sqlite3_column_int64(q.stmt, 11);
             out.push_back(std::move(r));
         }
     }
@@ -720,29 +773,76 @@ void TrafficDatabase::SaveProcessPaths(const std::unordered_map<std::string, std
 bool TrafficDatabase::ExportCsv(
     const std::wstring& filePath,
     const std::optional<std::string>& startBucket,
-    const std::string& scope) const {
-    auto flows = QueryDetailedFlows(startBucket, scope);
+    const std::optional<std::string>& endBucket,
+    const std::string& scope,
+    const std::vector<WatchRule>& watchRules,
+    const std::unordered_map<std::string, std::string>& extraProcessPaths) const {
+    auto flows = QueryRawHourlyFlows(startBucket, endBucket, scope);
+    auto procPaths = LoadProcessPaths();
+    for (const auto& [k, v] : extraProcessPaths) {
+        if (!k.empty() && !v.empty() && procPaths.find(k) == procPaths.end()) {
+            procPaths.emplace(k, v);
+        }
+    }
+
+    std::vector<std::pair<std::string, CompiledWatchRule>> compiledRules;
+    compiledRules.reserve(watchRules.size());
+    for (const auto& r : watchRules) {
+        if (r.enabled) {
+            compiledRules.emplace_back(r.name, CompiledWatchRule(r));
+        }
+    }
+
+    int64_t grandTotal = 0;
+    for (const auto& f : flows) {
+        grandTotal += f.TotalBytes();
+    }
+
     std::ofstream ofs(filePath, std::ios::binary | std::ios::trunc);
     if (!ofs) return false;
 
     // UTF-8 BOM 以便 Excel 直接正确识别中文
     const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
     ofs.write(reinterpret_cast<const char*>(bom), 3);
-    ofs << "Source,TrafficType,Process,Host,DestIP,DestPort,Protocol,Rule,Outbound,DownloadBytes,UploadBytes,TotalBytes\r\n";
+    ofs << "HourBucket,Source,TrafficType,Process,ProcessPath,Host,DestIP,DestPort,Protocol,Rule,Outbound,WatchRules,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n";
 
+    char pctBuf[32];
     for (const auto& f : flows) {
-        ofs << CsvEscape(f.source) << ','
+        std::string procPath;
+        std::string normKey = ProcessPathService::NormalizeProcessKey(f.process);
+        if (!normKey.empty()) {
+            auto pit = procPaths.find(normKey);
+            if (pit != procPaths.end()) procPath = pit->second;
+        }
+
+        std::string matchedWatch;
+        for (const auto& [rName, cr] : compiledRules) {
+            if (cr.Matches(f.destIp, f.destPort, f.protocol, f.process, f.host)) {
+                if (!matchedWatch.empty()) matchedWatch += "; ";
+                matchedWatch += rName;
+            }
+        }
+
+        int64_t total = f.TotalBytes();
+        double share = grandTotal > 0 ? (static_cast<double>(total) * 100.0 / static_cast<double>(grandTotal)) : 0.0;
+        std::snprintf(pctBuf, sizeof(pctBuf), "%.4f", share);
+
+        ofs << CsvEscape(f.hourBucket) << ','
+            << CsvEscape(f.source) << ','
             << CsvEscape(f.trafficType) << ','
             << CsvEscape(f.process) << ','
+            << CsvEscape(procPath) << ','
             << CsvEscape(f.host) << ','
             << CsvEscape(f.destIp) << ','
             << f.destPort << ','
             << CsvEscape(f.protocol) << ','
             << CsvEscape(f.rule) << ','
             << CsvEscape(f.outbound) << ','
+            << CsvEscape(matchedWatch) << ','
             << f.downloadBytes << ','
             << f.uploadBytes << ','
-            << f.TotalBytes() << "\r\n";
+            << total << ','
+            << pctBuf << "\r\n";
     }
     return ofs.good();
 }

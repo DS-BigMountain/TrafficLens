@@ -8,9 +8,11 @@
 #include <cstdio>
 #include <ctime>
 #include <iomanip>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace tl {
@@ -120,6 +122,109 @@ inline std::string OffsetDaysHourBucket(int deltaDays, bool startOfDay = false) 
         st.wSecond = 0;
     }
     return FormatLocalTime(st, true);
+}
+
+inline SYSTEMTIME LocalDateFromOffsetDays(int deltaDays) {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER uli{};
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    int64_t ticks = static_cast<int64_t>(uli.QuadPart) + static_cast<int64_t>(deltaDays) * 86400LL * 10000000LL;
+    uli.QuadPart = static_cast<ULONGLONG>(ticks > 0 ? ticks : 0);
+    ft.dwLowDateTime = uli.LowPart;
+    ft.dwHighDateTime = uli.HighPart;
+
+    FILETIME localFt{};
+    FileTimeToLocalFileTime(&ft, &localFt);
+    SYSTEMTIME st{};
+    FileTimeToSystemTime(&localFt, &st);
+    st.wHour = 0;
+    st.wMinute = 0;
+    st.wSecond = 0;
+    st.wMilliseconds = 0;
+    return st;
+}
+
+inline bool IsValidLocalDate(const SYSTEMTIME& st) {
+    if (st.wYear < 2000 || st.wYear > 2100 || st.wMonth < 1 || st.wMonth > 12 || st.wDay < 1) return false;
+    static constexpr int kDays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    int maxD = kDays[st.wMonth - 1];
+    if (st.wMonth == 2 && ((st.wYear % 4 == 0 && st.wYear % 100 != 0) || (st.wYear % 400 == 0))) maxD = 29;
+    return st.wDay <= maxD;
+}
+
+inline int CompareLocalDate(const SYSTEMTIME& a, const SYSTEMTIME& b) {
+    if (a.wYear != b.wYear) return a.wYear < b.wYear ? -1 : 1;
+    if (a.wMonth != b.wMonth) return a.wMonth < b.wMonth ? -1 : 1;
+    if (a.wDay != b.wDay) return a.wDay < b.wDay ? -1 : 1;
+    return 0;
+}
+
+inline std::string FormatIsoDate(const SYSTEMTIME& st) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u", st.wYear, st.wMonth, st.wDay);
+    return buf;
+}
+
+inline std::wstring FormatIsoDateW(const SYSTEMTIME& st) {
+    wchar_t buf[32];
+    std::swprintf(buf, 32, L"%04u-%02u-%02u", st.wYear, st.wMonth, st.wDay);
+    return buf;
+}
+
+inline std::wstring FormatShortDateW(const SYSTEMTIME& st) {
+    wchar_t buf[16];
+    std::swprintf(buf, 16, L"%02u/%02u", st.wMonth, st.wDay);
+    return buf;
+}
+
+inline bool ParseIsoDateW(const std::wstring& s, SYSTEMTIME& out) {
+    int y = 0, m = 0, d = 0;
+    if (swscanf_s(s.c_str(), L"%d-%d-%d", &y, &m, &d) != 3) return false;
+    SYSTEMTIME cand{};
+    cand.wYear = static_cast<WORD>(y);
+    cand.wMonth = static_cast<WORD>(m);
+    cand.wDay = static_cast<WORD>(d);
+    if (!IsValidLocalDate(cand)) return false;
+    out = cand;
+    return true;
+}
+
+inline void MakeDefaultCustomDateRange(SYSTEMTIME& outStart, SYSTEMTIME& outEnd) {
+    outEnd = LocalDateFromOffsetDays(0);
+    outStart = LocalDateFromOffsetDays(-6);
+}
+
+struct TimeRangeSpec {
+    int preset = 2; // 0=Today, 1=7d, 2=30d, 3=All, 4=Custom
+    SYSTEMTIME customStart{};
+    SYSTEMTIME customEnd{};
+
+    void EnsureValidCustomDates() {
+        if (!IsValidLocalDate(customStart) || !IsValidLocalDate(customEnd)) {
+            MakeDefaultCustomDateRange(customStart, customEnd);
+        }
+        if (CompareLocalDate(customStart, customEnd) > 0) {
+            std::swap(customStart, customEnd);
+        }
+    }
+};
+
+inline std::pair<std::optional<std::string>, std::optional<std::string>> ResolveTimeRangeBuckets(TimeRangeSpec spec) {
+    switch (spec.preset) {
+        case 0: return { OffsetDaysHourBucket(0, true), std::nullopt };
+        case 1: return { OffsetDaysHourBucket(-7, false), std::nullopt };
+        case 2: return { OffsetDaysHourBucket(-30, false), std::nullopt };
+        case 4: {
+            spec.EnsureValidCustomDates();
+            return {
+                FormatIsoDate(spec.customStart) + " 00:00",
+                FormatIsoDate(spec.customEnd) + " 23:59"
+            };
+        }
+        default: return { std::nullopt, std::nullopt };
+    }
 }
 
 inline std::string FormatBytes(int64_t bytes) {
@@ -379,6 +484,23 @@ struct DetailedFlowRow {
     std::string EndpointText() const {
         return destPort > 0 ? (destIp + ":" + std::to_string(destPort)) : destIp;
     }
+};
+
+struct RawFlowExportRow {
+    std::string hourBucket;
+    std::string source;
+    std::string trafficType;
+    std::string process;
+    std::string host;
+    std::string destIp;
+    int destPort = 0;
+    std::string protocol;
+    std::string rule;
+    std::string outbound;
+    int64_t uploadBytes = 0;
+    int64_t downloadBytes = 0;
+
+    int64_t TotalBytes() const { return uploadBytes + downloadBytes; }
 };
 
 struct OverviewStats {

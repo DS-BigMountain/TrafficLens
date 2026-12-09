@@ -25,28 +25,39 @@ public:
         const std::unordered_map<TrafficBucketKey, BytePair, TrafficBucketKeyHash>& batch,
         const std::string& nowText);
 
-    OverviewStats GetOverview(const std::optional<std::string>& startBucket) const;
+    OverviewStats GetOverview(
+        const std::optional<std::string>& startBucket,
+        const std::optional<std::string>& endBucket = std::nullopt) const;
 
     std::vector<AggregateRow> QueryTopByDimension(
         const std::string& dimension,
         const std::optional<std::string>& startBucket,
         const std::string& scope,
         const std::string& searchKeyword,
-        int limit = 50) const;
+        int limit = 50,
+        const std::optional<std::string>& endBucket = std::nullopt) const;
 
     std::vector<CombinedTrafficRow> QueryTopCombined(
         const std::optional<std::string>& startBucket,
         const std::string& scope,
-        int limit = 20) const;
+        int limit = 20,
+        const std::optional<std::string>& endBucket = std::nullopt) const;
 
     std::vector<ProcessTreeNode> QueryProcessTree(
         const std::optional<std::string>& startBucket,
         const std::string& scope,
         const std::string& searchKeyword = {},
-        int limit = 20) const;
+        int limit = 20,
+        const std::optional<std::string>& endBucket = std::nullopt) const;
 
     std::vector<DetailedFlowRow> QueryDetailedFlows(
         const std::optional<std::string>& startBucket,
+        const std::string& scope,
+        const std::optional<std::string>& endBucket = std::nullopt) const;
+
+    std::vector<RawFlowExportRow> QueryRawHourlyFlows(
+        const std::optional<std::string>& startBucket,
+        const std::optional<std::string>& endBucket,
         const std::string& scope) const;
 
     int DeleteBefore(const std::string& cutoffBucket, bool vacuum = false);
@@ -56,7 +67,10 @@ public:
     bool ExportCsv(
         const std::wstring& filePath,
         const std::optional<std::string>& startBucket,
-        const std::string& scope) const;
+        const std::optional<std::string>& endBucket,
+        const std::string& scope,
+        const std::vector<WatchRule>& watchRules = {},
+        const std::unordered_map<std::string, std::string>& extraProcessPaths = {}) const;
 
 private:
     std::wstring dbPath_;

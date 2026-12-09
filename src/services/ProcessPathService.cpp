@@ -262,6 +262,10 @@ std::wstring QueryAppPathsRegistry(HKEY rootKey, const std::wstring& exeName) {
 
 } // namespace
 
+std::string ProcessPathService::NormalizeProcessKey(std::string_view name) {
+    return NormalizeProcKey(name);
+}
+
 uint64_t ProcessPathService::CacheVersion() {
     return g_cacheVersion.load(std::memory_order_relaxed);
 }
@@ -309,6 +313,18 @@ std::unordered_map<std::string, std::string> ProcessPathService::DrainDirtyPaths
     std::unordered_map<std::string, std::string> out;
     std::lock_guard<std::mutex> lock(g_pathCacheMutex);
     out.swap(g_dirtyPaths);
+    return out;
+}
+
+std::unordered_map<std::string, std::string> ProcessPathService::SnapshotCachedPathsUtf8() {
+    std::unordered_map<std::string, std::string> out;
+    std::lock_guard<std::mutex> lock(g_pathCacheMutex);
+    out.reserve(g_pathCache.size());
+    for (const auto& [k, v] : g_pathCache) {
+        if (!k.empty() && !v.empty()) {
+            out.emplace(k, WideToUtf8(v));
+        }
+    }
     return out;
 }
 
