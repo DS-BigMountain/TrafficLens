@@ -2,6 +2,7 @@
 #include "../common/Types.h"
 #include "../probes/WatchRuleMatcher.h"
 #include <cstdlib>
+#include <unordered_set>
 
 namespace tl {
 
@@ -16,6 +17,18 @@ std::string EscapeJsonStr(const std::string& s) {
         else out.push_back(c);
     }
     return out;
+}
+
+bool IsCommonSecondLevelTld(const std::string& tail2) {
+    static const std::unordered_set<std::string> kMultiTlds = {
+        "co.uk", "org.uk", "ac.uk", "gov.uk",
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "com.hk", "org.hk", "edu.hk",
+        "com.tw", "org.tw", "edu.tw", "net.tw",
+        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+        "com.au", "net.au", "org.au", "co.kr", "com.sg", "com.br", "co.in"
+    };
+    return kMultiTlds.count(tail2) > 0;
 }
 
 } // namespace
@@ -33,6 +46,46 @@ std::vector<std::string> ProxyRuleGenerator::GetPresetTargets(ProxyKernelType ke
 bool ProxyRuleGenerator::IsUsableValue(const std::string& value) {
     std::string t = TrimAscii(value);
     return !t.empty() && t[0] != '<';
+}
+
+std::string ProxyRuleGenerator::ExtractRootDomain(const std::string& host) {
+    std::string h = ToLowerAscii(TrimAscii(host));
+    while (!h.empty() && h.back() == '.') h.pop_back();
+    if (h.empty() || CompiledWatchRule::IsValidIpAddress(h)) return h;
+
+    std::vector<std::string> labels;
+    size_t start = 0;
+    while (start < h.size()) {
+        size_t dot = h.find('.', start);
+        if (dot == std::string::npos) {
+            labels.push_back(h.substr(start));
+            break;
+        }
+        labels.push_back(h.substr(start, dot - start));
+        start = dot + 1;
+    }
+    if (labels.size() <= 2) return h;
+
+    std::string tail2 = labels[labels.size() - 2] + "." + labels[labels.size() - 1];
+    if (IsCommonSecondLevelTld(tail2) && labels.size() >= 3) {
+        return labels[labels.size() - 3] + "." + tail2;
+    }
+    return tail2;
+}
+
+std::string ProxyRuleGenerator::GeneralizeIpToSubnet(const std::string& ip) {
+    std::string v = TrimAscii(ip);
+    if (v.find('/') != std::string::npos) return v;
+    bool isV6 = false;
+    if (!CompiledWatchRule::IsValidIpAddress(v, &isV6)) return v;
+    if (!isV6) {
+        size_t lastDot = v.rfind('.');
+        if (lastDot != std::string::npos) {
+            return v.substr(0, lastDot) + ".0/24";
+        }
+        return v + "/32";
+    }
+    return v + "/128";
 }
 
 std::string ProxyRuleGenerator::NormalizeValue(RuleMatchKind kind, const std::string& raw) {
@@ -103,6 +156,7 @@ std::string ProxyRuleGenerator::Generate(
                 case RuleMatchKind::DomainExact: return "- DOMAIN," + value + "," + outbound;
                 case RuleMatchKind::DomainKeyword: return "- DOMAIN-KEYWORD," + value + "," + outbound;
                 case RuleMatchKind::ProcessName: return "- PROCESS-NAME," + value + "," + outbound;
+                case RuleMatchKind::ProcessPath: return "- PROCESS-PATH," + value + "," + outbound;
                 case RuleMatchKind::IpCidr: return std::string(value.find(':') != std::string::npos ? "- IP-CIDR6," : "- IP-CIDR,") + value + "," + outbound + ",no-resolve";
                 case RuleMatchKind::DestPort: return "- DST-PORT," + value + "," + outbound;
             }
@@ -114,6 +168,7 @@ std::string ProxyRuleGenerator::Generate(
                 case RuleMatchKind::DomainExact: return "DOMAIN," + value + "," + outbound;
                 case RuleMatchKind::DomainKeyword: return "DOMAIN-KEYWORD," + value + "," + outbound;
                 case RuleMatchKind::ProcessName: return "PROCESS-NAME," + value + "," + outbound;
+                case RuleMatchKind::ProcessPath: return "PROCESS-NAME," + value + "," + outbound;
                 case RuleMatchKind::IpCidr: return std::string(value.find(':') != std::string::npos ? "IP-CIDR6," : "IP-CIDR,") + value + "," + outbound + ",no-resolve";
                 case RuleMatchKind::DestPort: return "DEST-PORT," + value + "," + outbound;
             }
@@ -127,6 +182,7 @@ std::string ProxyRuleGenerator::Generate(
                 case RuleMatchKind::DomainExact: return "{\"domain\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
                 case RuleMatchKind::DomainKeyword: return "{\"domain_keyword\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
                 case RuleMatchKind::ProcessName: return "{\"process_name\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
+                case RuleMatchKind::ProcessPath: return "{\"process_path\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
                 case RuleMatchKind::IpCidr: return "{\"ip_cidr\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
                 case RuleMatchKind::DestPort: {
                     char* ep = nullptr;
@@ -148,7 +204,9 @@ std::string ProxyRuleGenerator::Generate(
                 case RuleMatchKind::DomainKeyword: return "{\"type\": \"field\", \"domain\": [\"" + ev + "\"], \"outboundTag\": \"" + eo + "\"}";
                 case RuleMatchKind::IpCidr: return "{\"type\": \"field\", \"ip\": [\"" + ev + "\"], \"outboundTag\": \"" + eo + "\"}";
                 case RuleMatchKind::DestPort: return "{\"type\": \"field\", \"port\": \"" + ev + "\", \"outboundTag\": \"" + eo + "\"}";
-                case RuleMatchKind::ProcessName: return "// V2Ray / Xray routing does not match process names (" + ev + "); use domain or IP rules.";
+                case RuleMatchKind::ProcessName:
+                case RuleMatchKind::ProcessPath:
+                    return "// V2Ray / Xray routing does not match process names/paths (" + ev + "); use domain or IP rules.";
             }
             break;
         }

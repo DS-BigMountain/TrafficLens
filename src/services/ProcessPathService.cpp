@@ -1,6 +1,7 @@
 #include "ProcessPathService.h"
 #include "Localization.h"
 #include "../common/Types.h"
+#include "../core/AsyncTaskRunner.h"
 #include <tlhelp32.h>
 #include <shellapi.h>
 #include <atomic>
@@ -9,8 +10,6 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
-
-namespace fs = std::filesystem;
 
 namespace tl {
 
@@ -29,16 +28,38 @@ struct TlSystemProcessIdInformation {
 
 using FnNtQuerySystemInformation = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
 constexpr ULONG kSystemProcessIdInformation = 88;
+constexpr size_t kMaxPathCacheEntries = 2048;
+
+struct PathCacheEntry {
+    std::wstring path;
+    uint64_t seq = 0;
+};
 
 std::mutex g_pathCacheMutex;
-std::unordered_map<std::string, std::wstring> g_pathCache;
+std::unordered_map<std::string, PathCacheEntry> g_pathCache;
 std::unordered_map<std::string, std::string> g_dirtyPaths;
 std::chrono::steady_clock::time_point g_lastSnapshotTime{};
+uint64_t g_lruSeq = 0;
 std::atomic<uint64_t> g_cacheVersion{ 1 };
 
 std::mutex g_regIndexMutex;
 bool g_regIndexLoaded = false;
 std::unordered_map<std::string, std::wstring> g_regPathIndex;
+
+void EvictLruLocked() {
+    if (g_pathCache.size() <= kMaxPathCacheEntries) return;
+    size_t toRemove = g_pathCache.size() - (kMaxPathCacheEntries * 3 / 4);
+    std::vector<std::pair<uint64_t, std::string>> order;
+    order.reserve(g_pathCache.size());
+    for (const auto& [k, v] : g_pathCache) {
+        order.emplace_back(v.seq, k);
+    }
+    std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(toRemove), order.end(),
+        [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (size_t i = 0; i < toRemove && i < order.size(); ++i) {
+        g_pathCache.erase(order[i].second);
+    }
+}
 
 bool FileExistsFast(const std::wstring& path) {
     if (path.empty()) return false;
@@ -48,7 +69,7 @@ bool FileExistsFast(const std::wstring& path) {
 
 std::string NormalizeProcKey(std::string_view name) {
     std::string k = ToLowerAscii(TrimAscii(name));
-    if (k.empty() || k == "system" || k.rfind("pid:", 0) == 0) return k;
+    if (k.empty() || k == "system" || k.rfind("pid:", 0) == 0 || k[0] == '<') return k;
     if (k.size() > 4 && k.substr(k.size() - 4) == ".exe") {
         return k;
     }
@@ -68,14 +89,12 @@ std::wstring CleanExeCommandLine(const std::wstring& rawInput) {
     while (!s.empty() && (s.back() == L' ' || s.back() == L'\t')) s.pop_back();
     if (s.empty()) return {};
 
-    // 展开环境变量
     if (s.find(L'%') != std::wstring::npos) {
         wchar_t expBuf[MAX_PATH * 4]{};
         DWORD n = ExpandEnvironmentStringsW(s.c_str(), expBuf, MAX_PATH * 4);
         if (n > 0 && n < MAX_PATH * 4) s.assign(expBuf);
     }
 
-    // 处理 \??\ 前缀
     if (s.rfind(L"\\??\\", 0) == 0) s.erase(0, 4);
 
     if (!s.empty() && s.front() == L'"') {
@@ -83,7 +102,6 @@ std::wstring CleanExeCommandLine(const std::wstring& rawInput) {
         if (closeQ != std::wstring::npos) s = s.substr(1, closeQ - 1);
     }
 
-    // 截断 ",0" 等图标索引或命令行参数至 .exe 结尾
     std::wstring lower = s;
     for (wchar_t& ch : lower) {
         if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
@@ -92,7 +110,6 @@ std::wstring CleanExeCommandLine(const std::wstring& rawInput) {
     if (exePos == std::wstring::npos) return {};
     s.resize(exePos + 4);
 
-    // 仅接受绝对路径（如 C:\...）
     if (s.size() < 7 || s[1] != L':' || (s[2] != L'\\' && s[2] != L'/')) return {};
     return s;
 }
@@ -221,15 +238,10 @@ void EnsureRegistryIndexLoaded() {
     std::unordered_map<std::string, std::wstring> built;
     built.reserve(1024);
 
-    // 1. Windows 近期启动与兼容助手缓存（记录本机历史运行过的绝大多数桌面程序完整路径）
     IndexRegistryValueNamesAsExe(HKEY_CURRENT_USER, L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache", built);
     IndexRegistryValueNamesAsExe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Compatibility Assistant\\Store", built);
     IndexRegistryValueNamesAsExe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FeatureUsage\\AppSwitched", built);
-
-    // 2. 系统服务镜像路径（覆盖 OfficeClickToRun、安全防护、硬件守护服务等）
     IndexServicesImagePaths(built);
-
-    // 3. 已安装程序卸载清单中的 DisplayIcon 路径
     IndexUninstallDisplayIcons(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", built);
     IndexUninstallDisplayIcons(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", built);
     IndexUninstallDisplayIcons(HKEY_CURRENT_USER,  L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", built);
@@ -278,14 +290,16 @@ void ProcessPathService::RememberProcessPath(const std::string& processName, con
     bool changed = false;
     {
         std::lock_guard<std::mutex> lock(g_pathCacheMutex);
-        if (g_pathCache.size() > 2048) g_pathCache.clear();
         auto it = g_pathCache.find(key);
-        if (it == g_pathCache.end() || _wcsicmp(it->second.c_str(), fullPath.c_str()) != 0) {
-            g_pathCache[key] = fullPath;
+        if (it == g_pathCache.end() || _wcsicmp(it->second.path.c_str(), fullPath.c_str()) != 0) {
+            g_pathCache[key] = { fullPath, ++g_lruSeq };
             changed = true;
             if (markDirty) {
                 g_dirtyPaths[key] = WideToUtf8(fullPath);
             }
+            EvictLruLocked();
+        } else {
+            it->second.seq = ++g_lruSeq;
         }
     }
     if (changed) {
@@ -301,10 +315,11 @@ void ProcessPathService::LoadPersistedPaths(const std::unordered_map<std::string
         for (const auto& [k, v] : persistedUtf8) {
             if (k.empty() || v.empty()) continue;
             if (g_pathCache.find(k) == g_pathCache.end()) {
-                g_pathCache.emplace(k, Utf8ToWide(v));
+                g_pathCache.emplace(k, PathCacheEntry{ Utf8ToWide(v), ++g_lruSeq });
                 changed = true;
             }
         }
+        EvictLruLocked();
     }
     if (changed) g_cacheVersion.fetch_add(1, std::memory_order_relaxed);
 }
@@ -321,11 +336,47 @@ std::unordered_map<std::string, std::string> ProcessPathService::SnapshotCachedP
     std::lock_guard<std::mutex> lock(g_pathCacheMutex);
     out.reserve(g_pathCache.size());
     for (const auto& [k, v] : g_pathCache) {
-        if (!k.empty() && !v.empty()) {
-            out.emplace(k, WideToUtf8(v));
+        if (!k.empty() && !v.path.empty()) {
+            out.emplace(k, WideToUtf8(v.path));
         }
     }
     return out;
+}
+
+std::wstring ProcessPathService::QueryPidImagePath(DWORD pid) {
+    if (pid <= 4) return {};
+    auto fnNt = reinterpret_cast<FnNtQuerySystemInformation>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
+    if (fnNt) {
+        auto dosMap = BuildDosDeviceMap();
+        std::wstring p = QueryProcessPathByNt(pid, fnNt, dosMap);
+        if (!p.empty()) return p;
+    }
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hProc) {
+        wchar_t pathBuf[MAX_PATH * 2]{};
+        DWORD sz = MAX_PATH * 2;
+        std::wstring found;
+        if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &sz) && sz > 0) {
+            found.assign(pathBuf, sz);
+        }
+        CloseHandle(hProc);
+        if (!found.empty()) return found;
+    }
+    return {};
+}
+
+std::string ProcessPathService::QueryPidProcessName(DWORD pid) {
+    if (pid == 0 || pid == 4) return "System";
+    std::wstring path = QueryPidImagePath(pid);
+    if (!path.empty()) {
+        size_t slash = path.find_last_of(L"\\/");
+        std::wstring fname = (slash != std::wstring::npos) ? path.substr(slash + 1) : path;
+        std::string name = WideToUtf8(fname);
+        RememberProcessPath(name, path);
+        return name;
+    }
+    return "pid:" + std::to_string(pid);
 }
 
 void ProcessPathService::RefreshRunningProcessCache() {
@@ -354,7 +405,6 @@ void ProcessPathService::RefreshRunningProcessCache() {
                 if (key.empty() || key == "system" || discovered.count(key)) continue;
 
                 std::wstring found;
-                // 优先使用 NtQuerySystemInformation(SystemProcessIdInformation)：无需管理员权限即可解析提权/系统/反作弊进程路径
                 if (fnNt) {
                     found = QueryProcessPathByNt(pe.th32ProcessID, fnNt, dosMap);
                 }
@@ -381,15 +431,17 @@ void ProcessPathService::RefreshRunningProcessCache() {
         bool anyNew = false;
         {
             std::lock_guard<std::mutex> lock(g_pathCacheMutex);
-            if (g_pathCache.size() > 2048) g_pathCache.clear();
             for (auto& [k, v] : discovered) {
                 auto it = g_pathCache.find(k);
-                if (it == g_pathCache.end() || _wcsicmp(it->second.c_str(), v.c_str()) != 0) {
+                if (it == g_pathCache.end() || _wcsicmp(it->second.path.c_str(), v.c_str()) != 0) {
                     g_dirtyPaths[k] = WideToUtf8(v);
-                    g_pathCache[k] = std::move(v);
+                    g_pathCache[k] = { std::move(v), ++g_lruSeq };
                     anyNew = true;
+                } else {
+                    it->second.seq = ++g_lruSeq;
                 }
             }
+            EvictLruLocked();
         }
         if (anyNew) g_cacheVersion.fetch_add(1, std::memory_order_relaxed);
     }
@@ -399,7 +451,6 @@ std::wstring ProcessPathService::ResolveProcessPath(const std::string& processNa
     std::string trimmed = TrimAscii(processName);
     if (trimmed.empty() || trimmed[0] == '<') return {};
 
-    // 若本身就是完整路径，直接校验存在性
     if (trimmed.find('\\') != std::string::npos || trimmed.find('/') != std::string::npos) {
         std::wstring direct = Utf8ToWide(trimmed);
         if (FileExistsFast(direct)) return direct;
@@ -408,16 +459,15 @@ std::wstring ProcessPathService::ResolveProcessPath(const std::string& processNa
     std::string targetKey = NormalizeProcKey(trimmed);
     if (targetKey.empty() || targetKey == "system" || targetKey.rfind("pid:", 0) == 0) return {};
 
-    // 1. 优先命中内存及持久化缓存路径（由代理元数据、ETW、NT 内核进程查询或历史持久化填充）
     {
         std::lock_guard<std::mutex> lock(g_pathCacheMutex);
         auto it = g_pathCache.find(targetKey);
-        if (it != g_pathCache.end() && FileExistsFast(it->second)) {
-            return it->second;
+        if (it != g_pathCache.end() && FileExistsFast(it->second.path)) {
+            it->second.seq = ++g_lruSeq;
+            return it->second.path;
         }
     }
 
-    // 2. 扫描当前活跃进程（优先 NtQuerySystemInformation 兼容非管理员态解析提权进程）
     auto fnNt = reinterpret_cast<FnNtQuerySystemInformation>(
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
     auto dosMap = fnNt ? BuildDosDeviceMap() : std::vector<std::pair<std::wstring, std::wstring>>{};
@@ -453,7 +503,6 @@ std::wstring ProcessPathService::ResolveProcessPath(const std::string& processNa
         CloseHandle(snap);
     }
 
-    // 3. 查询 Windows 注册表历史与服务索引（MuiCache / Compatibility Store / Services / Uninstall）
     EnsureRegistryIndexLoaded();
     {
         std::lock_guard<std::mutex> lock(g_regIndexMutex);
@@ -467,7 +516,6 @@ std::wstring ProcessPathService::ResolveProcessPath(const std::string& processNa
 
     std::wstring exeW = Utf8ToWide(targetKey);
 
-    // 4. 查询 Windows App Paths 注册表
     if (auto regPath = QueryAppPathsRegistry(HKEY_LOCAL_MACHINE, exeW); !regPath.empty()) {
         RememberProcessPath(trimmed, regPath);
         return regPath;
@@ -477,7 +525,6 @@ std::wstring ProcessPathService::ResolveProcessPath(const std::string& processNa
         return regPath;
     }
 
-    // 5. 系统目录及 PATH 环境变量兜底（System32 / SysWOW64 / Windows / PATH）
     wchar_t dirBuf[MAX_PATH]{};
     if (GetSystemDirectoryW(dirBuf, MAX_PATH) > 0) {
         std::wstring cand = std::wstring(dirBuf) + L"\\" + exeW;
@@ -524,6 +571,23 @@ void ProcessPathService::OpenProcessDirectory(HWND owner, const std::string& pro
     }
     std::wstring args = L"/select,\"" + fullPath + L"\"";
     ShellExecuteW(owner, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+void ProcessPathService::OpenProcessDirectoryAsync(AsyncTaskRunner& runner, HWND owner, const std::string& processName) {
+    runner.Post(TaskLane::Maintenance, [owner, processName]() {
+        std::wstring fullPath = ResolveProcessPath(processName);
+        if (fullPath.empty()) {
+            HWND target = (owner && IsWindow(owner)) ? owner : nullptr;
+            MessageBoxW(
+                target,
+                Localization::F1W("Ctx.ProcessDirNotFound", Utf8ToWide(processName)).c_str(),
+                Localization::TW("Common.Prompt").c_str(),
+                MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        std::wstring args = L"/select,\"" + fullPath + L"\"";
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+    });
 }
 
 } // namespace tl

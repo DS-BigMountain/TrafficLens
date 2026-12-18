@@ -16,10 +16,18 @@ public:
     AppConfig Load() const;
     void Save(const AppConfig& config) const;
 
+    bool ExportConfigToFile(const AppConfig& config, const std::wstring& filePath, bool includeSecret = false) const;
+    bool ImportConfigFromFile(const std::wstring& filePath, AppConfig& outConfig) const;
+
 private:
     std::wstring dataDir_;
     std::wstring configPath_;
     std::wstring dbPath_;
+
+    static bool ParseConfigJson(const std::string& text, AppConfig& outCfg, bool& outModified);
+    static std::string SerializeConfigJson(const AppConfig& config, bool includeEncryptedSecret);
+    static std::string ProtectSecretDpapi(const std::string& plain);
+    static std::string UnprotectSecretDpapi(const std::string& base64Blob);
 };
 
 } // namespace tl

@@ -1,4 +1,5 @@
 #include "WatchRuleMatcher.h"
+#include "../services/Localization.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <cstdlib>
@@ -6,20 +7,48 @@
 
 namespace tl {
 
+ParsedIp ParsedIp::Parse(const std::string& ipText) {
+    ParsedIp out;
+    if (ipText.empty()) return out;
+    IN_ADDR v4{};
+    if (inet_pton(AF_INET, ipText.c_str(), &v4) == 1) {
+        out.valid = true;
+        out.isIpv6 = false;
+        std::memcpy(out.bytes.data(), &v4, 4);
+        return out;
+    }
+    IN6_ADDR v6{};
+    if (inet_pton(AF_INET6, ipText.c_str(), &v6) == 1) {
+        out.valid = true;
+        out.isIpv6 = true;
+        std::memcpy(out.bytes.data(), &v6, 16);
+        return out;
+    }
+    return out;
+}
+
 bool CompiledWatchRule::IsValidIpAddress(const std::string& text, bool* outIsIpv6) {
     std::string t = TrimAscii(text);
     if (t.empty()) return false;
-    IN_ADDR v4{};
-    if (inet_pton(AF_INET, t.c_str(), &v4) == 1) {
-        if (outIsIpv6) *outIsIpv6 = false;
-        return true;
+    ParsedIp p = ParsedIp::Parse(t);
+    if (p.valid && outIsIpv6) *outIsIpv6 = p.isIpv6;
+    return p.valid;
+}
+
+std::string CompiledWatchRule::LocalizedDisplayName(const WatchRule& rule) {
+    if (rule.id.rfind("default-", 0) == 0) {
+        std::string key = "Preset." + rule.id;
+        std::string loc = Localization::T(key);
+        if (loc != key) {
+            // 若用户未改写默认名则采用本地化展示；若已自定义改名则尊重用户输入
+            for (const auto& def : AppConfig::DefaultPresetWatchRules()) {
+                if (def.id == rule.id && (rule.name.empty() || rule.name == def.name)) {
+                    return loc;
+                }
+            }
+        }
     }
-    IN6_ADDR v6{};
-    if (inet_pton(AF_INET6, t.c_str(), &v6) == 1) {
-        if (outIsIpv6) *outIsIpv6 = true;
-        return true;
-    }
-    return false;
+    return rule.name;
 }
 
 bool CompiledWatchRule::CidrBlock::TryParse(const std::string& text, CidrBlock& out) {
@@ -31,20 +60,11 @@ bool CompiledWatchRule::CidrBlock::TryParse(const std::string& text, CidrBlock& 
     std::string ipPart = slash == std::string::npos ? t : TrimAscii(t.substr(0, slash));
     std::string prefixPart = slash == std::string::npos ? "" : TrimAscii(t.substr(slash + 1));
 
-    IN_ADDR v4{};
-    IN6_ADDR v6{};
-    int maxBits = 0;
-    if (inet_pton(AF_INET, ipPart.c_str(), &v4) == 1) {
-        out.isIpv6 = false;
-        std::memcpy(out.bytes.data(), &v4, 4);
-        maxBits = 32;
-    } else if (inet_pton(AF_INET6, ipPart.c_str(), &v6) == 1) {
-        out.isIpv6 = true;
-        std::memcpy(out.bytes.data(), &v6, 16);
-        maxBits = 128;
-    } else {
-        return false;
-    }
+    ParsedIp parsed = ParsedIp::Parse(ipPart);
+    if (!parsed.valid) return false;
+    out.isIpv6 = parsed.isIpv6;
+    out.bytes = parsed.bytes;
+    int maxBits = parsed.isIpv6 ? 128 : 32;
 
     if (slash == std::string::npos) {
         out.prefixLength = maxBits;
@@ -58,26 +78,16 @@ bool CompiledWatchRule::CidrBlock::TryParse(const std::string& text, CidrBlock& 
     return true;
 }
 
-bool CompiledWatchRule::CidrBlock::Contains(const std::string& ipText) const {
-    std::array<uint8_t, 16> target{};
-    if (!isIpv6) {
-        IN_ADDR v4{};
-        if (inet_pton(AF_INET, ipText.c_str(), &v4) != 1) return false;
-        std::memcpy(target.data(), &v4, 4);
-    } else {
-        IN6_ADDR v6{};
-        if (inet_pton(AF_INET6, ipText.c_str(), &v6) != 1) return false;
-        std::memcpy(target.data(), &v6, 16);
-    }
-
+bool CompiledWatchRule::CidrBlock::Contains(const ParsedIp& ip) const {
+    if (!ip.valid || ip.isIpv6 != isIpv6) return false;
     int fullBytes = prefixLength / 8;
     int remBits = prefixLength % 8;
     for (int i = 0; i < fullBytes; ++i) {
-        if (bytes[i] != target[i]) return false;
+        if (bytes[i] != ip.bytes[i]) return false;
     }
     if (remBits > 0) {
         uint8_t mask = static_cast<uint8_t>(0xFFu << (8 - remBits));
-        if ((bytes[fullBytes] & mask) != (target[fullBytes] & mask)) return false;
+        if ((bytes[fullBytes] & mask) != (ip.bytes[fullBytes] & mask)) return false;
     }
     return true;
 }
@@ -87,7 +97,9 @@ std::vector<std::string> CompiledWatchRule::SplitComma(const std::string& spec) 
     size_t start = 0;
     while (start < spec.size()) {
         size_t comma = spec.find(',', start);
-        std::string item = TrimAscii(comma == std::string::npos ? std::string_view(spec).substr(start) : std::string_view(spec).substr(start, comma - start));
+        std::string item = TrimAscii(comma == std::string::npos
+            ? std::string_view(spec).substr(start)
+            : std::string_view(spec).substr(start, comma - start));
         if (!item.empty()) out.push_back(std::move(item));
         if (comma == std::string::npos) break;
         start = comma + 1;
@@ -123,8 +135,11 @@ bool CompiledWatchRule::TryParsePortRange(const std::string& token, int& start, 
 
 CompiledWatchRule::CompiledWatchRule(const WatchRule& rule) {
     protocol_ = ToUpperAscii(TrimAscii(rule.protocol.empty() ? "ALL" : rule.protocol));
-    processFilter_ = ToLowerAscii(TrimAscii(rule.processFilter));
-    hostFilter_ = ToLowerAscii(TrimAscii(rule.hostFilter));
+    for (const auto& t : SplitComma(rule.processFilter)) processFilters_.push_back(ToLowerAscii(t));
+    for (const auto& t : SplitComma(rule.hostFilter)) hostFilters_.push_back(ToLowerAscii(t));
+    for (const auto& t : SplitComma(rule.outboundFilter)) outboundFilters_.push_back(ToLowerAscii(t));
+    for (const auto& t : SplitComma(rule.excludeProcessFilter)) excludeProcessFilters_.push_back(ToLowerAscii(t));
+    for (const auto& t : SplitComma(rule.excludeHostFilter)) excludeHostFilters_.push_back(ToLowerAscii(t));
 
     for (const auto& tok : SplitComma(rule.ipOrCidr)) {
         CidrBlock b;
@@ -141,10 +156,23 @@ bool CompiledWatchRule::Matches(
     int destPort,
     const std::string& protocol,
     const std::string& process,
-    const std::string& host) const {
+    const std::string& host,
+    const std::string& outbound) const {
+    ParsedIp parsed;
+    if (!cidrs_.empty()) {
+        parsed = ParsedIp::Parse(destIp);
+    }
+    return MatchesParsed(parsed, destPort, protocol, process, host, outbound);
+}
+
+bool CompiledWatchRule::MatchesParsed(
+    const ParsedIp& parsedIp,
+    int destPort,
+    const std::string& protocol,
+    const std::string& process,
+    const std::string& host,
+    const std::string& outbound) const {
     if (protocol_ != "ALL" && !EqualsIgnoreCase(protocol, protocol_)) return false;
-    if (!processFilter_.empty() && !ContainsIgnoreCase(process, processFilter_)) return false;
-    if (!hostFilter_.empty() && !ContainsIgnoreCase(host, hostFilter_)) return false;
 
     if (!ports_.empty()) {
         bool matched = false;
@@ -157,10 +185,42 @@ bool CompiledWatchRule::Matches(
         if (!matched) return false;
     }
 
+    if (!processFilters_.empty()) {
+        bool matched = false;
+        for (const auto& pf : processFilters_) {
+            if (ContainsIgnoreCase(process, pf)) { matched = true; break; }
+        }
+        if (!matched) return false;
+    }
+
+    if (!hostFilters_.empty()) {
+        bool matched = false;
+        for (const auto& hf : hostFilters_) {
+            if (ContainsIgnoreCase(host, hf)) { matched = true; break; }
+        }
+        if (!matched) return false;
+    }
+
+    if (!outboundFilters_.empty()) {
+        bool matched = false;
+        for (const auto& obf : outboundFilters_) {
+            if (ContainsIgnoreCase(outbound, obf)) { matched = true; break; }
+        }
+        if (!matched) return false;
+    }
+
+    for (const auto& exP : excludeProcessFilters_) {
+        if (ContainsIgnoreCase(process, exP)) return false;
+    }
+
+    for (const auto& exH : excludeHostFilters_) {
+        if (ContainsIgnoreCase(host, exH)) return false;
+    }
+
     if (!cidrs_.empty()) {
         bool matched = false;
         for (const auto& c : cidrs_) {
-            if (c.Contains(destIp)) {
+            if (c.Contains(parsedIp)) {
                 matched = true;
                 break;
             }
@@ -172,15 +232,20 @@ bool CompiledWatchRule::Matches(
 }
 
 std::pair<bool, std::string> CompiledWatchRule::Validate(const WatchRule& rule) {
-    if (TrimAscii(rule.name).empty()) return { false, "规则名称不能为空。" };
-
+    if (TrimAscii(rule.name).empty()) {
+        return { false, Localization::T("Watch.Validate.EmptyName") };
+    }
     for (const auto& tok : SplitComma(rule.ipOrCidr)) {
         CidrBlock b;
-        if (!CidrBlock::TryParse(tok, b)) return { false, "无效的 IP 或 CIDR 网段: " + tok };
+        if (!CidrBlock::TryParse(tok, b)) {
+            return { false, Localization::F1("Watch.Validate.BadCidr", tok) };
+        }
     }
     for (const auto& tok : SplitComma(rule.portSpec)) {
         int s = 0, e = 0;
-        if (!TryParsePortRange(tok, s, e)) return { false, "无效的端口或范围: " + tok + "（示例: 443 或 8000-9000）" };
+        if (!TryParsePortRange(tok, s, e)) {
+            return { false, Localization::F1("Watch.Validate.BadPort", tok) };
+        }
     }
     return { true, {} };
 }

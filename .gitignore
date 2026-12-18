@@ -34,26 +34,32 @@ config.json
 # 与项目构建无关的测试文件、测试脚本与临时目录
 tests/
 test/
+scripts/
+benchmarks/
 *.Tests/
 *.Test/
 TestResults/
-test_*.py
-*_test.py
-test_*.ps1
-*_test.ps1
+test_*.*
+*_test.*
+*.test.*
+*.spec.*
+*.py
+*.ps1
+*.sh
+*.bat
+*.cmd
 *.tmp
 *.bak
 scratch/
 tmp/
 temp/
 
-# 与项目构建无关的草稿与过程文档
+# 与项目构建无关的草稿与过程文档（仅保留根目录 README）
 docs/
 notes/
-*.draft.md
-TODO.md
-CHANGELOG.md
-NOTES.md
+*.md
+!README.md
+!README_EN.md
 
 # 操作系统缓存文件
 Thumbs.db

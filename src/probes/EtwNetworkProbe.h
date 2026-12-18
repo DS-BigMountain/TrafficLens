@@ -1,22 +1,30 @@
 #pragma once
 
 #include "../common/Types.h"
+#include "DualDeduplicator.h"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace tl {
 
+// Windows ETW 内核网络探针 2.0：
+// 1. 采用独立命名私有系统追踪会话（EVENT_TRACE_SYSTEM_LOGGER_MODE），绝不抢占系统单例 NT Kernel Logger；
+// 2. 回调热路径零堆分配、零互斥锁，采用无锁 SPSC 环形队列解耦内核消费与用户态聚合；
+// 3. 集成 DualDeduplicator 物理去重，并具备断流/休眠唤醒自动看门狗自愈重连能力。
 class EtwNetworkProbe {
 public:
     using SnapshotCallback = std::function<void(ProbeSnapshot)>;
 
-    explicit EtwNetworkProbe(SnapshotCallback callback);
+    EtwNetworkProbe(DualDeduplicator& deduplicator, SnapshotCallback callback);
     ~EtwNetworkProbe();
 
     static bool IsAdministrator();
@@ -26,23 +34,38 @@ public:
 
     bool IsRunning() const { return running_.load(); }
     std::string StatusText() const;
+    ProbeHealth Health() const;
+    uint64_t DroppedEvents() const { return ringDropped_.load(std::memory_order_relaxed) + kernelEventsLost_.load(std::memory_order_relaxed); }
 
 private:
-    struct FlowKey {
-        std::string process;
-        std::string destIp;
-        int destPort = 0;
-        std::string protocol;
-        bool operator==(const FlowKey& o) const = default;
+    struct RawNetEvent {
+        uint32_t pid = 0;
+        uint32_t size = 0;
+        std::array<uint8_t, 16> destIp{};
+        uint16_t destPort = 0;
+        uint8_t flags = 0; // bit0=isIpv6, bit1=isUdp, bit2=isSend
     };
 
-    struct FlowKeyHash {
-        size_t operator()(const FlowKey& k) const noexcept {
-            auto h = std::hash<std::string>{};
-            size_t r = h(k.process);
-            r ^= h(k.destIp) + 0x9e3779b97f4a7c15ULL + (r << 6) + (r >> 2);
-            r ^= std::hash<int>{}(k.destPort) + 0x9e3779b97f4a7c15ULL + (r << 6) + (r >> 2);
-            r ^= h(k.protocol) + 0x9e3779b97f4a7c15ULL + (r << 6) + (r >> 2);
+    struct BinaryFlowKey {
+        uint32_t pid = 0;
+        std::array<uint8_t, 16> destIp{};
+        uint16_t destPort = 0;
+        uint8_t isIpv6 = 0;
+        uint8_t isUdp = 0;
+
+        bool operator==(const BinaryFlowKey& o) const = default;
+    };
+
+    struct BinaryFlowKeyHash {
+        size_t operator()(const BinaryFlowKey& k) const noexcept {
+            size_t r = std::hash<uint32_t>{}(k.pid);
+            auto mix = [&r](size_t v) { r ^= v + 0x9e3779b97f4a7c15ULL + (r << 6) + (r >> 2); };
+            uint64_t lo = 0, hi = 0;
+            std::memcpy(&lo, k.destIp.data(), 8);
+            std::memcpy(&hi, k.destIp.data() + 8, 8);
+            mix(std::hash<uint64_t>{}(lo));
+            mix(std::hash<uint64_t>{}(hi));
+            mix(static_cast<size_t>((k.destPort << 2) | (k.isIpv6 << 1) | k.isUdp));
             return r;
         }
     };
@@ -50,6 +73,7 @@ private:
     struct CumulativeEntry {
         int64_t up = 0;
         int64_t down = 0;
+        int64_t startedEpochSec = 0;
         std::chrono::steady_clock::time_point lastSeen;
     };
 
@@ -58,9 +82,15 @@ private:
         std::chrono::steady_clock::time_point expireAt;
     };
 
+    static constexpr size_t kRingCapacity = 65536; // 必须为 2 的幂
+    static constexpr size_t kRingMask = kRingCapacity - 1;
+
+    DualDeduplicator& deduplicator_;
     SnapshotCallback callback_;
+
     std::atomic<bool> running_{ false };
     std::atomic<bool> stopRequested_{ false };
+    std::atomic<bool> sessionActive_{ false };
 
     std::mutex lifecycleMutex_;
     std::atomic<uint64_t> sessionHandle_{ 0 };
@@ -72,20 +102,31 @@ private:
     std::condition_variable sleepCv_;
 
     mutable std::mutex statusMutex_;
-    std::string statusText_ = "未启动";
+    std::string statusText_;
+    ProbeHealth health_;
 
-    std::mutex windowMutex_;
-    std::unordered_map<FlowKey, BytePair, FlowKeyHash> window_;
-    std::unordered_map<FlowKey, CumulativeEntry, FlowKeyHash> recentCumulative_;
+    // 无锁单生产者（ETW 回调线程）- 单消费者（聚合发射线程）环形缓冲区
+    std::vector<RawNetEvent> ring_;
+#pragma warning(push)
+#pragma warning(disable: 4324)
+    alignas(64) std::atomic<uint64_t> ringWrite_{ 0 };
+    alignas(64) std::atomic<uint64_t> ringRead_{ 0 };
+#pragma warning(pop)
+    std::atomic<uint64_t> ringDropped_{ 0 };
+    std::atomic<uint64_t> kernelEventsLost_{ 0 };
 
-    std::mutex cacheMutex_;
+    std::unordered_map<BinaryFlowKey, CumulativeEntry, BinaryFlowKeyHash> recentCumulative_;
     std::unordered_map<uint32_t, CachedProc> procCache_;
 
-    void SetStatus(std::string s);
-    void RunSession();
+    void SetHealth(ProbeHealth h);
+    void PublishHealthSnapshot();
+    void RunSessionWatchdog();
+    bool RunSingleSessionOnce();
+    void StopCurrentSessionLocked();
     void EmitLoop();
-    void RecordFlow(uint32_t pid, const std::string& destIp, int destPort, const char* protocol, uint32_t size, bool isSend);
+    void PushRawEvent(const RawNetEvent& ev) noexcept;
     std::string ResolveProcessName(uint32_t pid);
+    void QueryKernelLostEvents();
 
     static void WINAPI StaticEventCallback(void* eventRecord);
 };

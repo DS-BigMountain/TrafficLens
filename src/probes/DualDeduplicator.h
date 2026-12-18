@@ -1,0 +1,62 @@
+#pragma once
+
+#include "../common/Types.h"
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace tl {
+
+// Dual 模式物理去重引擎：
+// 1. 排除已自动发现的代理核心服务端 PID 及可配置代理核心进程名；
+// 2. 排除 Clash/Mihomo/sing-box Fake-IP 网段（198.18.0.0/15）与本机 TUN 虚拟网卡流量；
+// 3. 可选过滤局域网私网及组播/广播流量，确保全路径零字符串堆分配。
+class DualDeduplicator {
+public:
+    DualDeduplicator();
+
+    void UpdateExcludedProcesses(const std::vector<std::string>& names);
+    void SetActiveProxyPid(uint32_t pid);
+    void SetProxyConnected(bool connected);
+    void SetOptions(bool enableDedup, bool ignoreLan);
+
+    uint32_t ActiveProxyPid() const { return activeProxyPid_.load(std::memory_order_relaxed); }
+    bool IsProxyConnected() const { return proxyConnected_.load(std::memory_order_relaxed); }
+
+    void RefreshTunAdaptersIfStale();
+
+    // 在 ETW 聚合线程调用：返回 true 表示该流量应在 SYSTEM 口径中剔除（已由代理平面记账或属需过滤私网流量）
+    bool ShouldExcludeEtwFlow(
+        uint32_t pid,
+        const std::string& processName,
+        const std::array<uint8_t, 16>& destIpBytes,
+        bool isIpv6,
+        int destPort) const;
+
+    static bool IsPrivateOrMulticastIp(const std::array<uint8_t, 16>& ipBytes, bool isIpv6);
+    static bool IsFakeIpRange(const std::array<uint8_t, 16>& ipBytes, bool isIpv6);
+    static uint32_t FindListeningTcpPid(uint16_t port);
+
+private:
+    struct TunSubnetV4 {
+        uint32_t networkHostOrder = 0;
+        uint32_t maskHostOrder = 0;
+    };
+
+    std::atomic<uint32_t> activeProxyPid_{ 0 };
+    std::atomic<bool> proxyConnected_{ false };
+    std::atomic<bool> dedupEnabled_{ true };
+    std::atomic<bool> ignoreLan_{ false };
+
+    mutable std::mutex mutex_;
+    std::unordered_set<std::string> excludedProcessNames_;
+    std::vector<TunSubnetV4> tunSubnetsV4_;
+    std::chrono::steady_clock::time_point lastTunRefresh_{};
+};
+
+} // namespace tl

@@ -1,0 +1,1298 @@
+#include "SettingsView.h"
+#include "../../probes/ProxyApiProbe.h"
+#include "../../services/AutostartService.h"
+#include "../../services/Localization.h"
+#include "../ThemeManager.h"
+#include "../VectorGraphics.h"
+#include "../widgets/CalendarPopup.h"
+#include <commdlg.h>
+#include <shellapi.h>
+#include <algorithm>
+
+namespace tl {
+
+namespace {
+
+bool PtIn(const RECT& r, POINT p) {
+    return PtInRect(&r, p) != FALSE;
+}
+
+const char* kCatKeys[4] = {
+    "Settings.Cat.General",
+    "Settings.Cat.Probes",
+    "Settings.Cat.Storage",
+    "Settings.Cat.Diagnostics"
+};
+
+constexpr int kAutoPruneDays[6] = { 0, 7, 30, 90, 180, 365 };
+const char* kAutoPruneKeys[6] = {
+    "Settings.AutoPrune.OffShort",
+    "Settings.AutoPrune.7dShort",
+    "Settings.AutoPrune.30dShort",
+    "Settings.AutoPrune.90dShort",
+    "Settings.AutoPrune.180dShort",
+    "Settings.AutoPrune.365dShort"
+};
+
+struct PollPreset {
+    double pollSec;
+    double flushSec;
+    const wchar_t* label;
+};
+
+constexpr PollPreset kPollPresets[3] = {
+    { 1.0, 10.0, L"1s / 10s" },
+    { 2.0, 15.0, L"2s / 15s" },
+    { 5.0, 30.0, L"5s / 30s" }
+};
+
+int MatchPollPreset(double pollSec) {
+    if (pollSec <= 1.2) return 0;
+    if (pollSec >= 4.0) return 2;
+    return 1;
+}
+
+} // namespace
+
+SettingsView::SettingsView(ViewHost& host) : host_(host) {
+    pruneDate_ = LocalDateFromOffsetDays(-30);
+}
+
+void SettingsView::CreateControls() {
+    auto& res = *host_.res;
+    auto mkBtn = [&](int id, const char* key) {
+        HWND b = CreateWindowExW(
+            0, L"BUTTON", Localization::TW(key).c_str(),
+            WS_CHILD | BS_OWNERDRAW | WS_TABSTOP,
+            0, 0, 100, 30, host_.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), host_.hInst, nullptr);
+        InstallModernButtonSubclass(b);
+        return b;
+    };
+    auto mkEdit = [&](int id, DWORD extraStyle = 0) {
+        HWND e = CreateWindowExW(
+            0, L"EDIT", L"",
+            WS_CHILD | ES_AUTOHSCROLL | WS_TABSTOP | extraStyle,
+            0, 0, 160, 20, host_.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), host_.hInst, nullptr);
+        SendMessageW(e, WM_SETFONT, reinterpret_cast<WPARAM>(res.fontRegular), TRUE);
+        return e;
+    };
+
+    btnElevate_ = mkBtn(kIdBtnElevate, "Settings.Elevate");
+    editHost_ = mkEdit(kIdEditHost);
+    editPort_ = mkEdit(kIdEditPort, ES_NUMBER);
+    editSecret_ = mkEdit(kIdEditSecret, ES_PASSWORD);
+    SendMessageW(editSecret_, EM_SETPASSWORDCHAR, L'●', 0);
+
+    btnTestConn_ = mkBtn(kIdBtnTestConn, "Settings.TestConn");
+    btnSaveProbes_ = mkBtn(kIdBtnSaveProbes, "Settings.Save");
+    btnReconnect_ = mkBtn(kIdBtnReconnect, "Settings.Reconnect");
+
+    btnPruneNow_ = mkBtn(kIdBtnPruneNow, "Settings.ManualPruneBtn");
+    btnBackupDb_ = mkBtn(kIdBtnBackupDb, "Settings.BackupDb");
+    btnRestoreDb_ = mkBtn(kIdBtnRestoreDb, "Settings.RestoreDb");
+    btnExportCfg_ = mkBtn(kIdBtnExportCfg, "Settings.ExportConfig");
+    btnImportCfg_ = mkBtn(kIdBtnImportCfg, "Settings.ImportConfig");
+    btnOpenDir_ = mkBtn(kIdBtnOpenDir, "Settings.OpenDataDir");
+    btnClearDb_ = mkBtn(kIdBtnClearDb, "Settings.ClearDb");
+
+    btnDiagReconnect_ = mkBtn(kIdBtnDiagReconnect, "Settings.Reconnect");
+    btnExportDiag_ = mkBtn(kIdBtnExportDiag, "Settings.ExportDiag");
+
+    lvLogs_ = VirtualListView::Create(host_.hwnd, host_.hInst, kIdLogList, res, host_.rowHeightImgList);
+    VirtualListView::SetColumns(lvLogs_, {
+        { Localization::TW("Col.LogTime"), res.S(145), LVCFMT_LEFT },
+        { Localization::TW("Col.LogLevel"), res.S(64), LVCFMT_CENTER },
+        { Localization::TW("Col.LogModule"), res.S(110), LVCFMT_LEFT },
+        { Localization::TW("Col.LogMessage"), res.S(660), LVCFMT_LEFT }
+    });
+
+    LoadFromConfig();
+}
+
+void SettingsView::LoadFromConfig() {
+    draft_ = host_.coordinator->GetConfig();
+    draft_.autostartEnabled = AutostartService::IsEnabled();
+    draft_.elevatedAutostart = AutostartService::IsElevatedTaskEnabled();
+    probeDirty_ = false;
+    discoveredPipe_ = ProxyApiProbe::DiscoverPipeName(draft_.preferredPipeName);
+
+    suppressEditChange_ = true;
+    if (editHost_) SetWindowTextW(editHost_, Utf8ToWide(draft_.manualHost).c_str());
+    if (editPort_) SetWindowTextW(editPort_, std::to_wstring(draft_.manualPort).c_str());
+    if (editSecret_) SetWindowTextW(editSecret_, Utf8ToWide(draft_.manualSecret).c_str());
+    suppressEditChange_ = false;
+    UpdateManualEditEnableState();
+}
+
+void SettingsView::UpdateManualEditEnableState() {
+    bool manual = (draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp);
+    if (editHost_) EnableWindow(editHost_, manual ? TRUE : FALSE);
+    if (editPort_) EnableWindow(editPort_, manual ? TRUE : FALSE);
+    if (editSecret_) EnableWindow(editSecret_, manual ? TRUE : FALSE);
+}
+
+void SettingsView::SetVisible(bool visible) {
+    visible_ = visible;
+    if (visible) {
+        LoadFromConfig();
+        RefreshStatsAndLogs();
+    }
+    UpdateCategoryControlVisibility();
+}
+
+void SettingsView::SelectCategory(int category) {
+    host_.state->settingsCategory = std::clamp(category, 0, 3);
+    UpdateCategoryControlVisibility();
+    if (visible_) {
+        Layout(bounds_);
+        RefreshStatsAndLogs();
+        InvalidateRect(host_.hwnd, &bounds_, FALSE);
+    }
+}
+
+void SettingsView::UpdateCategoryControlVisibility() {
+    int cat = visible_ ? std::clamp(host_.state->settingsCategory, 0, 3) : -1;
+    auto sw = [](HWND h, bool show) { if (h) ShowWindow(h, show ? SW_SHOW : SW_HIDE); };
+
+    sw(btnElevate_, cat == 0 && !host_.isAdmin);
+
+    sw(editHost_, cat == 1);
+    sw(editPort_, cat == 1);
+    sw(editSecret_, cat == 1);
+    sw(btnTestConn_, cat == 1);
+    sw(btnSaveProbes_, cat == 1);
+    sw(btnReconnect_, cat == 1);
+
+    sw(btnPruneNow_, cat == 2);
+    sw(btnBackupDb_, cat == 2);
+    sw(btnRestoreDb_, cat == 2);
+    sw(btnExportCfg_, cat == 2);
+    sw(btnImportCfg_, cat == 2);
+    sw(btnOpenDir_, cat == 2);
+    sw(btnClearDb_, cat == 2);
+
+    sw(btnDiagReconnect_, cat == 3);
+    sw(btnExportDiag_, cat == 3);
+    sw(lvLogs_, cat == 3);
+}
+
+void SettingsView::ApplyThemeAndLanguage() {
+    auto& res = *host_.res;
+    auto setTxt = [](HWND b, const char* key) {
+        if (b) SetWindowTextW(b, Localization::TW(key).c_str());
+    };
+    setTxt(btnElevate_, "Settings.Elevate");
+    setTxt(btnTestConn_, testingConn_ ? "Settings.Testing" : "Settings.TestConn");
+    setTxt(btnSaveProbes_, "Settings.Save");
+    setTxt(btnReconnect_, "Settings.Reconnect");
+    setTxt(btnPruneNow_, "Settings.ManualPruneBtn");
+    setTxt(btnBackupDb_, "Settings.BackupDb");
+    setTxt(btnRestoreDb_, "Settings.RestoreDb");
+    setTxt(btnExportCfg_, "Settings.ExportConfig");
+    setTxt(btnImportCfg_, "Settings.ImportConfig");
+    setTxt(btnOpenDir_, "Settings.OpenDataDir");
+    setTxt(btnClearDb_, "Settings.ClearDb");
+    setTxt(btnDiagReconnect_, "Settings.Reconnect");
+    setTxt(btnExportDiag_, "Settings.ExportDiag");
+
+    for (HWND e : { editHost_, editPort_, editSecret_ }) {
+        if (e) {
+            SendMessageW(e, WM_SETFONT, reinterpret_cast<WPARAM>(res.fontRegular), TRUE);
+            InvalidateRect(e, nullptr, TRUE);
+        }
+    }
+    if (lvLogs_) {
+        VirtualListView::ApplyTheme(lvLogs_, res, host_.rowHeightImgList);
+        VirtualListView::UpdateColumnHeaders(lvLogs_, {
+            Localization::TW("Col.LogTime"),
+            Localization::TW("Col.LogLevel"),
+            Localization::TW("Col.LogModule"),
+            Localization::TW("Col.LogMessage")
+        });
+    }
+    if (visible_) {
+        Layout(bounds_);
+        InvalidateRect(host_.hwnd, &bounds_, FALSE);
+    }
+}
+
+void SettingsView::RefreshStatsAndLogs() {
+    diagSummary_ = host_.coordinator->GetLiveSummary("ALL");
+    int cat = host_.state->settingsCategory;
+
+    if (cat == 2) {
+        auto token = host_.lifecycleToken;
+        host_.runner->PostLatest(TaskLane::Query, [this, token]() {
+            if (!token || !token->IsAlive()) return;
+            DbStats st = host_.coordinator->Database().GetDbStats();
+            host_.postToUi([this, st = std::move(st)]() mutable {
+                dbStats_ = std::move(st);
+                if (visible_ && host_.state->settingsCategory == 2) {
+                    InvalidateRect(host_.hwnd, &rcDbStatsBox_, FALSE);
+                }
+            });
+        });
+    }
+
+    if (cat == 3) {
+        uint64_t ver = Logger::Version();
+        if (ver != lastLogVersion_ || logEntries_.empty()) {
+            lastLogVersion_ = ver;
+            logEntries_ = Logger::RecentEntries(500);
+            std::reverse(logEntries_.begin(), logEntries_.end());
+            if (lvLogs_) {
+                ListView_SetItemCountEx(lvLogs_, static_cast<int>(logEntries_.size()), LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
+                InvalidateRect(lvLogs_, nullptr, FALSE);
+            }
+        }
+        if (visible_) InvalidateRect(host_.hwnd, &rcDiagSummaryBox_, FALSE);
+    }
+}
+
+void SettingsView::Layout(const RECT& rc) {
+    bounds_ = rc;
+    auto& res = *host_.res;
+    int W = rc.right - rc.left;
+    int H = rc.bottom - rc.top;
+    if (W <= 0 || H <= 0) return;
+
+    // 1. 顶部水平下划线标签条
+    int tabH = res.S(36);
+    rcTabBar_ = { rc.left, rc.top, rc.right, rc.top + tabH };
+    int tx = rc.left;
+    HDC hdc = GetDC(host_.hwnd);
+    HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontMedium) : nullptr;
+    for (int i = 0; i < 4; ++i) {
+        std::wstring lbl = Localization::TW(kCatKeys[i]);
+        SIZE sz{ res.S(80), res.S(18) };
+        if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
+        int tw = static_cast<int>(sz.cx) + res.S(24);
+        rcCatBtns_[i] = { tx, rc.top, tx + tw, rc.top + tabH };
+        tx += tw + res.S(6);
+    }
+    if (hdc) {
+        if (oldF) SelectObject(hdc, oldF);
+        ReleaseDC(host_.hwnd, hdc);
+    }
+
+    rcPanel_ = { rc.left, rcTabBar_.bottom + res.S(12), rc.right, rc.bottom };
+
+    int pad = res.S(20);
+    int px = rcPanel_.left + pad;
+    int pr = rcPanel_.right - pad;
+    int labelW = res.S(175);
+    int ctlX = px + labelW;
+    int gap = res.S(12);
+
+    // ===== Cat 0: 3 张分组规格卡片（无大片空白） =====
+    {
+        int y = rcPanel_.top;
+        int c1H = res.S(136);
+        rcCardDisplay_ = { rcPanel_.left, y, rcPanel_.right, y + c1H };
+        int pillH = res.S(30);
+        int pillW = res.S(98);
+        int ry = y + res.S(46);
+        rcLangBtns_[0] = { ctlX, ry, ctlX + pillW, ry + pillH };
+        rcLangBtns_[1] = { ctlX + pillW + res.S(8), ry, ctlX + pillW * 2 + res.S(8), ry + pillH };
+        ry += res.S(44);
+        int tW = res.S(92);
+        for (int i = 0; i < 3; ++i) {
+            rcThemeBtns_[i] = { ctlX + i * (tW + res.S(8)), ry, ctlX + i * (tW + res.S(8)) + tW, ry + pillH };
+        }
+
+        y = rcCardDisplay_.bottom + gap;
+        int c2H = res.S(200);
+        rcCardBehavior_ = { rcPanel_.left, y, rcPanel_.right, y + c2H };
+        int ty = y + res.S(46);
+        int tglW = res.S(40);
+        int tglH = res.S(20);
+        rcTglMinTray_  = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(36);
+        rcTglRemWin_   = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(36);
+        rcTglAuto_     = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(36);
+        rcTglElevAuto_ = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH };
+
+        y = rcCardBehavior_.bottom + gap;
+        int c3H = res.S(124);
+        rcCardPrivilege_ = { rcPanel_.left, y, rcPanel_.right, y + c3H };
+        if (btnElevate_) {
+            MoveWindow(btnElevate_, ctlX + res.S(136), y + res.S(46), res.S(126), res.S(30), TRUE);
+        }
+    }
+
+    // ===== Cat 1: Probes & Dedup =====
+    {
+        int y = rcPanel_.top + res.S(52);
+        int pillH = res.S(30);
+        int pW = res.S(94);
+        for (int i = 0; i < 3; ++i) {
+            rcProbeBtns_[i] = { ctlX + i * (pW + res.S(8)), y, ctlX + i * (pW + res.S(8)) + pW, y + pillH };
+        }
+
+        y += res.S(46);
+        int eW = res.S(155);
+        rcEndpointBtns_[0] = { ctlX, y, ctlX + eW, y + pillH };
+        rcEndpointBtns_[1] = { ctlX + eW + res.S(8), y, ctlX + eW * 2 + res.S(8), y + pillH };
+
+        y += res.S(46);
+        int hostW = res.S(180);
+        int portW = res.S(86);
+        int secW = std::clamp<int>(static_cast<int>(pr - (ctlX + hostW + portW + res.S(16))), res.S(150), res.S(240));
+        rcHostBox_ = { ctlX, y, ctlX + hostW, y + pillH };
+        rcPortBox_ = { rcHostBox_.right + res.S(8), y, rcHostBox_.right + res.S(8) + portW, y + pillH };
+        rcSecretBox_ = { rcPortBox_.right + res.S(8), y, rcPortBox_.right + res.S(8) + secW, y + pillH };
+        rcSecretEye_ = { rcSecretBox_.right - res.S(26), y + res.S(4), rcSecretBox_.right - res.S(4), y + pillH - res.S(4) };
+
+        int editH = res.S(18);
+        int editOff = (pillH - editH) / 2 + res.S(1);
+        if (editHost_) MoveWindow(editHost_, rcHostBox_.left + res.S(8), y + editOff, hostW - res.S(16), editH, TRUE);
+        if (editPort_) MoveWindow(editPort_, rcPortBox_.left + res.S(8), y + editOff, portW - res.S(16), editH, TRUE);
+        if (editSecret_) MoveWindow(editSecret_, rcSecretBox_.left + res.S(8), y + editOff, std::max<int>(40, secW - res.S(36)), editH, TRUE);
+
+        y += res.S(42);
+        if (btnTestConn_) MoveWindow(btnTestConn_, ctlX, y, res.S(112), res.S(30), TRUE);
+
+        y += res.S(44);
+        int tglW = res.S(40);
+        int tglH = res.S(20);
+        rcTglWs_        = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(36);
+        rcTglDedup_     = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(36);
+        rcTglIgnoreLan_ = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(40);
+
+        int ppW = res.S(88);
+        for (int i = 0; i < 3; ++i) {
+            rcPollBtns_[i] = { ctlX + i * (ppW + res.S(8)), y, ctlX + i * (ppW + res.S(8)) + ppW, y + pillH };
+        }
+
+        y += res.S(48);
+        if (btnSaveProbes_) MoveWindow(btnSaveProbes_, ctlX, y, res.S(112), res.S(32), TRUE);
+        if (btnReconnect_) MoveWindow(btnReconnect_, ctlX + res.S(122), y, res.S(126), res.S(32), TRUE);
+    }
+
+    // ===== Cat 2: Storage & Data =====
+    {
+        int y = rcPanel_.top + res.S(52);
+        rcDbStatsBox_ = { px, y, pr, y + res.S(76) };
+        y = rcDbStatsBox_.bottom + res.S(20);
+
+        int pW = res.S(68);
+        int pH = res.S(30);
+        for (int i = 0; i < 6; ++i) {
+            rcPrunePills_[i] = { ctlX + i * (pW + res.S(6)), y, ctlX + i * (pW + res.S(6)) + pW, y + pH };
+        }
+
+        y += res.S(50);
+        rcPruneDateBox_ = { ctlX, y, ctlX + res.S(145), y + pH };
+        if (btnPruneNow_) MoveWindow(btnPruneNow_, rcPruneDateBox_.right + res.S(10), y, res.S(104), pH, TRUE);
+
+        y += res.S(54);
+        int bx = px;
+        int bH = res.S(32);
+        auto place = [&](HWND b, int w) {
+            if (bx + w > pr) { bx = px; y += bH + res.S(10); }
+            if (b) MoveWindow(b, bx, y, w, bH, TRUE);
+            bx += w + res.S(10);
+        };
+        place(btnBackupDb_, res.S(114));
+        place(btnRestoreDb_, res.S(114));
+        place(btnExportCfg_, res.S(112));
+        place(btnImportCfg_, res.S(112));
+        place(btnOpenDir_, res.S(126));
+        place(btnClearDb_, res.S(114));
+    }
+
+    // ===== Cat 3: Diagnostics & Logs =====
+    {
+        int y = rcPanel_.top + res.S(52);
+        rcDiagSummaryBox_ = { px, y, pr, y + res.S(96) };
+        int btnY = rcDiagSummaryBox_.bottom + res.S(12);
+        if (btnDiagReconnect_) MoveWindow(btnDiagReconnect_, px, btnY, res.S(126), res.S(30), TRUE);
+        if (btnExportDiag_) MoveWindow(btnExportDiag_, px + res.S(136), btnY, res.S(134), res.S(30), TRUE);
+
+        int lvTop = btnY + res.S(40);
+        if (lvLogs_) {
+            int lvW = std::max<int>(10, static_cast<int>(rcPanel_.right - rcPanel_.left - res.S(2)));
+            MoveWindow(lvLogs_,
+                rcPanel_.left + res.S(1),
+                lvTop,
+                lvW,
+                std::max<int>(10, static_cast<int>(rcPanel_.bottom - lvTop - res.S(2))),
+                TRUE);
+            VirtualListView::FitColumnsToWidth(lvLogs_, {
+                { 0.00, res.S(148), res.S(156) },
+                { 0.00, res.S(66),  res.S(72) },
+                { 0.00, res.S(112), res.S(124) },
+                { 1.00, res.S(320), 0 }
+            }, lvW, res.dpi);
+        }
+    }
+}
+
+void SettingsView::SaveGeneralInstant(bool langChanged, bool themeChanged) {
+    AppConfig cur = host_.coordinator->GetConfig();
+    cur.language = draft_.language;
+    cur.themeMode = draft_.themeMode;
+    cur.minimizeToTrayOnClose = draft_.minimizeToTrayOnClose;
+    cur.rememberWindowPlacement = draft_.rememberWindowPlacement;
+    cur.autostartEnabled = draft_.autostartEnabled;
+    cur.elevatedAutostart = draft_.elevatedAutostart;
+
+    bool autoOk = AutostartService::SetEnabled(cur.autostartEnabled, cur.elevatedAutostart);
+    if (!autoOk && cur.autostartEnabled && cur.elevatedAutostart && !host_.isAdmin) {
+        cur.elevatedAutostart = false;
+        draft_.elevatedAutostart = false;
+        AutostartService::SetEnabled(true, false);
+        host_.onShowToast(Localization::TW("Probe.Etw.NeedAdmin"), true);
+    }
+
+    host_.coordinator->UpdateConfig(cur);
+    if (langChanged || themeChanged) host_.onAppearanceChanged(langChanged, themeChanged);
+    host_.onConfigUpdated();
+    if (visible_) InvalidateRect(host_.hwnd, &bounds_, FALSE);
+}
+
+void SettingsView::SaveProbeSettings() {
+    wchar_t hBuf[256]{}, pBuf[64]{}, sBuf[256]{};
+    if (editHost_) GetWindowTextW(editHost_, hBuf, 256);
+    if (editPort_) GetWindowTextW(editPort_, pBuf, 64);
+    if (editSecret_) GetWindowTextW(editSecret_, sBuf, 256);
+
+    int port = 9097;
+    try { port = std::stoi(WideToUtf8(pBuf)); } catch (...) { port = 0; }
+    if (draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp && (port < 1 || port > 65535)) {
+        host_.onShowToast(Localization::TW("Settings.InvalidPort"), true);
+        return;
+    }
+
+    AppConfig cur = host_.coordinator->GetConfig();
+    cur.probeMode = draft_.probeMode;
+    cur.proxyEndpointMode = draft_.proxyEndpointMode;
+    cur.manualHost = TrimAscii(WideToUtf8(hBuf));
+    if (cur.manualHost.empty()) cur.manualHost = "127.0.0.1";
+    cur.manualPort = std::clamp(port, 1, 65535);
+    cur.manualSecret = WideToUtf8(sBuf);
+    cur.useWebSocketProxy = draft_.useWebSocketProxy;
+    cur.dualDeduplicate = draft_.dualDeduplicate;
+    cur.ignoreLanTrafficInEtw = draft_.ignoreLanTrafficInEtw;
+    cur.pollIntervalSeconds = draft_.pollIntervalSeconds;
+    cur.flushIntervalSeconds = draft_.flushIntervalSeconds;
+
+    draft_ = cur;
+    probeDirty_ = false;
+    host_.coordinator->UpdateConfig(cur);
+    host_.onConfigUpdated();
+    host_.onShowToast(Localization::TW("Settings.Saved"), false);
+    if (visible_) InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+}
+
+void SettingsView::RunTestConnectionAsync() {
+    if (testingConn_) return;
+    wchar_t hBuf[256]{}, pBuf[64]{}, sBuf[256]{};
+    if (editHost_) GetWindowTextW(editHost_, hBuf, 256);
+    if (editPort_) GetWindowTextW(editPort_, pBuf, 64);
+    if (editSecret_) GetWindowTextW(editSecret_, sBuf, 256);
+
+    AppConfig testCfg = draft_;
+    testCfg.manualHost = TrimAscii(WideToUtf8(hBuf));
+    try { testCfg.manualPort = std::stoi(WideToUtf8(pBuf)); } catch (...) { testCfg.manualPort = 9097; }
+    testCfg.manualSecret = WideToUtf8(sBuf);
+
+    testingConn_ = true;
+    testResultText_ = Localization::TW("Settings.Testing");
+    if (btnTestConn_) SetWindowTextW(btnTestConn_, Localization::TW("Settings.Testing").c_str());
+    InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+
+    auto token = host_.lifecycleToken;
+    host_.runner->Post(TaskLane::Maintenance, [this, testCfg, token]() {
+        if (!token || !token->IsAlive()) return;
+        auto [ok, msg] = ProxyApiProbe::TestConnection(testCfg);
+        std::string pipe = ProxyApiProbe::DiscoverPipeName(testCfg.preferredPipeName);
+        host_.postToUi([this, ok, msg, pipe]() {
+            testingConn_ = false;
+            testResultOk_ = ok;
+            testResultText_ = Utf8ToWide(msg);
+            discoveredPipe_ = pipe;
+            if (btnTestConn_) SetWindowTextW(btnTestConn_, Localization::TW("Settings.TestConn").c_str());
+            if (visible_) InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+        });
+    });
+}
+
+void SettingsView::RunManualPruneAsync() {
+    std::wstring dateStr = FormatIsoDateW(pruneDate_);
+    std::wstring confirm = Localization::F1W("Settings.ManualPruneConfirm", dateStr);
+    if (MessageBoxW(host_.hwnd, confirm.c_str(), Localization::TW("Common.Confirm").c_str(), MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    SYSTEMTIME st = pruneDate_;
+    st.wHour = 0; st.wMinute = 0; st.wSecond = 0; st.wMilliseconds = 0;
+    int64_t cutoffEpoch = FloorToHourEpoch(LocalSystemTimeToUtcEpoch(st));
+    auto token = host_.lifecycleToken;
+
+    host_.runner->Post(TaskLane::Maintenance, [this, cutoffEpoch, token]() {
+        if (!token || !token->IsAlive()) return;
+        host_.coordinator->FlushNow();
+        int deleted = host_.coordinator->Database().DeleteBeforeEpoch(cutoffEpoch, true);
+        host_.postToUi([this, deleted]() {
+            host_.onShowToast(Localization::F1W("Settings.ManualPruneDone", std::to_wstring(deleted)), false);
+            RefreshStatsAndLogs();
+            host_.onRequestDbRefresh();
+        });
+    });
+}
+
+void SettingsView::RunBackupDbAsync() {
+    wchar_t fileBuf[MAX_PATH] = L"trafficlens_backup.db";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = host_.hwnd;
+    ofn.lpstrFilter = L"SQLite Database (*.db)\0*.db\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"db";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    std::wstring dest = fileBuf;
+    auto token = host_.lifecycleToken;
+    host_.runner->Post(TaskLane::Maintenance, [this, dest, token]() {
+        if (!token || !token->IsAlive()) return;
+        host_.coordinator->FlushNow();
+        bool ok = host_.coordinator->Database().BackupTo(dest);
+        host_.postToUi([this, ok, dest]() {
+            if (ok) host_.onShowToast(Localization::F1W("Settings.BackupDone", dest), false);
+            else host_.onShowToast(Localization::TW("Export.Failed"), true);
+        });
+    });
+}
+
+void SettingsView::RunRestoreDbAsync() {
+    wchar_t fileBuf[MAX_PATH] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = host_.hwnd;
+    ofn.lpstrFilter = L"SQLite Database (*.db)\0*.db\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    if (MessageBoxW(host_.hwnd, Localization::TW("Settings.RestoreConfirm").c_str(),
+        Localization::TW("Common.Confirm").c_str(), MB_YESNO | MB_ICONWARNING) != IDYES) return;
+
+    std::wstring src = fileBuf;
+    auto token = host_.lifecycleToken;
+    host_.runner->Post(TaskLane::Maintenance, [this, src, token]() {
+        if (!token || !token->IsAlive()) return;
+        bool ok = host_.coordinator->Database().RestoreFrom(src);
+        host_.postToUi([this, ok]() {
+            if (ok) {
+                host_.onShowToast(Localization::TW("Settings.RestoreDone"), false);
+                RefreshStatsAndLogs();
+                host_.onRequestDbRefresh();
+            } else {
+                host_.onShowToast(Localization::TW("Export.Failed"), true);
+            }
+        });
+    });
+}
+
+void SettingsView::RunExportConfig() {
+    wchar_t fileBuf[MAX_PATH] = L"trafficlens_config.json";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = host_.hwnd;
+    ofn.lpstrFilter = L"JSON Config (*.json)\0*.json\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"json";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    bool ok = host_.coordinator->Store().ExportConfigToFile(host_.coordinator->GetConfig(), fileBuf, false);
+    if (ok) host_.onShowToast(Localization::F1W("Settings.ConfigExportDone", fileBuf), false);
+    else host_.onShowToast(Localization::TW("Export.Failed"), true);
+}
+
+void SettingsView::RunImportConfig() {
+    wchar_t fileBuf[MAX_PATH] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = host_.hwnd;
+    ofn.lpstrFilter = L"JSON Config (*.json)\0*.json\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    AppConfig imported;
+    if (!host_.coordinator->Store().ImportConfigFromFile(fileBuf, imported)) {
+        host_.onShowToast(Localization::TW("Export.Failed"), true);
+        return;
+    }
+    AppConfig prev = host_.coordinator->GetConfig();
+    bool langChanged = (prev.language != imported.language);
+    bool themeChanged = (prev.themeMode != imported.themeMode);
+    host_.coordinator->UpdateConfig(imported);
+    LoadFromConfig();
+    if (langChanged || themeChanged) host_.onAppearanceChanged(langChanged, themeChanged);
+    host_.onConfigUpdated();
+    host_.onShowToast(Localization::TW("Settings.ConfigImportDone"), false);
+}
+
+void SettingsView::RunClearDbAsync() {
+    if (MessageBoxW(host_.hwnd, Localization::TW("Settings.ClearConfirm").c_str(),
+        Localization::TW("Common.Confirm").c_str(), MB_YESNO | MB_ICONWARNING) != IDYES) return;
+    auto token = host_.lifecycleToken;
+    host_.runner->Post(TaskLane::Maintenance, [this, token]() {
+        if (!token || !token->IsAlive()) return;
+        host_.coordinator->Database().ClearAllData();
+        host_.postToUi([this]() {
+            host_.onShowToast(Localization::TW("Settings.Cleared"), false);
+            RefreshStatsAndLogs();
+            host_.onRequestDbRefresh();
+        });
+    });
+}
+
+void SettingsView::RunExportDiagnostics() {
+    wchar_t fileBuf[MAX_PATH] = L"trafficlens_diagnostics.txt";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = host_.hwnd;
+    ofn.lpstrFilter = L"Text Report (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"txt";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    std::string summary = host_.coordinator->BuildDiagnosticsSummary();
+    if (Logger::ExportDiagnostics(fileBuf, summary)) {
+        host_.onShowToast(Localization::F1W("Settings.DiagExportDone", fileBuf), false);
+    } else {
+        host_.onShowToast(Localization::TW("Export.Failed"), true);
+    }
+}
+
+void SettingsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
+    if (!visible_) return;
+    PaintTabBar(hdc, g);
+
+    int cat = std::clamp(host_.state->settingsCategory, 0, 3);
+    if (cat == 0) {
+        PaintGeneralPanel(hdc, g);
+    } else {
+        DrawElevatedCard(g, rcPanel_, host_.res->Sf(6.0f));
+        if (cat == 1) PaintProbesPanel(hdc, g);
+        else if (cat == 2) PaintStoragePanel(hdc, g);
+        else PaintDiagnosticsPanel(hdc, g);
+    }
+}
+
+void SettingsView::PaintTabBar(HDC hdc, Gdiplus::Graphics& g) {
+    auto& res = *host_.res;
+    const auto& pal = ThemeManager::Colors();
+    const auto& acc = ThemeManager::Accent();
+    SetBkMode(hdc, TRANSPARENT);
+
+    Gdiplus::Pen linePen(ToGpColor(pal.borderSubtle), 1.0f);
+    g.DrawLine(&linePen,
+        static_cast<float>(rcTabBar_.left), static_cast<float>(rcTabBar_.bottom - 1),
+        static_cast<float>(rcTabBar_.right), static_cast<float>(rcTabBar_.bottom - 1));
+
+    int activeCat = std::clamp(host_.state->settingsCategory, 0, 3);
+    HGDIOBJ oldF = SelectObject(hdc, res.fontRegular);
+    for (int i = 0; i < 4; ++i) {
+        bool active = (i == activeCat);
+        bool hov = (i == hoveredCat_);
+        if (hov && !active) {
+            RECT hrc = { rcCatBtns_[i].left, rcCatBtns_[i].top + res.S(2), rcCatBtns_[i].right, rcCatBtns_[i].bottom - res.S(4) };
+            DrawRoundRectAA(g, hrc, res.Sf(5.0f), ToGpColor(pal.bgHover), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+        }
+        if (active) {
+            Gdiplus::SolidBrush bar(ToGpColor(acc.base));
+            g.FillRectangle(&bar,
+                static_cast<float>(rcCatBtns_[i].left + res.S(8)),
+                static_cast<float>(rcTabBar_.bottom - res.S(2)),
+                static_cast<float>((rcCatBtns_[i].right - rcCatBtns_[i].left) - res.S(16)),
+                res.Sf(2.5f));
+        }
+        SelectObject(hdc, active ? res.fontMedium : res.fontRegular);
+        SetTextColor(hdc, active ? acc.base : pal.textSecondary);
+        RECT tr = rcCatBtns_[i];
+        DrawTextW(hdc, Localization::TW(kCatKeys[i]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    SelectObject(hdc, oldF);
+}
+
+void SettingsView::PaintGeneralPanel(HDC hdc, Gdiplus::Graphics& g) {
+    auto& res = *host_.res;
+    const auto& pal = ThemeManager::Colors();
+    const auto& acc = ThemeManager::Accent();
+    int pad = res.S(20);
+    int px = rcPanel_.left + pad;
+    int labelW = res.S(165);
+    SetBkMode(hdc, TRANSPARENT);
+
+    auto drawCardHeader = [&](const RECT& card, const char* key) {
+        DrawElevatedCard(g, card, res.Sf(6.0f));
+        HGDIOBJ f = SelectObject(hdc, res.fontSection);
+        SetTextColor(hdc, pal.textPrimary);
+        RECT hdr = { card.left + pad, card.top + res.S(12), card.right - pad, card.top + res.S(36) };
+        DrawTextW(hdc, Localization::TW(key).c_str(), -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, f);
+    };
+
+    auto drawLabel = [&](int y, const char* key) {
+        HGDIOBJ f = SelectObject(hdc, res.fontRegular);
+        SetTextColor(hdc, pal.textSecondary);
+        RECT lr = { px, y, px + labelW, y + res.S(30) };
+        DrawTextW(hdc, Localization::TW(key).c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, f);
+    };
+
+    auto drawOption = [&](const RECT& r, const std::wstring& txt, bool active, int pid) {
+        bool hov = (hoveredPill_ == pid);
+        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurfaceAlt);
+        COLORREF bd = active ? acc.base : (hov ? pal.borderStrong : pal.borderSubtle);
+        DrawRoundRectAA(g, r, res.Sf(5.0f), ToGpColor(bg), ToGpColor(bd), active ? 1.35f : 1.0f);
+        HGDIOBJ f = SelectObject(hdc, active ? res.fontMedium : res.fontRegular);
+        SetTextColor(hdc, active ? acc.base : pal.textSecondary);
+        RECT tr = r;
+        DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, f);
+    };
+
+    // 卡片 1：语言与主题
+    drawCardHeader(rcCardDisplay_, "Settings.CardDisplay");
+    drawLabel(rcLangBtns_[0].top, "Settings.LanguageLabel");
+    drawOption(rcLangBtns_[0], L"简体中文", draft_.language != "en-US", 0);
+    drawOption(rcLangBtns_[1], L"English", draft_.language == "en-US", 1);
+
+    drawLabel(rcThemeBtns_[0].top, "Settings.ThemeLabel");
+    drawOption(rcThemeBtns_[0], Localization::TW("Settings.Theme.System"), draft_.themeMode == ThemeMode::System, 2);
+    drawOption(rcThemeBtns_[1], Localization::TW("Settings.Theme.Light"), draft_.themeMode == ThemeMode::Light, 3);
+    drawOption(rcThemeBtns_[2], Localization::TW("Settings.Theme.Dark"), draft_.themeMode == ThemeMode::Dark, 4);
+
+    // 卡片 2：窗口与开机常驻
+    drawCardHeader(rcCardBehavior_, "Settings.CardBehavior");
+    auto drawToggleRow = [&](const RECT& trc, bool checked, int tid, const char* key) {
+        DrawFluentToggleAA(g, trc, checked, hoveredToggle_ == tid, res.dpi);
+        HGDIOBJ f = SelectObject(hdc, res.fontRegular);
+        SetTextColor(hdc, pal.textBody);
+        RECT txtRc = { trc.right + res.S(12), trc.top - res.S(4), rcPanel_.right - pad, trc.bottom + res.S(4) };
+        DrawTextW(hdc, Localization::TW(key).c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(hdc, f);
+    };
+    drawToggleRow(rcTglMinTray_, draft_.minimizeToTrayOnClose, 0, "Settings.MinToTray");
+    drawToggleRow(rcTglRemWin_, draft_.rememberWindowPlacement, 1, "Settings.RememberWin");
+    drawToggleRow(rcTglAuto_, draft_.autostartEnabled, 2, "Settings.Autostart");
+    drawToggleRow(rcTglElevAuto_, draft_.elevatedAutostart, 3, "Settings.ElevatedAutostart");
+
+    // 卡片 3：采集权限
+    drawCardHeader(rcCardPrivilege_, "Settings.CardPrivilege");
+    int py = rcCardPrivilege_.top + res.S(46);
+    drawLabel(py, "Settings.PrivilegeLabel");
+    int ctlX = px + res.S(175);
+    RECT badgeRc = { ctlX, py + res.S(2), ctlX + res.S(126), py + res.S(28) };
+    DrawRoundRectAA(g, badgeRc, res.Sf(4.0f),
+        ToGpColor(host_.isAdmin ? pal.pillStrongBg : pal.bgSurfaceAlt),
+        ToGpColor(host_.isAdmin ? pal.borderStrong : pal.borderSubtle), 1.0f);
+    HGDIOBJ oldF = SelectObject(hdc, res.fontSmall);
+    SetTextColor(hdc, host_.isAdmin ? pal.textPrimary : pal.textSecondary);
+    DrawTextW(hdc, Localization::TW(host_.isAdmin ? "Settings.AdminBadgeYes" : "Settings.AdminBadgeNo").c_str(), -1, &badgeRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    SetTextColor(hdc, pal.textMuted);
+    RECT hintRc = { ctlX, py + res.S(38), rcPanel_.right - pad, rcCardPrivilege_.bottom - res.S(10) };
+    DrawTextW(hdc, Localization::TW(host_.isAdmin ? "Settings.ProbeHintAdmin" : "Settings.ProbeHintNoAdmin").c_str(), -1, &hintRc, DT_LEFT | DT_WORDBREAK);
+    SelectObject(hdc, oldF);
+}
+
+void SettingsView::PaintProbesPanel(HDC hdc, Gdiplus::Graphics& g) {
+    auto& res = *host_.res;
+    const auto& pal = ThemeManager::Colors();
+    int pad = res.S(20);
+    int px = rcPanel_.left + pad;
+    int labelW = res.S(165);
+    SetBkMode(hdc, TRANSPARENT);
+
+    HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
+    SetTextColor(hdc, pal.textPrimary);
+    RECT hdr = { px, rcPanel_.top + res.S(14), rcPanel_.right - pad, rcPanel_.top + res.S(40) };
+    DrawTextW(hdc, Localization::TW("Settings.ProbeSection").c_str(), -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    auto drawLabel = [&](int y, const char* key) {
+        SelectObject(hdc, res.fontRegular);
+        SetTextColor(hdc, pal.textSecondary);
+        RECT lr = { px, y, px + labelW, y + res.S(30) };
+        DrawTextW(hdc, Localization::TW(key).c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    };
+
+    auto drawOption = [&](const RECT& r, const std::wstring& txt, bool active, int pid) {
+        const auto& acc = ThemeManager::Accent();
+        bool hov = (hoveredPill_ == pid);
+        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurfaceAlt);
+        COLORREF bd = active ? acc.base : (hov ? pal.borderStrong : pal.borderSubtle);
+        DrawRoundRectAA(g, r, res.Sf(5.0f), ToGpColor(bg), ToGpColor(bd), active ? 1.35f : 1.0f);
+        SelectObject(hdc, active ? res.fontMedium : res.fontRegular);
+        SetTextColor(hdc, active ? acc.base : pal.textSecondary);
+        RECT tr = r;
+        DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    };
+
+    drawLabel(rcProbeBtns_[0].top, "Settings.ProbeMode");
+    drawOption(rcProbeBtns_[0], Localization::TW("Settings.Probe.ProxyShort"), draft_.probeMode == ProbeMode::ProxyOnly, 10);
+    drawOption(rcProbeBtns_[1], Localization::TW("Settings.Probe.EtwShort"), draft_.probeMode == ProbeMode::EtwOnly, 11);
+    drawOption(rcProbeBtns_[2], Localization::TW("Settings.Probe.DualShort"), draft_.probeMode == ProbeMode::Dual, 12);
+
+    drawLabel(rcEndpointBtns_[0].top, "Settings.ProxySection");
+    drawOption(rcEndpointBtns_[0], Localization::TW("Settings.AutoPipe"), draft_.proxyEndpointMode == ProxyEndpointMode::AutoNamedPipe, 13);
+    drawOption(rcEndpointBtns_[1], Localization::TW("Settings.ManualTcp"), draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp, 14);
+
+    if (!discoveredPipe_.empty() && rcEndpointBtns_[1].right + res.S(12) < rcPanel_.right - pad) {
+        SelectObject(hdc, res.fontSmall);
+        SetTextColor(hdc, pal.textSecondary);
+        RECT prc = { rcEndpointBtns_[1].right + res.S(10), rcEndpointBtns_[0].top, rcPanel_.right - pad, rcEndpointBtns_[0].bottom };
+        DrawTextW(hdc, Utf8ToWide(discoveredPipe_).c_str(), -1, &prc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    drawLabel(rcHostBox_.top, "Settings.Host");
+    bool manual = (draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp);
+    DrawModernInputBoxAA(g, rcHostBox_, GetFocus() == editHost_, !manual, res.dpi);
+    DrawModernInputBoxAA(g, rcPortBox_, GetFocus() == editPort_, !manual, res.dpi);
+    DrawModernInputBoxAA(g, rcSecretBox_, GetFocus() == editSecret_, !manual, res.dpi);
+
+    if (manual) {
+        if (hoveredSecretEye_) DrawRoundRectAA(g, rcSecretEye_, res.Sf(4.0f), ToGpColor(pal.bgHover), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+        DrawVectorIcon(g, VectorIconId::Eye,
+            static_cast<float>(rcSecretEye_.left + res.S(4)),
+            static_cast<float>(rcSecretEye_.top + res.S(4)),
+            res.Sf(14.0f), secretVisible_ ? pal.textPrimary : pal.textMuted, 1.5f);
+    }
+
+    if (!testResultText_.empty()) {
+        SelectObject(hdc, res.fontSmall);
+        SetTextColor(hdc, testingConn_ ? pal.textSecondary : (testResultOk_ ? pal.textPrimary : pal.dangerFg));
+        RECT tr = { rcHostBox_.left + res.S(124), rcHostBox_.bottom + res.S(12), rcPanel_.right - pad, rcHostBox_.bottom + res.S(42) };
+        DrawTextW(hdc, testResultText_.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    auto drawToggleRow = [&](const RECT& trc, bool checked, int tid, const char* key) {
+        DrawFluentToggleAA(g, trc, checked, hoveredToggle_ == tid, res.dpi);
+        SelectObject(hdc, res.fontRegular);
+        SetTextColor(hdc, pal.textBody);
+        RECT txtRc = { trc.right + res.S(12), trc.top - res.S(4), rcPanel_.right - pad, trc.bottom + res.S(4) };
+        DrawTextW(hdc, Localization::TW(key).c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    };
+    drawToggleRow(rcTglWs_, draft_.useWebSocketProxy, 10, "Settings.UseWebSocket");
+    drawToggleRow(rcTglDedup_, draft_.dualDeduplicate, 11, "Settings.DualDedup");
+    drawToggleRow(rcTglIgnoreLan_, draft_.ignoreLanTrafficInEtw, 12, "Settings.IgnoreLan");
+
+    drawLabel(rcPollBtns_[0].top, "Settings.PollInterval");
+    int activePoll = MatchPollPreset(draft_.pollIntervalSeconds);
+    for (int i = 0; i < 3; ++i) drawOption(rcPollBtns_[i], kPollPresets[i].label, activePoll == i, 20 + i);
+
+    if (probeDirty_) {
+        SelectObject(hdc, res.fontSmall);
+        SetTextColor(hdc, pal.textSecondary);
+        RECT ur = { rcHostBox_.left + res.S(260), rcPollBtns_[0].bottom + res.S(18), rcPanel_.right - pad, rcPollBtns_[0].bottom + res.S(50) };
+        DrawTextW(hdc, Localization::TW("Settings.UnsavedHint").c_str(), -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    SelectObject(hdc, oldF);
+}
+
+void SettingsView::PaintStoragePanel(HDC hdc, Gdiplus::Graphics& g) {
+    auto& res = *host_.res;
+    const auto& pal = ThemeManager::Colors();
+    int pad = res.S(20);
+    int px = rcPanel_.left + pad;
+    int labelW = res.S(165);
+    SetBkMode(hdc, TRANSPARENT);
+
+    HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
+    SetTextColor(hdc, pal.textPrimary);
+    RECT hdr = { px, rcPanel_.top + res.S(14), rcPanel_.right - pad, rcPanel_.top + res.S(40) };
+    DrawTextW(hdc, Localization::TW("Settings.DataSection").c_str(), -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    DrawRoundRectAA(g, rcDbStatsBox_, res.Sf(4.0f), ToGpColor(pal.bgSurfaceAlt), ToGpColor(pal.borderSubtle), 1.0f);
+    SelectObject(hdc, res.fontMedium);
+    SetTextColor(hdc, pal.textPrimary);
+    std::wstring line1 = Localization::F2W("Settings.DbStatsSummary", FormatBytesW(dbStats_.fileSizeBytes), FormatBytesW(dbStats_.walSizeBytes));
+    RECT l1 = { rcDbStatsBox_.left + res.S(14), rcDbStatsBox_.top + res.S(12), rcDbStatsBox_.right - res.S(14), rcDbStatsBox_.top + res.S(36) };
+    DrawTextW(hdc, line1.c_str(), -1, &l1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    std::wstring span = dbStats_.firstSeenAt.empty() ? L"-" : (Utf8ToWide(dbStats_.firstSeenAt) + L" ~ " + Utf8ToWide(dbStats_.lastSeenAt));
+    std::wstring line2 = Localization::F2W("Settings.DbRowsSummary", std::to_wstring(dbStats_.hourlyRowCount), span);
+    SelectObject(hdc, res.fontSmall);
+    SetTextColor(hdc, pal.textSecondary);
+    RECT l2 = { rcDbStatsBox_.left + res.S(14), rcDbStatsBox_.top + res.S(38), rcDbStatsBox_.right - res.S(14), rcDbStatsBox_.bottom - res.S(10) };
+    DrawTextW(hdc, line2.c_str(), -1, &l2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    auto drawLabel = [&](int y, const char* key) {
+        SelectObject(hdc, res.fontRegular);
+        SetTextColor(hdc, pal.textSecondary);
+        RECT lr = { px, y, px + labelW, y + res.S(30) };
+        DrawTextW(hdc, Localization::TW(key).c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    };
+
+    const auto& acc = ThemeManager::Accent();
+    drawLabel(rcPrunePills_[0].top, "Settings.AutoPruneLabel");
+    for (int i = 0; i < 6; ++i) {
+        bool active = (draft_.autoPruneDays == kAutoPruneDays[i]);
+        bool hov = (hoveredPill_ == 30 + i);
+        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurfaceAlt);
+        COLORREF bd = active ? acc.base : (hov ? pal.borderStrong : pal.borderSubtle);
+        DrawRoundRectAA(g, rcPrunePills_[i], res.Sf(5.0f), ToGpColor(bg), ToGpColor(bd), active ? 1.35f : 1.0f);
+        SelectObject(hdc, active ? res.fontMedium : res.fontRegular);
+        SetTextColor(hdc, active ? acc.base : pal.textSecondary);
+        RECT tr = rcPrunePills_[i];
+        DrawTextW(hdc, Localization::TW(kAutoPruneKeys[i]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    drawLabel(rcPruneDateBox_.top, "Settings.ManualPruneLabel");
+    DrawRoundRectAA(g, rcPruneDateBox_, res.Sf(4.0f),
+        ToGpColor(hoveredPruneDate_ ? pal.bgHover : pal.bgSurface),
+        ToGpColor(hoveredPruneDate_ ? pal.borderStrong : pal.borderSubtle), 1.0f);
+    DrawVectorIcon(g, VectorIconId::Calendar,
+        static_cast<float>(rcPruneDateBox_.left + res.S(10)),
+        static_cast<float>(rcPruneDateBox_.top + (rcPruneDateBox_.bottom - rcPruneDateBox_.top - res.S(14)) / 2),
+        res.Sf(14.0f), pal.textSecondary, 1.5f);
+    SelectObject(hdc, res.fontRegular);
+    SetTextColor(hdc, pal.textPrimary);
+    RECT dtr = rcPruneDateBox_;
+    dtr.left += res.S(32);
+    DrawTextW(hdc, FormatIsoDateW(pruneDate_).c_str(), -1, &dtr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(hdc, oldF);
+}
+
+void SettingsView::PaintDiagnosticsPanel(HDC hdc, Gdiplus::Graphics& g) {
+    auto& res = *host_.res;
+    const auto& pal = ThemeManager::Colors();
+    int pad = res.S(20);
+    int px = rcPanel_.left + pad;
+    SetBkMode(hdc, TRANSPARENT);
+
+    HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
+    SetTextColor(hdc, pal.textPrimary);
+    RECT hdr = { px, rcPanel_.top + res.S(14), rcPanel_.right - pad, rcPanel_.top + res.S(40) };
+    DrawTextW(hdc, Localization::TW("Settings.DiagSection").c_str(), -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    DrawRoundRectAA(g, rcDiagSummaryBox_, res.Sf(4.0f), ToGpColor(pal.bgSurfaceAlt), ToGpColor(pal.borderSubtle), 1.0f);
+
+    std::wstring lineProxy = L"Proxy: " + Utf8ToWide(diagSummary_.proxyStatus);
+    if (!diagSummary_.proxyHealth.kernelVersion.empty()) lineProxy += L"  |  Core: " + Utf8ToWide(diagSummary_.proxyHealth.kernelVersion);
+    lineProxy += diagSummary_.proxyHealth.usingWebSocket ? L"  [WebSocket]" : L"  [HTTP Poll]";
+
+    std::wstring lineEtw = L"ETW: " + Utf8ToWide(diagSummary_.etwStatus)
+        + L"  |  Dropped: " + std::to_wstring(diagSummary_.etwHealth.droppedEvents)
+        + L"  |  Dedup Excluded: " + FormatBytesW(diagSummary_.totalExcludedEtwBytes);
+
+    std::wstring lineFlush = L"SQLite Flush: " + std::to_wstring(diagSummary_.lastFlushDurationMs) + L" ms"
+        + L"  |  Flush Failures: " + std::to_wstring(diagSummary_.flushFailureCount)
+        + L"  |  Log File: " + Logger::LogFilePath();
+
+    SelectObject(hdc, res.fontSmall);
+    int ly = rcDiagSummaryBox_.top + res.S(12);
+    auto drawLine = [&](const std::wstring& s, COLORREF col) {
+        SetTextColor(hdc, col);
+        RECT r = { rcDiagSummaryBox_.left + res.S(14), ly, rcDiagSummaryBox_.right - res.S(14), ly + res.S(24) };
+        DrawTextW(hdc, s.c_str(), -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        ly += res.S(24);
+    };
+    drawLine(lineProxy, pal.textPrimary);
+    drawLine(lineEtw, pal.textBody);
+    drawLine(lineFlush, pal.textSecondary);
+
+    SelectObject(hdc, oldF);
+}
+
+bool SettingsView::HandleCommand(WORD id, WORD code, HWND) {
+    if ((id == kIdEditHost || id == kIdEditPort || id == kIdEditSecret) && code == EN_CHANGE && !suppressEditChange_) {
+        probeDirty_ = true;
+        if (visible_) InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+        return true;
+    }
+    if (code != BN_CLICKED) return false;
+
+    switch (id) {
+        case kIdBtnElevate: host_.onElevateRestart(); return true;
+        case kIdBtnTestConn: RunTestConnectionAsync(); return true;
+        case kIdBtnSaveProbes: SaveProbeSettings(); return true;
+        case kIdBtnReconnect:
+        case kIdBtnDiagReconnect:
+            host_.coordinator->ReconnectProbes();
+            host_.onShowToast(Localization::TW("Settings.Reconnect"), false);
+            return true;
+        case kIdBtnPruneNow: RunManualPruneAsync(); return true;
+        case kIdBtnBackupDb: RunBackupDbAsync(); return true;
+        case kIdBtnRestoreDb: RunRestoreDbAsync(); return true;
+        case kIdBtnExportCfg: RunExportConfig(); return true;
+        case kIdBtnImportCfg: RunImportConfig(); return true;
+        case kIdBtnOpenDir:
+            ShellExecuteW(host_.hwnd, L"open", host_.coordinator->Store().DataDirectory().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return true;
+        case kIdBtnClearDb: RunClearDbAsync(); return true;
+        case kIdBtnExportDiag: RunExportDiagnostics(); return true;
+        default: return false;
+    }
+}
+
+bool SettingsView::HandleDrawItem(const DRAWITEMSTRUCT* dis) {
+    if (!dis) return false;
+    const auto& pal = ThemeManager::Colors();
+    auto draw = [&](ModernButtonKind kind, VectorIconId icon) {
+        DrawModernButtonGdiPlus(dis, kind, icon, host_.res->fontSmall, pal.bgSurface, host_.res->dpi);
+        return true;
+    };
+    switch (dis->CtlID) {
+        case kIdBtnElevate:       return draw(ModernButtonKind::Primary, VectorIconId::Shield);
+        case kIdBtnTestConn:      return draw(ModernButtonKind::Secondary, VectorIconId::Plug);
+        case kIdBtnSaveProbes:    return draw(ModernButtonKind::Primary, VectorIconId::Check);
+        case kIdBtnReconnect:     return draw(ModernButtonKind::Secondary, VectorIconId::Refresh);
+        case kIdBtnPruneNow:      return draw(ModernButtonKind::Danger, VectorIconId::Trash);
+        case kIdBtnBackupDb:      return draw(ModernButtonKind::Secondary, VectorIconId::Download);
+        case kIdBtnRestoreDb:     return draw(ModernButtonKind::Secondary, VectorIconId::Upload);
+        case kIdBtnExportCfg:     return draw(ModernButtonKind::Secondary, VectorIconId::Export);
+        case kIdBtnImportCfg:     return draw(ModernButtonKind::Secondary, VectorIconId::Upload);
+        case kIdBtnOpenDir:       return draw(ModernButtonKind::Secondary, VectorIconId::Folder);
+        case kIdBtnClearDb:       return draw(ModernButtonKind::Danger, VectorIconId::Trash);
+        case kIdBtnDiagReconnect: return draw(ModernButtonKind::Secondary, VectorIconId::Refresh);
+        case kIdBtnExportDiag:    return draw(ModernButtonKind::Primary, VectorIconId::Export);
+        default: return false;
+    }
+}
+
+bool SettingsView::HandleCtlColorEdit(HDC hdc, HWND ctl, HBRUSH& outBrush) {
+    if (ctl != editHost_ && ctl != editPort_ && ctl != editSecret_) return false;
+    const auto& pal = ThemeManager::Colors();
+    bool enabled = IsWindowEnabled(ctl) != FALSE;
+    SetTextColor(hdc, enabled ? pal.textPrimary : pal.textMuted);
+    SetBkColor(hdc, enabled ? pal.bgSurface : pal.bgMuted);
+    outBrush = enabled ? host_.res->brSurface : host_.res->brMuted;
+    return true;
+}
+
+bool SettingsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
+    if (!hdr || hdr->hwndFrom != lvLogs_) return false;
+    if (hdr->code == LVN_GETDISPINFOW) {
+        auto* di = reinterpret_cast<const NMLVDISPINFOW*>(hdr);
+        int idx = di->item.iItem;
+        if (idx >= 0 && idx < static_cast<int>(logEntries_.size()) && (di->item.mask & LVIF_TEXT)) {
+            const auto& e = logEntries_[idx];
+            switch (di->item.iSubItem) {
+                case 0: dispBuf_ = Utf8ToWide(e.timestamp); break;
+                case 1: dispBuf_ = Utf8ToWide(Logger::LevelName(e.level)); break;
+                case 2: dispBuf_ = Utf8ToWide(e.module); break;
+                case 3: dispBuf_ = Utf8ToWide(e.message); break;
+                default: dispBuf_.clear(); break;
+            }
+            wcsncpy_s(di->item.pszText, di->item.cchTextMax, dispBuf_.c_str(), _TRUNCATE);
+        }
+        outResult = 0;
+        return true;
+    }
+    if (hdr->code == NM_CUSTOMDRAW) {
+        outResult = OnLogsCustomDraw(reinterpret_cast<NMLVCUSTOMDRAW*>(const_cast<NMHDR*>(hdr)));
+        return true;
+    }
+    return false;
+}
+
+LRESULT SettingsView::OnLogsCustomDraw(NMLVCUSTOMDRAW* cd) {
+    const auto& pal = ThemeManager::Colors();
+    switch (cd->nmcd.dwDrawStage) {
+        case CDDS_PREPAINT: return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+        case CDDS_POSTPAINT: VirtualListView::FillEmptyAreaPostPaint(lvLogs_, cd); return CDRF_DODEFAULT;
+        case CDDS_ITEMPREPAINT: return CDRF_NOTIFYSUBITEMDRAW;
+        case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
+            int idx = static_cast<int>(cd->nmcd.dwItemSpec);
+            if (idx < 0 || idx >= static_cast<int>(logEntries_.size())) return CDRF_DODEFAULT;
+            const auto& e = logEntries_[idx];
+            bool selected = (ListView_GetItemState(lvLogs_, idx, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+            COLORREF bg = selected ? pal.bgRowSelected : ((idx % 2 == 1) ? pal.bgRowAlt : pal.bgSurface);
+            COLORREF fg = pal.textBody;
+            if (e.level == LogLevel::Error) fg = pal.dangerFg;
+            else if (e.level == LogLevel::Warn) fg = pal.warnFg;
+            else if (cd->iSubItem == 0 || cd->iSubItem == 2) fg = pal.textSecondary;
+            VirtualListView::ApplySubItemColors(cd, bg, fg);
+            return CDRF_NEWFONT;
+        }
+        default: return CDRF_DODEFAULT;
+    }
+}
+
+bool SettingsView::HandleMouseMove(POINT pt) {
+    if (!visible_) return false;
+    bool changed = false;
+
+    int nc = -1;
+    for (int i = 0; i < 4; ++i) if (PtIn(rcCatBtns_[i], pt)) { nc = i; break; }
+    if (nc != hoveredCat_) { hoveredCat_ = nc; changed = true; }
+
+    int nt = -1, np = -1;
+    bool ne = false, nd = false;
+    int cat = std::clamp(host_.state->settingsCategory, 0, 3);
+    if (cat == 0) {
+        if (PtIn(rcLangBtns_[0], pt)) np = 0;
+        else if (PtIn(rcLangBtns_[1], pt)) np = 1;
+        for (int i = 0; i < 3; ++i) if (PtIn(rcThemeBtns_[i], pt)) np = 2 + i;
+        if (PtIn(rcTglMinTray_, pt)) nt = 0;
+        else if (PtIn(rcTglRemWin_, pt)) nt = 1;
+        else if (PtIn(rcTglAuto_, pt)) nt = 2;
+        else if (PtIn(rcTglElevAuto_, pt)) nt = 3;
+    } else if (cat == 1) {
+        for (int i = 0; i < 3; ++i) if (PtIn(rcProbeBtns_[i], pt)) np = 10 + i;
+        for (int i = 0; i < 2; ++i) if (PtIn(rcEndpointBtns_[i], pt)) np = 13 + i;
+        for (int i = 0; i < 3; ++i) if (PtIn(rcPollBtns_[i], pt)) np = 20 + i;
+        if (PtIn(rcTglWs_, pt)) nt = 10;
+        else if (PtIn(rcTglDedup_, pt)) nt = 11;
+        else if (PtIn(rcTglIgnoreLan_, pt)) nt = 12;
+        ne = (draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp) && PtIn(rcSecretEye_, pt);
+    } else if (cat == 2) {
+        for (int i = 0; i < 6; ++i) if (PtIn(rcPrunePills_[i], pt)) np = 30 + i;
+        nd = PtIn(rcPruneDateBox_, pt);
+    }
+
+    if (nt != hoveredToggle_ || np != hoveredPill_ || ne != hoveredSecretEye_ || nd != hoveredPruneDate_) {
+        hoveredToggle_ = nt;
+        hoveredPill_ = np;
+        hoveredSecretEye_ = ne;
+        hoveredPruneDate_ = nd;
+        changed = true;
+    }
+    if (changed) InvalidateRect(host_.hwnd, &bounds_, FALSE);
+    return changed;
+}
+
+void SettingsView::HandleMouseLeave() {
+    bool dirty = (hoveredCat_ != -1 || hoveredToggle_ != -1 || hoveredPill_ != -1 || hoveredSecretEye_ || hoveredPruneDate_);
+    hoveredCat_ = -1;
+    hoveredToggle_ = -1;
+    hoveredPill_ = -1;
+    hoveredSecretEye_ = false;
+    hoveredPruneDate_ = false;
+    if (dirty && visible_) InvalidateRect(host_.hwnd, &bounds_, FALSE);
+}
+
+bool SettingsView::HandleLButtonDown(POINT pt) {
+    if (!visible_) return false;
+    for (int i = 0; i < 4; ++i) {
+        if (PtIn(rcCatBtns_[i], pt)) { SelectCategory(i); return true; }
+    }
+
+    int cat = std::clamp(host_.state->settingsCategory, 0, 3);
+    if (cat == 0) {
+        if (PtIn(rcLangBtns_[0], pt) && draft_.language != "zh-CN") { draft_.language = "zh-CN"; SaveGeneralInstant(true, false); return true; }
+        if (PtIn(rcLangBtns_[1], pt) && draft_.language != "en-US") { draft_.language = "en-US"; SaveGeneralInstant(true, false); return true; }
+        for (int i = 0; i < 3; ++i) {
+            if (PtIn(rcThemeBtns_[i], pt)) {
+                ThemeMode next = static_cast<ThemeMode>(i);
+                if (draft_.themeMode != next) { draft_.themeMode = next; SaveGeneralInstant(false, true); }
+                return true;
+            }
+        }
+        if (PtIn(rcTglMinTray_, pt)) { draft_.minimizeToTrayOnClose = !draft_.minimizeToTrayOnClose; SaveGeneralInstant(false, false); return true; }
+        if (PtIn(rcTglRemWin_, pt))  { draft_.rememberWindowPlacement = !draft_.rememberWindowPlacement; SaveGeneralInstant(false, false); return true; }
+        if (PtIn(rcTglAuto_, pt))    {
+            draft_.autostartEnabled = !draft_.autostartEnabled;
+            if (!draft_.autostartEnabled) draft_.elevatedAutostart = false;
+            SaveGeneralInstant(false, false);
+            return true;
+        }
+        if (PtIn(rcTglElevAuto_, pt)) {
+            draft_.elevatedAutostart = !draft_.elevatedAutostart;
+            if (draft_.elevatedAutostart) draft_.autostartEnabled = true;
+            SaveGeneralInstant(false, false);
+            return true;
+        }
+    } else if (cat == 1) {
+        for (int i = 0; i < 3; ++i) {
+            if (PtIn(rcProbeBtns_[i], pt)) {
+                ProbeMode nm = static_cast<ProbeMode>(i);
+                if (draft_.probeMode != nm) { draft_.probeMode = nm; probeDirty_ = true; InvalidateRect(host_.hwnd, &rcPanel_, FALSE); }
+                return true;
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (PtIn(rcEndpointBtns_[i], pt)) {
+                ProxyEndpointMode em = static_cast<ProxyEndpointMode>(i);
+                if (draft_.proxyEndpointMode != em) {
+                    draft_.proxyEndpointMode = em;
+                    probeDirty_ = true;
+                    UpdateManualEditEnableState();
+                    InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+                }
+                return true;
+            }
+        }
+        if (draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp && PtIn(rcSecretEye_, pt)) {
+            secretVisible_ = !secretVisible_;
+            if (editSecret_) {
+                SendMessageW(editSecret_, EM_SETPASSWORDCHAR, secretVisible_ ? 0 : L'●', 0);
+                InvalidateRect(editSecret_, nullptr, TRUE);
+            }
+            InvalidateRect(host_.hwnd, &rcSecretBox_, FALSE);
+            return true;
+        }
+        if (PtIn(rcTglWs_, pt))        { draft_.useWebSocketProxy = !draft_.useWebSocketProxy; probeDirty_ = true; InvalidateRect(host_.hwnd, &rcPanel_, FALSE); return true; }
+        if (PtIn(rcTglDedup_, pt))     { draft_.dualDeduplicate = !draft_.dualDeduplicate; probeDirty_ = true; InvalidateRect(host_.hwnd, &rcPanel_, FALSE); return true; }
+        if (PtIn(rcTglIgnoreLan_, pt)) { draft_.ignoreLanTrafficInEtw = !draft_.ignoreLanTrafficInEtw; probeDirty_ = true; InvalidateRect(host_.hwnd, &rcPanel_, FALSE); return true; }
+        for (int i = 0; i < 3; ++i) {
+            if (PtIn(rcPollBtns_[i], pt)) {
+                draft_.pollIntervalSeconds = kPollPresets[i].pollSec;
+                draft_.flushIntervalSeconds = kPollPresets[i].flushSec;
+                probeDirty_ = true;
+                InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+                return true;
+            }
+        }
+    } else if (cat == 2) {
+        for (int i = 0; i < 6; ++i) {
+            if (PtIn(rcPrunePills_[i], pt)) {
+                if (draft_.autoPruneDays != kAutoPruneDays[i]) {
+                    draft_.autoPruneDays = kAutoPruneDays[i];
+                    AppConfig cur = host_.coordinator->GetConfig();
+                    cur.autoPruneDays = draft_.autoPruneDays;
+                    host_.coordinator->UpdateConfig(cur);
+                    host_.onShowToast(Localization::TW("Settings.Saved"), false);
+                    InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+                }
+                return true;
+            }
+        }
+        if (PtIn(rcPruneDateBox_, pt)) {
+            RECT screenRc = rcPruneDateBox_;
+            MapWindowPoints(host_.hwnd, HWND_DESKTOP, reinterpret_cast<LPPOINT>(&screenRc), 2);
+            if (CalendarPopup::ShowSingleDate(host_.hInst, host_.hwnd, screenRc, pruneDate_)) {
+                InvalidateRect(host_.hwnd, &rcPruneDateBox_, FALSE);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SettingsView::HandleSetCursor(POINT clientPt) {
+    if (!visible_) return false;
+    for (int i = 0; i < 4; ++i) if (PtIn(rcCatBtns_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+    int cat = std::clamp(host_.state->settingsCategory, 0, 3);
+    if (cat == 0) {
+        if (PtIn(rcLangBtns_[0], clientPt) || PtIn(rcLangBtns_[1], clientPt)
+            || PtIn(rcThemeBtns_[0], clientPt) || PtIn(rcThemeBtns_[1], clientPt) || PtIn(rcThemeBtns_[2], clientPt)
+            || PtIn(rcTglMinTray_, clientPt) || PtIn(rcTglRemWin_, clientPt) || PtIn(rcTglAuto_, clientPt) || PtIn(rcTglElevAuto_, clientPt)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return true;
+        }
+    } else if (cat == 1) {
+        for (int i = 0; i < 3; ++i) if (PtIn(rcProbeBtns_[i], clientPt) || PtIn(rcPollBtns_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+        for (int i = 0; i < 2; ++i) if (PtIn(rcEndpointBtns_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+        if (PtIn(rcTglWs_, clientPt) || PtIn(rcTglDedup_, clientPt) || PtIn(rcTglIgnoreLan_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+        if (draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp && PtIn(rcSecretEye_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+    } else if (cat == 2) {
+        for (int i = 0; i < 6; ++i) if (PtIn(rcPrunePills_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+        if (PtIn(rcPruneDateBox_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+    }
+    return false;
+}
+
+} // namespace tl

@@ -1,0 +1,152 @@
+#pragma once
+
+#include "ViewContext.h"
+#include <windows.h>
+#include <string>
+#include <vector>
+
+namespace tl {
+
+class AnalyticsView {
+public:
+    static constexpr int kIdList = 2101;
+    static constexpr int kIdSearchEdit = 2102;
+    static constexpr int kIdRouteList = 2103;
+    static constexpr int kIdSearchTimer = 2190;
+
+    explicit AnalyticsView(ViewHost& host);
+    ~AnalyticsView();
+
+    void CreateControls();
+    void SetVisible(bool visible);
+    void Layout(const RECT& rc);
+    void ApplyThemeAndLanguage();
+    void InvalidateIcons();
+    void SaveColumnWidths() const;
+
+    void RequestDbRefresh();
+    void FocusSearch();
+    bool HandleEscape();
+    bool HandleTimer(UINT_PTR timerId);
+
+    void Paint(HDC hdc, Gdiplus::Graphics& g);
+    bool HandleCommand(WORD id, WORD code, HWND ctl);
+    bool HandleCtlColorEdit(HDC hdc, HWND ctl, HBRUSH& outBrush);
+    bool HandleNotify(const NMHDR* hdr, LRESULT& outResult);
+    bool HandleMouseMove(POINT pt);
+    void HandleMouseLeave();
+    bool HandleLButtonDown(POINT pt);
+    bool HandleSetCursor(POINT clientPt);
+
+private:
+    struct FlatTreeItem {
+        bool isParent = true;
+        bool isLastChild = false;
+        std::string process;
+        std::string host;
+        std::string destIp;
+        int destPort = 0;
+        std::string outbound;
+        std::string outboundTooltip;
+        int64_t uploadBytes = 0;
+        int64_t downloadBytes = 0;
+        double sharePercent = 0.0;
+        int childCount = 0;
+
+        int64_t TotalBytes() const { return uploadBytes + downloadBytes; }
+    };
+
+    struct FilterChip {
+        RECT rect{};
+        std::string field;
+        std::wstring label;
+    };
+
+    struct InspectorData {
+        bool valid = false;
+        std::string key;
+        std::wstring title;
+        std::wstring subtitle;
+        std::string iconProcess;
+        int64_t totalBytes = 0;
+        int64_t downloadBytes = 0;
+        int64_t uploadBytes = 0;
+        double sharePercent = 0.0;
+        std::wstring outboundText;
+        std::wstring relatedTitle;
+        std::vector<AggregateRow> relatedRows;
+        RowActionTarget target;
+    };
+
+    ViewHost& host_;
+    bool visible_ = false;
+    RECT bounds_{};
+
+    HWND lv_ = nullptr;
+    HWND lvRoute_ = nullptr;
+    HWND editSearch_ = nullptr;
+    bool suppressSearchChange_ = false;
+    bool suppressLvNotify_ = false;
+
+    // 几何缓存
+    RECT rcMasterCard_{};
+    RECT rcRouteCard_{};
+    RECT rcTabOutbound_{};
+    RECT rcTabHost_{};
+    RECT rcInspectorCard_{};
+    RECT rcDimDock_{};
+    RECT rcDimBtns_[6]{};
+    RECT rcTreeBtn_{};
+    RECT rcFlatBtn_{};
+    RECT rcLimitBtn_{};
+    RECT rcSearchBox_{};
+    RECT rcSearchClear_{};
+    RECT rcBreadcrumbBar_{};
+    std::vector<FilterChip> chips_;
+    RECT rcInspActions_[4]{}; // 0=Drill, 1=Rule, 2=Watch, 3=Folder
+
+    // 悬浮态
+    int hoveredDim_ = -1;
+    int hoveredMode_ = -1;
+    bool hoveredLimit_ = false;
+    bool hoveredSearchClear_ = false;
+    int hoveredChip_ = -1;
+    int hoveredRouteTab_ = -1;
+    int hoveredInspBtn_ = -1;
+
+    // 数据缓存
+    std::vector<AggregateRow> flatRows_;
+    std::vector<ProcessTreeNode> treeNodes_;
+    std::vector<FlatTreeItem> visibleTreeItems_;
+    std::vector<std::string> rowKeys_;
+    std::vector<AggregateRow> topOutbounds_;
+    std::vector<AggregateRow> topHosts_;
+    std::vector<std::string> routeKeys_;
+    InspectorData inspector_{};
+    int selectedRowIdx_ = -1;
+    std::wstring dispBuf_;
+
+    bool IsTreeActive() const;
+    int CurrentLimitValue() const;
+    std::string CurrentDimensionKey() const;
+    bool HasActiveFilterBar() const;
+
+    const std::vector<AggregateRow>& ActiveRouteRows() const;
+    void UpdateColumnHeadersForCurrentDim();
+    void RebuildVisibleTreeItems();
+    void SortCurrentData();
+    void SyncListView();
+    void SyncRouteList();
+    void RebuildBreadcrumbChips(HDC hdc);
+    void ShowLimitPopupMenu();
+    void DrillDownRow(int rowIdx);
+    RowActionTarget BuildRowTarget(int rowIdx) const;
+    void RefreshInspectorForRow(int rowIdx);
+    void PaintRouteCard(HDC hdc, Gdiplus::Graphics& g);
+    void PaintInspector(HDC hdc, Gdiplus::Graphics& g);
+
+    LRESULT OnCustomDraw(NMLVCUSTOMDRAW* cd);
+    LRESULT OnRouteCustomDraw(NMLVCUSTOMDRAW* cd);
+};
+
+} // namespace tl

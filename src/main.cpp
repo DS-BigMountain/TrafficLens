@@ -1,16 +1,21 @@
 #include "common/Types.h"
+#include "core/AsyncTaskRunner.h"
+#include "core/Logger.h"
 #include "services/AutostartService.h"
 #include "services/Localization.h"
+#include "services/ProcessIconService.h"
 #include "services/TelemetryCoordinator.h"
 #include "services/TrayService.h"
 #include "storage/ConfigStore.h"
 #include "storage/TrafficDatabase.h"
 #include "ui/MainWindow.h"
+#include "ui/ThemeManager.h"
 #include <winsock2.h>
 #include <windows.h>
 #include <commctrl.h>
 #include <psapi.h>
 #include <shellapi.h>
+#include <algorithm>
 #include <memory>
 #include <string>
 
@@ -26,7 +31,8 @@ void TrimProcessMemory() {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
-    // 初始化 COM、Winsock 与 ComCtl32 v6
+    // 强制启用 PerMonitorV2 物理像素渲染，避免高分屏及远程桌面下触发 DWM 位图缩放模糊
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     WSADATA wsaData{};
     WSAStartup(MAKEWORD(2, 2), &wsaData);
@@ -38,6 +44,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     bool startMinimized = false;
     bool waitMutex = false;
+    bool selfTestSmoke = false;
+    int smokeNav = 0;
     std::wstring dataDirOverride;
 
     int argc = 0;
@@ -48,6 +56,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 startMinimized = true;
             } else if (_wcsicmp(argv[i], L"--wait-mutex") == 0) {
                 waitMutex = true;
+            } else if (_wcsicmp(argv[i], L"--smoke-exit") == 0) {
+                selfTestSmoke = true;
+            } else if (_wcsicmp(argv[i], L"--smoke-nav") == 0 && i + 1 < argc) {
+                smokeNav = std::clamp(_wtoi(argv[++i]), 0, 4);
             } else if (_wcsicmp(argv[i], L"--data-dir") == 0 && i + 1 < argc) {
                 dataDirOverride = argv[++i];
             }
@@ -55,7 +67,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         LocalFree(argv);
     }
 
-    // 仅默认运行态启用单实例互斥；指定独立 --data-dir 时允许隔离验证实例
     HANDLE hMutex = nullptr;
     if (dataDirOverride.empty()) {
         int maxAttempts = waitMutex ? 40 : 15;
@@ -68,15 +79,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 CloseHandle(hMutex);
                 hMutex = nullptr;
             }
-            // 若旧实例仍在正常驻留（托盘宿主窗口存在）且非提权重启等待，立即唤醒并退出
             if (!waitMutex && FindWindowW(L"TrafficLensTrayHost", nullptr) != nullptr) {
                 break;
             }
-            // 旧实例正在退出清理阶段时短暂等待其释放互斥量
             Sleep(100);
         }
         if (!hMutex) {
-            // 优先唤醒已有运行实例的主窗口，仅在未找到托盘宿主窗口时弹提示
             HWND existingHost = FindWindowW(L"TrafficLensTrayHost", nullptr);
             if (existingHost) {
                 PostMessageW(existingHost, TrayService::ShowExistingWindowMessage(), 0, 0);
@@ -94,45 +102,74 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     ConfigStore configStore(dataDirOverride);
+    Logger::Init(configStore.DataDirectory());
+    Logger::Info("App", "TrafficLens starting up.");
+
     AppConfig initialConfig = configStore.Load();
     Localization::SetLanguage(initialConfig.language);
+    ThemeManager::SetMode(initialConfig.themeMode);
 
     TrafficDatabase database(configStore.DatabasePath());
     TelemetryCoordinator coordinator(configStore, database);
+    AsyncTaskRunner taskRunner;
+    taskRunner.Start();
+    ProcessIconService iconService(taskRunner);
+
+    Logger::InstallCrashHandler([&]() {
+        coordinator.EmergencyFlushOnShutdown();
+    });
 
     UiSessionState uiState;
+    uiState.activeNav = selfTestSmoke ? smokeNav : 0;
     if (initialConfig.probeMode == ProbeMode::EtwOnly) uiState.scope = "SYSTEM";
-    else uiState.scope = "PROXY";
+    else uiState.scope = "ALL";
 
     std::unique_ptr<MainWindow> mainWin;
     bool explicitExit = false;
+    bool pendingMainWinRelease = false;
+    std::unique_ptr<TrayService> tray;
 
-    auto ensureAndShowMainWindow = [&]() {
+    auto ensureAndShowMainWindow = [&](int jumpNav = -1) {
+        pendingMainWinRelease = false;
         SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+        if (jumpNav >= 0) uiState.activeNav = jumpNav;
         if (!mainWin) {
             mainWin = std::make_unique<MainWindow>(
                 hInst,
                 coordinator,
+                taskRunner,
+                iconService,
                 uiState,
                 [&]() { return explicitExit; },
                 [&]() {
-                    // 窗口销毁收起至托盘后，释放对象、降低后台优先级并修剪工作集
+                    // 延迟至消息队列下一次派发再释放 MainWindow，彻底规避 WM_DESTROY 栈帧内对象自毁
                     coordinator.SetUiActive(false);
-                    mainWin.reset();
-                    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-                    TrimProcessMemory();
+                    pendingMainWinRelease = true;
+                    if (tray) tray->PostDeferredMainWindowCleanup();
                 },
                 [&]() {
                     explicitExit = true;
                     PostQuitMessage(0);
+                },
+                [&](int64_t downBps, int64_t upBps, bool connected) {
+                    if (!tray) return;
+                    if (connected) {
+                        std::wstring tip = L"TrafficLens | ↓ " + FormatRateW(downBps) + L"  ↑ " + FormatRateW(upBps);
+                        tray->UpdateTooltip(tip);
+                    } else {
+                        tray->UpdateTooltip(L"TrafficLens | " + Localization::TW("Status.Disconnected"));
+                    }
                 });
             mainWin->CreateAndShow();
+            if (database.RecoveredFromCorruption()) {
+                mainWin->ShowToast(Localization::TW("Common.DbRecovered"), true);
+            }
         } else {
-            mainWin->BringToFront();
+            mainWin->BringToFront(jumpNav);
         }
     };
 
-    TrayService tray(
+    tray = std::make_unique<TrayService>(
         hInst,
         [&]() { ensureAndShowMainWindow(); },
         [&]() {
@@ -142,8 +179,25 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 mainWin.reset();
             }
             PostQuitMessage(0);
+        },
+        [&]() { ensureAndShowMainWindow(4); },
+        [&]() { coordinator.EmergencyFlushOnShutdown(); },
+        [&](bool resuming) { coordinator.OnPowerEvent(resuming); },
+        [&]() {
+            if (pendingMainWinRelease) {
+                pendingMainWinRelease = false;
+                iconService.SetReadyCallback({});
+                mainWin.reset();
+                iconService.ClearCache();
+                SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+                TrimProcessMemory();
+            }
         });
-    tray.Init();
+    tray->Init();
+
+    coordinator.SetAlertCallback([&](const std::string& title, const std::string& body) {
+        if (tray) tray->ShowNotification(Utf8ToWide(title), Utf8ToWide(body), true);
+    });
 
     coordinator.SetUiActive(!startMinimized);
     if (!startMinimized) {
@@ -151,21 +205,40 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     } else {
         SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
         TrimProcessMemory();
+        if (database.RecoveredFromCorruption()) {
+            tray->ShowNotification(L"TrafficLens", Localization::TW("Common.DbRecovered"), true);
+        }
     }
     coordinator.Start();
 
+    if (selfTestSmoke) {
+        SetTimer(tray->MessageHwnd(), 9001, 650, [](HWND, UINT, UINT_PTR, DWORD) {
+            PostQuitMessage(0);
+        });
+    }
+
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (mainWin && mainWin->HandleAcceleratorMessage(msg)) {
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
+    Logger::Info("App", "TrafficLens shutting down.");
+    iconService.SetReadyCallback({});
     if (mainWin) {
         mainWin->ForceClose();
         mainWin.reset();
     }
-    tray.Shutdown();
+    iconService.ClearCache();
+    taskRunner.Stop();
+    tray->Shutdown();
+    tray.reset();
     coordinator.Stop();
+    database.CheckpointWal(true);
+    Logger::Shutdown();
 
     if (hMutex) {
         ReleaseMutex(hMutex);

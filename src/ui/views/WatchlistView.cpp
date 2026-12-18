@@ -1,0 +1,1140 @@
+#include "WatchlistView.h"
+#include "../../probes/WatchRuleMatcher.h"
+#include "../../services/Localization.h"
+#include "../ThemeManager.h"
+#include "../VectorGraphics.h"
+#include "../dialogs/AppDialogs.h"
+#include <algorithm>
+#include <cstdio>
+
+namespace tl {
+
+namespace {
+
+bool PtIn(const RECT& r, POINT p) {
+    return PtInRect(&r, p) != FALSE;
+}
+
+std::wstring FormatAlertSpec(const WatchRule& r) {
+    std::wstring out;
+    if (r.dailyQuotaBytes > 0) {
+        out = FormatBytesW(r.dailyQuotaBytes);
+    }
+    if (r.rateAlertBps > 0) {
+        if (!out.empty()) out += L" · ";
+        out += FormatRateW(r.rateAlertBps);
+    }
+    return out.empty() ? L"-" : out;
+}
+
+} // namespace
+
+WatchlistView::WatchlistView(ViewHost& host) : host_(host) {}
+
+WatchlistView::~WatchlistView() {
+    SaveColumnWidths();
+}
+
+void WatchlistView::SaveColumnWidths() const {
+    if (lvRules_ && host_.onSaveColumnWidths) host_.onSaveColumnWidths("watch_rules_v3", lvRules_);
+    if (lvDetail_ && host_.onSaveColumnWidths) host_.onSaveColumnWidths("watch_detail_v3", lvDetail_);
+}
+
+void WatchlistView::CreateControls() {
+    auto& res = *host_.res;
+    lvRules_ = VirtualListView::Create(host_.hwnd, host_.hInst, kIdRulesList, res, host_.rowHeightImgList);
+    VirtualListView::SetColumns(lvRules_, {
+        { L"", res.S(32), LVCFMT_CENTER },
+        { Localization::TW("Col.RuleName"), res.S(140), LVCFMT_LEFT },
+        { Localization::TW("Col.Condition"), res.S(160), LVCFMT_LEFT },
+        { Localization::TW("Col.Alert"), res.S(82), LVCFMT_LEFT },
+        { Localization::TW("Col.ActiveCount"), res.S(50), LVCFMT_RIGHT },
+        { Localization::TW("Col.DownRate"), res.S(82), LVCFMT_RIGHT },
+        { Localization::TW("Col.UpRate"), res.S(82), LVCFMT_RIGHT },
+        { Localization::TW("Col.PeriodTotal"), res.S(86), LVCFMT_RIGHT },
+        { Localization::TW("Col.Share"), res.S(56), LVCFMT_RIGHT },
+        { Localization::TW("Col.Download"), res.S(84), LVCFMT_RIGHT },
+        { Localization::TW("Col.Upload"), res.S(84), LVCFMT_RIGHT }
+    });
+    if (host_.onApplySavedColumnWidths) host_.onApplySavedColumnWidths("watch_rules_v3", lvRules_);
+    VirtualListView::UpdateSortArrows(lvRules_, host_.state->watchSort);
+
+    lvDetail_ = VirtualListView::Create(host_.hwnd, host_.hInst, kIdDetailList, res, host_.rowHeightImgList);
+    VirtualListView::SetColumns(lvDetail_, {
+        { Localization::TW("Col.Type"), res.S(58), LVCFMT_LEFT },
+        { Localization::TW("Col.Process"), res.S(124), LVCFMT_LEFT },
+        { Localization::TW("Col.Host"), res.S(168), LVCFMT_LEFT },
+        { Localization::TW("Col.Endpoint"), res.S(126), LVCFMT_LEFT },
+        { Localization::TW("Col.Protocol"), res.S(46), LVCFMT_CENTER },
+        { Localization::TW("Col.Rule"), res.S(120), LVCFMT_LEFT },
+        { Localization::TW("Col.Outbound"), res.S(98), LVCFMT_LEFT },
+        { Localization::TW("Col.Total"), res.S(82), LVCFMT_RIGHT },
+        { Localization::TW("Col.Download"), res.S(82), LVCFMT_RIGHT },
+        { Localization::TW("Col.Upload"), res.S(82), LVCFMT_RIGHT }
+    });
+    if (host_.onApplySavedColumnWidths) host_.onApplySavedColumnWidths("watch_detail_v3", lvDetail_);
+    VirtualListView::UpdateSortArrows(lvDetail_, host_.state->watchDetailSort);
+
+    auto mkBtn = [&](int id, const char* key) {
+        HWND b = CreateWindowExW(
+            0, L"BUTTON", Localization::TW(key).c_str(),
+            WS_CHILD | BS_OWNERDRAW | WS_TABSTOP,
+            0, 0, 80, 28, host_.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), host_.hInst, nullptr);
+        InstallModernButtonSubclass(b);
+        return b;
+    };
+    btnAdd_ = mkBtn(kIdBtnAdd, "Watch.Add");
+    btnEdit_ = mkBtn(kIdBtnEdit, "Watch.Edit");
+    btnDelete_ = mkBtn(kIdBtnDelete, "Watch.Delete");
+    btnReset_ = mkBtn(kIdBtnResetPresets, "Watch.ResetPresets");
+
+    editDetailSearch_ = CreateWindowExW(
+        0, L"EDIT", Utf8ToWide(host_.state->watchDetailSearch).c_str(),
+        WS_CHILD | ES_AUTOHSCROLL | WS_TABSTOP,
+        0, 0, 180, 22, host_.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdDetailSearch)), host_.hInst, nullptr);
+    SendMessageW(editDetailSearch_, WM_SETFONT, reinterpret_cast<WPARAM>(res.fontRegular), TRUE);
+    SendMessageW(editDetailSearch_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("Watch.DetailSearch").c_str()));
+}
+
+void WatchlistView::SetVisible(bool visible) {
+    visible_ = visible;
+    int sw = visible ? SW_SHOW : SW_HIDE;
+    if (lvRules_) ShowWindow(lvRules_, sw);
+    if (lvDetail_) ShowWindow(lvDetail_, sw);
+    if (btnAdd_) ShowWindow(btnAdd_, sw);
+    if (btnEdit_) ShowWindow(btnEdit_, sw);
+    if (btnDelete_) ShowWindow(btnDelete_, sw);
+    if (btnReset_) ShowWindow(btnReset_, sw);
+    if (editDetailSearch_) ShowWindow(editDetailSearch_, sw);
+}
+
+void WatchlistView::ApplyThemeAndLanguage() {
+    auto& res = *host_.res;
+    if (lvRules_) {
+        VirtualListView::ApplyTheme(lvRules_, res, host_.rowHeightImgList);
+        VirtualListView::UpdateColumnHeaders(lvRules_, {
+            L"",
+            Localization::TW("Col.RuleName"),
+            Localization::TW("Col.Condition"),
+            Localization::TW("Col.Alert"),
+            Localization::TW("Col.ActiveCount"),
+            Localization::TW("Col.DownRate"),
+            Localization::TW("Col.UpRate"),
+            Localization::TW("Col.PeriodTotal"),
+            Localization::TW("Col.Share"),
+            Localization::TW("Col.Download"),
+            Localization::TW("Col.Upload")
+        });
+        VirtualListView::UpdateSortArrows(lvRules_, host_.state->watchSort);
+    }
+    if (lvDetail_) {
+        VirtualListView::ApplyTheme(lvDetail_, res, host_.rowHeightImgList);
+        UpdateDetailHeaders();
+        VirtualListView::UpdateSortArrows(lvDetail_, host_.state->watchDetailSort);
+    }
+    if (btnAdd_) SetWindowTextW(btnAdd_, Localization::TW("Watch.Add").c_str());
+    if (btnEdit_) SetWindowTextW(btnEdit_, Localization::TW("Watch.Edit").c_str());
+    if (btnDelete_) SetWindowTextW(btnDelete_, Localization::TW("Watch.Delete").c_str());
+    if (btnReset_) SetWindowTextW(btnReset_, Localization::TW("Watch.ResetPresets").c_str());
+    if (editDetailSearch_) {
+        SendMessageW(editDetailSearch_, WM_SETFONT, reinterpret_cast<WPARAM>(res.fontRegular), TRUE);
+        SendMessageW(editDetailSearch_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("Watch.DetailSearch").c_str()));
+    }
+    if (visible_) Layout(bounds_);
+}
+
+void WatchlistView::UpdateDetailHeaders() {
+    if (!lvDetail_) return;
+    if (host_.state->watchDetailLiveMode) {
+        VirtualListView::UpdateColumnHeaders(lvDetail_, {
+            Localization::TW("Col.Type"),
+            Localization::TW("Col.Process"),
+            Localization::TW("Col.Host"),
+            Localization::TW("Col.Endpoint"),
+            Localization::TW("Col.Protocol"),
+            Localization::TW("Col.Rule"),
+            Localization::TW("Col.Outbound"),
+            Localization::TW("Col.DownRate"),
+            Localization::TW("Col.UpRate"),
+            Localization::TW("Col.Total")
+        });
+    } else {
+        VirtualListView::UpdateColumnHeaders(lvDetail_, {
+            Localization::TW("Col.Type"),
+            Localization::TW("Col.Process"),
+            Localization::TW("Col.Host"),
+            Localization::TW("Col.Endpoint"),
+            Localization::TW("Col.Protocol"),
+            Localization::TW("Col.Rule"),
+            Localization::TW("Col.Outbound"),
+            Localization::TW("Col.Total"),
+            Localization::TW("Col.Download"),
+            Localization::TW("Col.Upload")
+        });
+    }
+}
+
+void WatchlistView::InvalidateIcons() {
+    if (visible_ && lvDetail_) InvalidateRect(lvDetail_, nullptr, FALSE);
+}
+
+void WatchlistView::Layout(const RECT& rc) {
+    bounds_ = rc;
+    auto& res = *host_.res;
+    int W = rc.right - rc.left;
+    int H = rc.bottom - rc.top;
+    if (W <= 0 || H <= 0) return;
+
+    int gap = res.S(12);
+    int pad = res.S(14);
+    int hdrH = res.S(46);
+
+    int topH = std::max(res.S(200), (H - gap) * 46 / 100);
+    rcRulesCard_ = { rc.left, rc.top, rc.right, rc.top + topH };
+    rcDetailCard_ = { rc.left, rc.top + topH + gap, rc.right, rc.bottom };
+
+    // 顶部规则卡右侧按钮排布
+    int btnH = res.S(28);
+    int btnY = rcRulesCard_.top + (hdrH - btnH) / 2;
+    int rx = rcRulesCard_.right - pad;
+    auto placeBtnRight = [&](HWND b, int w) {
+        rx -= w;
+        if (b) MoveWindow(b, rx, btnY, w, btnH, TRUE);
+        rx -= res.S(8);
+    };
+    placeBtnRight(btnReset_, res.S(96));
+    placeBtnRight(btnDelete_, res.S(72));
+    placeBtnRight(btnEdit_, res.S(72));
+    placeBtnRight(btnAdd_, res.S(92));
+
+    if (lvRules_) {
+        int lvW = std::max(10, W - res.S(2));
+        MoveWindow(lvRules_,
+            rcRulesCard_.left + res.S(1),
+            rcRulesCard_.top + hdrH,
+            lvW,
+            std::max(10, static_cast<int>(rcRulesCard_.bottom - rcRulesCard_.top - hdrH - res.S(2))),
+            TRUE);
+        VirtualListView::FitColumnsToWidth(lvRules_, {
+            { 0.00, res.S(36),  res.S(38) },  // Checkbox
+            { 0.17, res.S(136), 0 },          // Rule Name
+            { 0.21, res.S(156), 0 },          // Condition
+            { 0.09, res.S(82),  res.S(132) }, // Alert
+            { 0.04, res.S(50),  res.S(68) },  // Active
+            { 0.09, res.S(80),  res.S(114) }, // Down Rate
+            { 0.09, res.S(78),  res.S(112) }, // Up Rate
+            { 0.09, res.S(84),  res.S(118) }, // Period Total
+            { 0.05, res.S(56),  res.S(78) },  // Share
+            { 0.09, res.S(82),  res.S(116) }, // Download
+            { 0.08, res.S(80),  res.S(114) }  // Upload
+        }, lvW, res.dpi);
+    }
+
+    // 底部命中明细卡头部：[历史明细 | 实时活跃] + 搜索框
+    int searchW = std::clamp(W / 4, res.S(170), res.S(260));
+    int ctlH = res.S(28);
+    int dy = rcDetailCard_.top + (hdrH - ctlH) / 2;
+    rcDetailSearchBox_ = { rcDetailCard_.right - pad - searchW, dy, rcDetailCard_.right - pad, dy + ctlH };
+    int clrSz = res.S(18);
+    rcDetailSearchClear_ = { rcDetailSearchBox_.right - res.S(6) - clrSz, dy + (ctlH - clrSz) / 2, rcDetailSearchBox_.right - res.S(6), dy + (ctlH + clrSz) / 2 };
+
+    int modeW = res.S(82);
+    rcModeLive_ = { rcDetailSearchBox_.left - res.S(10) - modeW, dy, rcDetailSearchBox_.left - res.S(10), dy + ctlH };
+    rcModeHist_ = { rcModeLive_.left - res.S(2) - modeW, dy, rcModeLive_.left - res.S(2), dy + ctlH };
+
+    if (editDetailSearch_) {
+        int editH = res.S(18);
+        int editRight = host_.state->watchDetailSearch.empty() ? (rcDetailSearchBox_.right - res.S(8)) : (rcDetailSearchClear_.left - res.S(4));
+        MoveWindow(editDetailSearch_,
+            rcDetailSearchBox_.left + res.S(26),
+            dy + (ctlH - editH) / 2 + res.S(1),
+            std::max(30, static_cast<int>(editRight - (rcDetailSearchBox_.left + res.S(26)))),
+            editH, TRUE);
+    }
+
+    if (lvDetail_) {
+        int lvW = std::max(10, W - res.S(2));
+        MoveWindow(lvDetail_,
+            rcDetailCard_.left + res.S(1),
+            rcDetailCard_.top + hdrH,
+            lvW,
+            std::max(10, static_cast<int>(rcDetailCard_.bottom - rcDetailCard_.top - hdrH - res.S(2))),
+            TRUE);
+        VirtualListView::FitColumnsToWidth(lvDetail_, {
+            { 0.00, res.S(64),  res.S(68) },  // Type
+            { 0.14, res.S(120), res.S(200) }, // Process
+            { 0.22, res.S(156), 0 },          // Host
+            { 0.15, res.S(120), 0 },          // Endpoint
+            { 0.00, res.S(48),  res.S(54) },  // Proto
+            { 0.14, res.S(108), 0 },          // Rule
+            { 0.12, res.S(96),  res.S(180) }, // Outbound
+            { 0.08, res.S(80),  res.S(116) }, // Total / DownRate
+            { 0.08, res.S(80),  res.S(114) }, // Download / UpRate
+            { 0.07, res.S(78),  res.S(112) }  // Upload / Total
+        }, lvW, res.dpi);
+    }
+}
+
+void WatchlistView::RequestDbRefresh() {
+    auto spec = host_.state->BuildTimeRangeSpec();
+    auto [startEp, endEp] = ResolveTimeRangeEpochs(spec);
+    std::string scope = host_.state->scope;
+    auto token = host_.lifecycleToken;
+
+    host_.runner->PostLatest(TaskLane::Query, [this, startEp, endEp, scope, token]() {
+        if (!token || !token->IsAlive()) return;
+        auto stats = host_.coordinator->ComputeWatchStatsEpoch(startEp, endEp, scope);
+        host_.postToUi([this, stats = std::move(stats)]() mutable {
+            rules_ = std::move(stats);
+            SortRules();
+            if (host_.state->selectedWatchRuleId.empty() && !rules_.empty()) {
+                host_.state->selectedWatchRuleId = rules_[0].rule.id;
+            }
+            SyncRulesList(host_.state->selectedWatchRuleId);
+            RequestDetailRefresh();
+            if (visible_) InvalidateRect(host_.hwnd, &bounds_, FALSE);
+        });
+    });
+}
+
+void WatchlistView::RefreshLive() {
+    // 实时刷新各规则活跃连接数、速率与告警状态（轻量无 DB 扫描）
+    auto conns = host_.coordinator->GetLiveConnections();
+    std::string scope = host_.state->scope;
+    for (auto& r : rules_) {
+        r.activeMatchCount = 0;
+        r.liveDownloadBps = 0;
+        r.liveUploadBps = 0;
+        if (!r.rule.enabled) continue;
+        CompiledWatchRule matcher(r.rule);
+        for (const auto& c : conns) {
+            if (scope != "ALL" && !EqualsIgnoreCase(c.trafficType, scope)) continue;
+            if (matcher.Matches(c.destIp, c.destPort, c.protocol, c.process, c.host, c.outbound)) {
+                r.activeMatchCount++;
+                r.liveDownloadBps += c.downloadRateBps;
+                r.liveUploadBps += c.uploadRateBps;
+            }
+        }
+        r.rateAlertActive = (r.rule.rateAlertBps > 0) && ((r.liveDownloadBps + r.liveUploadBps) >= r.rule.rateAlertBps);
+    }
+    if (visible_ && lvRules_) InvalidateRect(lvRules_, nullptr, FALSE);
+
+    if (host_.state->watchDetailLiveMode) {
+        const auto* sel = FindSelectedRule();
+        filteredLiveFlows_.clear();
+        if (sel) {
+            CompiledWatchRule matcher(sel->rule);
+            for (const auto& c : conns) {
+                if (scope != "ALL" && !EqualsIgnoreCase(c.trafficType, scope)) continue;
+                if (matcher.Matches(c.destIp, c.destPort, c.protocol, c.process, c.host, c.outbound)) {
+                    filteredLiveFlows_.push_back(c);
+                }
+            }
+        }
+        FilterAndSortDetail();
+        SyncDetailList();
+    }
+}
+
+const WatchStatRow* WatchlistView::FindSelectedRule() const {
+    for (const auto& r : rules_) {
+        if (r.rule.id == host_.state->selectedWatchRuleId) return &r;
+    }
+    return nullptr;
+}
+
+void WatchlistView::RequestDetailRefresh() {
+    if (host_.state->watchDetailLiveMode) {
+        UpdateDetailHeaders();
+        RefreshLive();
+        if (visible_) InvalidateRect(host_.hwnd, &rcDetailCard_, FALSE);
+        return;
+    }
+
+    UpdateDetailHeaders();
+    const auto* sel = FindSelectedRule();
+    if (!sel) {
+        rawHistoryFlows_.clear();
+        filteredHistoryFlows_.clear();
+        SyncDetailList();
+        if (visible_) InvalidateRect(host_.hwnd, &rcDetailCard_, FALSE);
+        return;
+    }
+
+    WatchRule ruleCopy = sel->rule;
+    auto spec = host_.state->BuildTimeRangeSpec();
+    auto [startEp, endEp] = ResolveTimeRangeEpochs(spec);
+    std::string scope = host_.state->scope;
+    auto token = host_.lifecycleToken;
+
+    host_.runner->Post(TaskLane::Query, [this, ruleCopy, startEp, endEp, scope, token]() {
+        if (!token || !token->IsAlive()) return;
+        auto flows = host_.coordinator->GetWatchMatchedFlowsEpoch(ruleCopy, startEp, endEp, scope);
+        host_.postToUi([this, ruleId = ruleCopy.id, flows = std::move(flows)]() mutable {
+            if (host_.state->selectedWatchRuleId != ruleId || host_.state->watchDetailLiveMode) return;
+            rawHistoryFlows_ = std::move(flows);
+            FilterAndSortDetail();
+            SyncDetailList();
+            if (visible_) InvalidateRect(host_.hwnd, &rcDetailCard_, FALSE);
+        });
+    });
+}
+
+void WatchlistView::SortRules() {
+    const auto& s = host_.state->watchSort;
+    int col = s.column < 0 ? 7 : s.column;
+    bool asc = s.ascending;
+    std::sort(rules_.begin(), rules_.end(), [col, asc](const WatchStatRow& a, const WatchStatRow& b) {
+        int cmp = 0;
+        switch (col) {
+            case 0: cmp = (a.rule.enabled == b.rule.enabled) ? 0 : (a.rule.enabled ? 1 : -1); break;
+            case 1: cmp = _stricmp(CompiledWatchRule::LocalizedDisplayName(a.rule).c_str(), CompiledWatchRule::LocalizedDisplayName(b.rule).c_str()); break;
+            case 2: cmp = _stricmp(a.TargetSummary().c_str(), b.TargetSummary().c_str()); break;
+            case 4: cmp = (a.activeMatchCount < b.activeMatchCount) ? -1 : (a.activeMatchCount > b.activeMatchCount ? 1 : 0); break;
+            case 5: cmp = (a.liveDownloadBps < b.liveDownloadBps) ? -1 : (a.liveDownloadBps > b.liveDownloadBps ? 1 : 0); break;
+            case 6: cmp = (a.liveUploadBps < b.liveUploadBps) ? -1 : (a.liveUploadBps > b.liveUploadBps ? 1 : 0); break;
+            case 7: cmp = (a.TotalBytes() < b.TotalBytes()) ? -1 : (a.TotalBytes() > b.TotalBytes() ? 1 : 0); break;
+            case 8: cmp = (a.sharePercent < b.sharePercent) ? -1 : (a.sharePercent > b.sharePercent ? 1 : 0); break;
+            case 9: cmp = (a.downloadBytes < b.downloadBytes) ? -1 : (a.downloadBytes > b.downloadBytes ? 1 : 0); break;
+            case 10: cmp = (a.uploadBytes < b.uploadBytes) ? -1 : (a.uploadBytes > b.uploadBytes ? 1 : 0); break;
+            default: break;
+        }
+        if (cmp == 0) cmp = _stricmp(a.rule.name.c_str(), b.rule.name.c_str());
+        return asc ? (cmp < 0) : (cmp > 0);
+    });
+}
+
+void WatchlistView::SyncRulesList(const std::string& explicitSelectId) {
+    if (!lvRules_) return;
+    std::vector<std::string> newKeys;
+    newKeys.reserve(rules_.size());
+    for (const auto& r : rules_) newKeys.push_back(r.rule.id);
+    VirtualListView::SyncCountAndSelection(lvRules_, static_cast<int>(rules_.size()), ruleKeys_, newKeys, suppressLvNotify_, explicitSelectId);
+    ruleKeys_ = std::move(newKeys);
+}
+
+void WatchlistView::FilterAndSortDetail() {
+    std::string kw = host_.state->watchDetailSearch;
+    const auto& s = host_.state->watchDetailSort;
+    int col = s.column < 0 ? 7 : s.column;
+    bool asc = s.ascending;
+
+    if (host_.state->watchDetailLiveMode) {
+        if (!kw.empty()) {
+            filteredLiveFlows_.erase(std::remove_if(filteredLiveFlows_.begin(), filteredLiveFlows_.end(), [&kw](const LiveConnectionRow& c) {
+                return !(ContainsIgnoreCase(c.process, kw) || ContainsIgnoreCase(c.host, kw) || ContainsIgnoreCase(c.destIp, kw)
+                    || ContainsIgnoreCase(std::to_string(c.destPort), kw) || ContainsIgnoreCase(c.rule, kw) || ContainsIgnoreCase(c.outbound, kw));
+            }), filteredLiveFlows_.end());
+        }
+        std::sort(filteredLiveFlows_.begin(), filteredLiveFlows_.end(), [col, asc](const LiveConnectionRow& a, const LiveConnectionRow& b) {
+            int cmp = 0;
+            switch (col) {
+                case 0: cmp = _stricmp(a.trafficType.c_str(), b.trafficType.c_str()); break;
+                case 1: cmp = _stricmp(a.process.c_str(), b.process.c_str()); break;
+                case 2: cmp = _stricmp(a.host.c_str(), b.host.c_str()); break;
+                case 3: cmp = _stricmp(a.EndpointDisplay().c_str(), b.EndpointDisplay().c_str()); break;
+                case 4: cmp = _stricmp(a.protocol.c_str(), b.protocol.c_str()); break;
+                case 5: cmp = _stricmp(a.rule.c_str(), b.rule.c_str()); break;
+                case 6: cmp = _stricmp(a.outbound.c_str(), b.outbound.c_str()); break;
+                case 7: cmp = (a.downloadRateBps < b.downloadRateBps) ? -1 : (a.downloadRateBps > b.downloadRateBps ? 1 : 0); break;
+                case 8: cmp = (a.uploadRateBps < b.uploadRateBps) ? -1 : (a.uploadRateBps > b.uploadRateBps ? 1 : 0); break;
+                case 9: cmp = (a.TotalBytes() < b.TotalBytes()) ? -1 : (a.TotalBytes() > b.TotalBytes() ? 1 : 0); break;
+                default: break;
+            }
+            if (cmp == 0) cmp = (a.TotalBytes() < b.TotalBytes()) ? -1 : (a.TotalBytes() > b.TotalBytes() ? 1 : 0);
+            return asc ? (cmp < 0) : (cmp > 0);
+        });
+    } else {
+        filteredHistoryFlows_.clear();
+        for (const auto& f : rawHistoryFlows_) {
+            if (!kw.empty()) {
+                bool hit = ContainsIgnoreCase(f.process, kw) || ContainsIgnoreCase(f.host, kw) || ContainsIgnoreCase(f.destIp, kw)
+                    || ContainsIgnoreCase(std::to_string(f.destPort), kw) || ContainsIgnoreCase(f.rule, kw) || ContainsIgnoreCase(f.outbound, kw);
+                if (!hit) continue;
+            }
+            filteredHistoryFlows_.push_back(f);
+        }
+        std::sort(filteredHistoryFlows_.begin(), filteredHistoryFlows_.end(), [col, asc](const DetailedFlowRow& a, const DetailedFlowRow& b) {
+            int cmp = 0;
+            switch (col) {
+                case 0: cmp = _stricmp(a.trafficType.c_str(), b.trafficType.c_str()); break;
+                case 1: cmp = _stricmp(a.process.c_str(), b.process.c_str()); break;
+                case 2: cmp = _stricmp(a.host.c_str(), b.host.c_str()); break;
+                case 3: cmp = _stricmp(a.EndpointText().c_str(), b.EndpointText().c_str()); break;
+                case 4: cmp = _stricmp(a.protocol.c_str(), b.protocol.c_str()); break;
+                case 5: cmp = _stricmp(a.rule.c_str(), b.rule.c_str()); break;
+                case 6: cmp = _stricmp(a.outbound.c_str(), b.outbound.c_str()); break;
+                case 7: cmp = (a.TotalBytes() < b.TotalBytes()) ? -1 : (a.TotalBytes() > b.TotalBytes() ? 1 : 0); break;
+                case 8: cmp = (a.downloadBytes < b.downloadBytes) ? -1 : (a.downloadBytes > b.downloadBytes ? 1 : 0); break;
+                case 9: cmp = (a.uploadBytes < b.uploadBytes) ? -1 : (a.uploadBytes > b.uploadBytes ? 1 : 0); break;
+                default: break;
+            }
+            if (cmp == 0) cmp = _stricmp(a.process.c_str(), b.process.c_str());
+            return asc ? (cmp < 0) : (cmp > 0);
+        });
+    }
+}
+
+void WatchlistView::SyncDetailList() {
+    if (!lvDetail_) return;
+    std::vector<std::string> newKeys;
+    if (host_.state->watchDetailLiveMode) {
+        newKeys.reserve(filteredLiveFlows_.size());
+        for (const auto& c : filteredLiveFlows_) newKeys.push_back(c.source + "|" + c.id + "|" + c.EndpointDisplay());
+    } else {
+        newKeys.reserve(filteredHistoryFlows_.size());
+        for (const auto& f : filteredHistoryFlows_) {
+            newKeys.push_back(f.trafficType + "|" + ToLowerAscii(f.process) + "|" + f.host + "|" + f.EndpointText() + "|" + f.outbound);
+        }
+    }
+    VirtualListView::SyncCountAndSelection(lvDetail_, static_cast<int>(newKeys.size()), detailKeys_, newKeys, suppressLvNotify_);
+    detailKeys_ = std::move(newKeys);
+}
+
+void WatchlistView::OpenNewRuleDialog(const WatchRule& prefill) {
+    WatchRule created;
+    if (!ShowWatchRuleDialog(host_.hInst, host_.hwnd, prefill, created)) return;
+    if (created.id.empty()) created.id = GenerateShortId();
+    auto cfg = host_.coordinator->GetConfig();
+    cfg.watchRules.push_back(created);
+    host_.coordinator->UpdateConfig(cfg);
+    host_.state->selectedWatchRuleId = created.id;
+    host_.onConfigUpdated();
+    RequestDbRefresh();
+}
+
+void WatchlistView::EditSelectedRule() {
+    const auto* sel = FindSelectedRule();
+    if (!sel) {
+        host_.onShowToast(Localization::TW("Watch.SelectFirst"), true);
+        return;
+    }
+    WatchRule updated;
+    if (!ShowWatchRuleDialog(host_.hInst, host_.hwnd, sel->rule, updated)) return;
+    auto cfg = host_.coordinator->GetConfig();
+    for (auto& r : cfg.watchRules) {
+        if (r.id == updated.id) {
+            r = updated;
+            break;
+        }
+    }
+    host_.coordinator->UpdateConfig(cfg);
+    host_.onConfigUpdated();
+    RequestDbRefresh();
+}
+
+void WatchlistView::ToggleRuleEnabled(const std::string& ruleId) {
+    auto cfg = host_.coordinator->GetConfig();
+    for (auto& r : cfg.watchRules) {
+        if (r.id == ruleId) {
+            r.enabled = !r.enabled;
+            break;
+        }
+    }
+    host_.coordinator->UpdateConfig(cfg);
+    host_.onConfigUpdated();
+    RequestDbRefresh();
+}
+
+void WatchlistView::CloneRule(const std::string& ruleId) {
+    auto cfg = host_.coordinator->GetConfig();
+    for (const auto& r : cfg.watchRules) {
+        if (r.id == ruleId) {
+            WatchRule copy = r;
+            copy.id = GenerateShortId();
+            copy.name = CompiledWatchRule::LocalizedDisplayName(r) + " (Copy)";
+            cfg.watchRules.push_back(copy);
+            host_.coordinator->UpdateConfig(cfg);
+            host_.state->selectedWatchRuleId = copy.id;
+            host_.onConfigUpdated();
+            RequestDbRefresh();
+            break;
+        }
+    }
+}
+
+void WatchlistView::DeleteSelectedRule() {
+    const auto* sel = FindSelectedRule();
+    if (!sel) {
+        host_.onShowToast(Localization::TW("Watch.SelectFirst"), true);
+        return;
+    }
+    std::wstring nameW = Utf8ToWide(CompiledWatchRule::LocalizedDisplayName(sel->rule));
+    std::wstring prompt = Localization::F1W("Watch.DeleteConfirm", nameW);
+    if (MessageBoxW(host_.hwnd, prompt.c_str(), Localization::TW("Common.Confirm").c_str(), MB_YESNO | MB_ICONQUESTION) != IDYES) {
+        return;
+    }
+    std::string delId = sel->rule.id;
+    auto cfg = host_.coordinator->GetConfig();
+    cfg.watchRules.erase(std::remove_if(cfg.watchRules.begin(), cfg.watchRules.end(), [&delId](const WatchRule& r) {
+        return r.id == delId;
+    }), cfg.watchRules.end());
+    host_.coordinator->UpdateConfig(cfg);
+    host_.state->selectedWatchRuleId.clear();
+    host_.onConfigUpdated();
+    RequestDbRefresh();
+}
+
+void WatchlistView::ResetDefaultPresets() {
+    if (MessageBoxW(host_.hwnd, Localization::TW("Watch.ResetConfirm").c_str(), Localization::TW("Common.Confirm").c_str(), MB_YESNO | MB_ICONQUESTION) != IDYES) {
+        return;
+    }
+    auto cfg = host_.coordinator->GetConfig();
+    auto presets = AppConfig::DefaultPresetWatchRules();
+    int added = 0;
+    for (const auto& p : presets) {
+        bool exists = false;
+        for (const auto& r : cfg.watchRules) {
+            if (r.id == p.id) { exists = true; break; }
+        }
+        if (!exists) {
+            cfg.watchRules.push_back(p);
+            ++added;
+        }
+    }
+    if (added > 0) {
+        host_.coordinator->UpdateConfig(cfg);
+        host_.onConfigUpdated();
+        RequestDbRefresh();
+    }
+}
+
+void WatchlistView::FocusSearch() {
+    if (visible_ && editDetailSearch_) {
+        SetFocus(editDetailSearch_);
+        SendMessageW(editDetailSearch_, EM_SETSEL, 0, -1);
+    }
+}
+
+bool WatchlistView::HandleEscape() {
+    if (!visible_ || host_.state->watchDetailSearch.empty()) return false;
+    host_.state->watchDetailSearch.clear();
+    suppressSearchChange_ = true;
+    if (editDetailSearch_) SetWindowTextW(editDetailSearch_, L"");
+    suppressSearchChange_ = false;
+    Layout(bounds_);
+    FilterAndSortDetail();
+    SyncDetailList();
+    InvalidateRect(host_.hwnd, &rcDetailCard_, FALSE);
+    return true;
+}
+
+bool WatchlistView::HandleDeleteKey() {
+    if (!visible_ || GetFocus() != lvRules_) return false;
+    DeleteSelectedRule();
+    return true;
+}
+
+void WatchlistView::Paint(HDC hdc, Gdiplus::Graphics& g) {
+    if (!visible_) return;
+    auto& res = *host_.res;
+    const auto& pal = ThemeManager::Colors();
+    const auto& acc = ThemeManager::Accent();
+    SetBkMode(hdc, TRANSPARENT);
+    int pad = res.S(14);
+    int hdrH = res.S(46);
+
+    // 规则卡片头部
+    DrawElevatedCard(g, rcRulesCard_, res.Sf(6.0f));
+    HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
+    SetTextColor(hdc, pal.textPrimary);
+    RECT rTitle = { rcRulesCard_.left + pad, rcRulesCard_.top, rcRulesCard_.right - res.S(360), rcRulesCard_.top + hdrH };
+    DrawTextW(hdc, Localization::TW("Watch.RulesTitle").c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // 明细卡片头部
+    DrawElevatedCard(g, rcDetailCard_, res.Sf(6.0f));
+    const auto* sel = FindSelectedRule();
+    std::wstring dTitle = sel
+        ? Localization::F1W("Watch.DetailSelected", Utf8ToWide(CompiledWatchRule::LocalizedDisplayName(sel->rule)))
+        : Localization::TW("Watch.DetailEmpty");
+    RECT dRect = { rcDetailCard_.left + pad, rcDetailCard_.top, rcModeHist_.left - res.S(10), rcDetailCard_.top + hdrH };
+    DrawTextW(hdc, dTitle.c_str(), -1, &dRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // 历史明细 / 实时活跃 分段槽
+    RECT mTrack = { rcModeHist_.left - res.S(2), rcModeHist_.top - res.S(2), rcModeLive_.right + res.S(2), rcModeLive_.bottom + res.S(2) };
+    DrawRoundRectAA(g, mTrack, res.Sf(5.0f), ToGpColor(pal.bgDockTrack), ToGpColor(pal.borderSubtle), 1.0f);
+    auto drawMode = [&](const RECT& r, const std::wstring& txt, bool active, bool hov) {
+        if (active) {
+            DrawRoundRectAA(g, r, res.Sf(4.0f), ToGpColor(pal.bgSurface), ToGpColor(pal.borderSubtle), 1.0f);
+        } else if (hov) {
+            DrawRoundRectAA(g, r, res.Sf(4.0f), ToGpColor(pal.bgHover), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+        }
+        SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
+        SetTextColor(hdc, active ? acc.base : pal.textSecondary);
+        RECT tr = r;
+        DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    };
+    drawMode(rcModeHist_, Localization::TW("Watch.DetailHistory"), !host_.state->watchDetailLiveMode, hoveredDetailMode_ == 0);
+    drawMode(rcModeLive_, Localization::TW("Watch.DetailLive"), host_.state->watchDetailLiveMode, hoveredDetailMode_ == 1);
+
+    // 明细搜索框
+    DrawModernInputBoxAA(g, rcDetailSearchBox_, GetFocus() == editDetailSearch_, false, res.dpi);
+    DrawVectorIcon(g, VectorIconId::Search,
+        static_cast<float>(rcDetailSearchBox_.left + res.S(7)),
+        static_cast<float>(rcDetailSearchBox_.top + (rcDetailSearchBox_.bottom - rcDetailSearchBox_.top - res.S(13)) / 2),
+        res.Sf(13.0f), pal.textMuted, 1.5f);
+    if (!host_.state->watchDetailSearch.empty()) {
+        if (hoveredSearchClear_) {
+            DrawRoundRectAA(g, rcDetailSearchClear_, res.Sf(4.0f), ToGpColor(pal.bgHover), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+        }
+        DrawVectorIcon(g, VectorIconId::Close,
+            static_cast<float>(rcDetailSearchClear_.left + res.S(4)),
+            static_cast<float>(rcDetailSearchClear_.top + res.S(4)),
+            res.Sf(10.0f), hoveredSearchClear_ ? pal.textPrimary : pal.textMuted, 1.5f);
+    }
+
+    SelectObject(hdc, oldF);
+}
+
+bool WatchlistView::HandleCommand(WORD id, WORD code, HWND) {
+    if (id == kIdDetailSearch && code == EN_CHANGE && !suppressSearchChange_) {
+        wchar_t buf[256]{};
+        GetWindowTextW(editDetailSearch_, buf, 256);
+        std::string next = TrimAscii(WideToUtf8(buf));
+        if (next != host_.state->watchDetailSearch) {
+            bool wasEmpty = host_.state->watchDetailSearch.empty();
+            host_.state->watchDetailSearch = next;
+            if (wasEmpty != next.empty()) {
+                Layout(bounds_);
+                InvalidateRect(host_.hwnd, &rcDetailSearchBox_, FALSE);
+            }
+            if (host_.state->watchDetailLiveMode) RefreshLive();
+            else {
+                FilterAndSortDetail();
+                SyncDetailList();
+            }
+        }
+        return true;
+    }
+    if (code == BN_CLICKED) {
+        if (id == kIdBtnAdd) {
+            WatchRule empty;
+            empty.protocol = "ALL";
+            empty.enabled = true;
+            OpenNewRuleDialog(empty);
+            return true;
+        }
+        if (id == kIdBtnEdit) { EditSelectedRule(); return true; }
+        if (id == kIdBtnDelete) { DeleteSelectedRule(); return true; }
+        if (id == kIdBtnResetPresets) { ResetDefaultPresets(); return true; }
+    }
+    return false;
+}
+
+bool WatchlistView::HandleDrawItem(const DRAWITEMSTRUCT* dis) {
+    if (!dis) return false;
+    const auto& pal = ThemeManager::Colors();
+    if (dis->CtlID == kIdBtnAdd) {
+        DrawModernButtonGdiPlus(dis, ModernButtonKind::Primary, VectorIconId::Plus, host_.res->fontSmall, pal.bgSurface, host_.res->dpi);
+        return true;
+    }
+    if (dis->CtlID == kIdBtnEdit) {
+        DrawModernButtonGdiPlus(dis, ModernButtonKind::Secondary, VectorIconId::Edit, host_.res->fontSmall, pal.bgSurface, host_.res->dpi);
+        return true;
+    }
+    if (dis->CtlID == kIdBtnDelete) {
+        DrawModernButtonGdiPlus(dis, ModernButtonKind::Danger, VectorIconId::Trash, host_.res->fontSmall, pal.bgSurface, host_.res->dpi);
+        return true;
+    }
+    if (dis->CtlID == kIdBtnResetPresets) {
+        DrawModernButtonGdiPlus(dis, ModernButtonKind::Ghost, VectorIconId::Reset, host_.res->fontSmall, pal.bgSurface, host_.res->dpi);
+        return true;
+    }
+    return false;
+}
+
+bool WatchlistView::HandleCtlColorEdit(HDC hdc, HWND ctl, HBRUSH& outBrush) {
+    if (ctl != editDetailSearch_) return false;
+    const auto& pal = ThemeManager::Colors();
+    SetTextColor(hdc, pal.textPrimary);
+    SetBkColor(hdc, pal.bgSurface);
+    outBrush = host_.res->brSurface;
+    return true;
+}
+
+void WatchlistView::ShowRuleContextMenu(int rowIdx, POINT screenPt) {
+    if (rowIdx < 0 || rowIdx >= static_cast<int>(rules_.size())) return;
+    std::string ruleId = rules_[rowIdx].rule.id;
+    host_.state->selectedWatchRuleId = ruleId;
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 1, Localization::TW("Ctx.WatchEdit").c_str());
+    AppendMenuW(menu, MF_STRING, 2, Localization::TW("Ctx.WatchToggle").c_str());
+    AppendMenuW(menu, MF_STRING, 3, Localization::TW("Ctx.WatchClone").c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 4, Localization::TW("Ctx.WatchDelete").c_str());
+
+    UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, screenPt.x, screenPt.y, 0, host_.hwnd, nullptr);
+    DestroyMenu(menu);
+    if (cmd == 1) EditSelectedRule();
+    else if (cmd == 2) ToggleRuleEnabled(ruleId);
+    else if (cmd == 3) CloneRule(ruleId);
+    else if (cmd == 4) DeleteSelectedRule();
+}
+
+RowActionTarget WatchlistView::BuildDetailRowTarget(int rowIdx) const {
+    RowActionTarget t;
+    if (host_.state->watchDetailLiveMode) {
+        if (rowIdx < 0 || rowIdx >= static_cast<int>(filteredLiveFlows_.size())) return t;
+        const auto& c = filteredLiveFlows_[rowIdx];
+        t.connectionId = c.id;
+        t.isProxyLive = EqualsIgnoreCase(c.source, "proxy") && !c.id.empty();
+        t.preferredDimension = c.host.empty() ? "dest_ip" : "host";
+        t.primaryName = c.TargetDisplay();
+        t.process = c.process;
+        t.host = c.host;
+        t.destIp = c.destIp;
+        t.destPort = c.destPort;
+        t.protocol = c.protocol;
+        t.rule = c.rule;
+        t.outbound = c.outbound;
+    } else {
+        if (rowIdx < 0 || rowIdx >= static_cast<int>(filteredHistoryFlows_.size())) return t;
+        const auto& f = filteredHistoryFlows_[rowIdx];
+        t.preferredDimension = f.host.empty() ? "dest_ip" : "host";
+        t.primaryName = f.host.empty() ? f.EndpointText() : f.host;
+        t.process = f.process;
+        t.host = f.host;
+        t.destIp = f.destIp;
+        t.destPort = f.destPort;
+        t.protocol = f.protocol;
+        t.rule = f.rule;
+        t.outbound = f.outbound;
+    }
+    return t;
+}
+
+bool WatchlistView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
+    if (!hdr) return false;
+
+    if (hdr->hwndFrom == lvRules_) {
+        if (hdr->code == LVN_GETDISPINFOW) {
+            auto* di = reinterpret_cast<const NMLVDISPINFOW*>(hdr);
+            int idx = di->item.iItem;
+            if (idx >= 0 && idx < static_cast<int>(rules_.size()) && (di->item.mask & LVIF_TEXT)) {
+                const auto& r = rules_[idx];
+                switch (di->item.iSubItem) {
+                    case 0: dispBuf_.clear(); break;
+                    case 1: dispBuf_ = Utf8ToWide(CompiledWatchRule::LocalizedDisplayName(r.rule)); break;
+                    case 2: dispBuf_ = Utf8ToWide(r.TargetSummary()); break;
+                    case 3: dispBuf_ = FormatAlertSpec(r.rule); break;
+                    case 4: dispBuf_ = std::to_wstring(r.activeMatchCount); break;
+                    case 5: dispBuf_ = r.liveDownloadBps > 0 ? FormatRateW(r.liveDownloadBps) : L"-"; break;
+                    case 6: dispBuf_ = r.liveUploadBps > 0 ? FormatRateW(r.liveUploadBps) : L"-"; break;
+                    case 7: dispBuf_ = FormatBytesW(r.TotalBytes()); break;
+                    case 8: dispBuf_ = FormatSharePercentW(r.sharePercent); break;
+                    case 9: dispBuf_ = FormatBytesW(r.downloadBytes); break;
+                    case 10: dispBuf_ = FormatBytesW(r.uploadBytes); break;
+                    default: dispBuf_.clear(); break;
+                }
+                wcsncpy_s(di->item.pszText, di->item.cchTextMax, dispBuf_.c_str(), _TRUNCATE);
+            }
+            outResult = 0;
+            return true;
+        }
+        if (hdr->code == LVN_ITEMCHANGED && !suppressLvNotify_) {
+            auto* nm = reinterpret_cast<const NMLISTVIEW*>(hdr);
+            if ((nm->uNewState & LVIS_SELECTED) && nm->iItem >= 0 && nm->iItem < static_cast<int>(rules_.size())) {
+                if (host_.state->selectedWatchRuleId != rules_[nm->iItem].rule.id) {
+                    host_.state->selectedWatchRuleId = rules_[nm->iItem].rule.id;
+                    RequestDetailRefresh();
+                }
+            }
+            outResult = 0;
+            return true;
+        }
+        if (hdr->code == LVN_COLUMNCLICK) {
+            auto* lv = reinterpret_cast<const NMLISTVIEW*>(hdr);
+            auto& s = host_.state->watchSort;
+            if (s.column == lv->iSubItem) s.ascending = !s.ascending;
+            else {
+                s.column = lv->iSubItem;
+                s.ascending = (lv->iSubItem == 1 || lv->iSubItem == 2);
+            }
+            VirtualListView::UpdateSortArrows(lvRules_, s);
+            SortRules();
+            SyncRulesList(host_.state->selectedWatchRuleId);
+            outResult = 0;
+            return true;
+        }
+        if (hdr->code == NM_CLICK) {
+            auto* nm = reinterpret_cast<const NMITEMACTIVATE*>(hdr);
+            if (nm->iSubItem == 0 && nm->iItem >= 0 && nm->iItem < static_cast<int>(rules_.size())) {
+                ToggleRuleEnabled(rules_[nm->iItem].rule.id);
+            }
+            outResult = 0;
+            return true;
+        }
+        if (hdr->code == NM_DBLCLK) {
+            int sel = ListView_GetNextItem(lvRules_, -1, LVNI_SELECTED);
+            if (sel >= 0 && sel < static_cast<int>(rules_.size())) {
+                host_.state->selectedWatchRuleId = rules_[sel].rule.id;
+                EditSelectedRule();
+            }
+            outResult = 0;
+            return true;
+        }
+        if (hdr->code == NM_RCLICK) {
+            int sel = ListView_GetNextItem(lvRules_, -1, LVNI_SELECTED);
+            if (sel >= 0) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ShowRuleContextMenu(sel, pt);
+            }
+            outResult = 0;
+            return true;
+        }
+        if (hdr->code == NM_CUSTOMDRAW) {
+            outResult = OnRulesCustomDraw(reinterpret_cast<NMLVCUSTOMDRAW*>(const_cast<NMHDR*>(hdr)));
+            return true;
+        }
+    }
+
+    if (hdr->hwndFrom == lvDetail_) {
+        if (hdr->code == LVN_GETDISPINFOW) {
+            auto* di = reinterpret_cast<const NMLVDISPINFOW*>(hdr);
+            int idx = di->item.iItem;
+            if (di->item.mask & LVIF_TEXT) {
+                if (host_.state->watchDetailLiveMode) {
+                    if (idx >= 0 && idx < static_cast<int>(filteredLiveFlows_.size())) {
+                        const auto& c = filteredLiveFlows_[idx];
+                        switch (di->item.iSubItem) {
+                            case 0: dispBuf_ = Utf8ToWide(c.trafficType); break;
+                            case 1: dispBuf_ = Utf8ToWide(c.process); break;
+                            case 2: dispBuf_ = Utf8ToWide(c.host.empty() ? "-" : c.host); break;
+                            case 3: dispBuf_ = Utf8ToWide(c.EndpointDisplay()); break;
+                            case 4: dispBuf_ = Utf8ToWide(c.protocol); break;
+                            case 5: dispBuf_ = Utf8ToWide(c.rule.empty() ? "-" : c.rule); break;
+                            case 6: dispBuf_ = Utf8ToWide(c.outbound); break;
+                            case 7: dispBuf_ = c.downloadRateBps > 0 ? FormatRateW(c.downloadRateBps) : L"-"; break;
+                            case 8: dispBuf_ = c.uploadRateBps > 0 ? FormatRateW(c.uploadRateBps) : L"-"; break;
+                            case 9: dispBuf_ = FormatBytesW(c.TotalBytes()); break;
+                            default: dispBuf_.clear(); break;
+                        }
+                        wcsncpy_s(di->item.pszText, di->item.cchTextMax, dispBuf_.c_str(), _TRUNCATE);
+                    }
+                } else if (idx >= 0 && idx < static_cast<int>(filteredHistoryFlows_.size())) {
+                    const auto& f = filteredHistoryFlows_[idx];
+                    switch (di->item.iSubItem) {
+                        case 0: dispBuf_ = Utf8ToWide(f.trafficType); break;
+                        case 1: dispBuf_ = Utf8ToWide(f.process); break;
+                        case 2: dispBuf_ = Utf8ToWide(f.host.empty() ? "-" : f.host); break;
+                        case 3: dispBuf_ = Utf8ToWide(f.EndpointText()); break;
+                        case 4: dispBuf_ = Utf8ToWide(f.protocol); break;
+                        case 5: dispBuf_ = Utf8ToWide(f.rule.empty() ? "-" : f.rule); break;
+                        case 6: dispBuf_ = Utf8ToWide(f.outbound); break;
+                        case 7: dispBuf_ = FormatBytesW(f.TotalBytes()); break;
+                        case 8: dispBuf_ = FormatBytesW(f.downloadBytes); break;
+                        case 9: dispBuf_ = FormatBytesW(f.uploadBytes); break;
+                        default: dispBuf_.clear(); break;
+                    }
+                    wcsncpy_s(di->item.pszText, di->item.cchTextMax, dispBuf_.c_str(), _TRUNCATE);
+                }
+            }
+            outResult = 0;
+            return true;
+        }
+        if (hdr->code == LVN_COLUMNCLICK) {
+            auto* lv = reinterpret_cast<const NMLISTVIEW*>(hdr);
+            auto& s = host_.state->watchDetailSort;
+            if (s.column == lv->iSubItem) s.ascending = !s.ascending;
+            else {
+                s.column = lv->iSubItem;
+                s.ascending = (lv->iSubItem <= 6);
+            }
+            VirtualListView::UpdateSortArrows(lvDetail_, s);
+            FilterAndSortDetail();
+            SyncDetailList();
+            outResult = 0;
+            return true;
+        }
+        if (hdr->code == NM_RCLICK) {
+            int sel = ListView_GetNextItem(lvDetail_, -1, LVNI_SELECTED);
+            if (sel >= 0) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                host_.onShowRowContextMenu(BuildDetailRowTarget(sel), pt);
+            }
+            outResult = 0;
+            return true;
+        }
+        if (hdr->code == NM_CUSTOMDRAW) {
+            outResult = OnDetailCustomDraw(reinterpret_cast<NMLVCUSTOMDRAW*>(const_cast<NMHDR*>(hdr)));
+            return true;
+        }
+    }
+
+    return false;
+}
+
+LRESULT WatchlistView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
+    const auto& pal = ThemeManager::Colors();
+    switch (cd->nmcd.dwDrawStage) {
+        case CDDS_PREPAINT:
+            return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+        case CDDS_POSTPAINT:
+            VirtualListView::FillEmptyAreaPostPaint(lvRules_, cd);
+            return CDRF_DODEFAULT;
+        case CDDS_ITEMPREPAINT:
+            return CDRF_NOTIFYSUBITEMDRAW;
+        case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
+            int idx = static_cast<int>(cd->nmcd.dwItemSpec);
+            if (idx < 0 || idx >= static_cast<int>(rules_.size())) return CDRF_DODEFAULT;
+            const auto& r = rules_[idx];
+            bool selected = (ListView_GetItemState(lvRules_, idx, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+            bool alerting = r.quotaAlertActive || r.rateAlertActive;
+            COLORREF bg = selected ? pal.bgRowSelected : ((idx % 2 == 1) ? pal.bgRowAlt : pal.bgSurface);
+            RECT cellRc{};
+            VirtualListView::GetSubItemRectFixed(lvRules_, idx, cd->iSubItem, cellRc);
+
+            if (cd->iSubItem == 0) {
+                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
+                Gdiplus::Graphics g(cd->nmcd.hdc);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                float sz = host_.res->Sf(15.0f);
+                float cx = cellRc.left + (cellRc.right - cellRc.left - sz) * 0.5f;
+                float cy = cellRc.top + (cellRc.bottom - cellRc.top - sz) * 0.5f;
+                DrawFluentCheckboxAA(g, cx, cy, sz, r.rule.enabled);
+                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                return CDRF_SKIPDEFAULT;
+            }
+            COLORREF fg = pal.textBody;
+            if (!r.rule.enabled) fg = pal.textMuted;
+            else if (alerting && cd->iSubItem == 3) fg = pal.dangerFg;
+            else if (cd->iSubItem == 1) fg = pal.textPrimary;
+            else if (cd->iSubItem == 5 && r.liveDownloadBps > 0) fg = pal.seriesProxy;
+            else if (cd->iSubItem == 6 && r.liveUploadBps > 0) fg = pal.seriesDirect;
+            VirtualListView::ApplySubItemColors(cd, bg, fg);
+            return CDRF_NEWFONT;
+        }
+        default:
+            return CDRF_DODEFAULT;
+    }
+}
+
+LRESULT WatchlistView::OnDetailCustomDraw(NMLVCUSTOMDRAW* cd) {
+    const auto& pal = ThemeManager::Colors();
+    switch (cd->nmcd.dwDrawStage) {
+        case CDDS_PREPAINT:
+            return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+        case CDDS_POSTPAINT:
+            VirtualListView::FillEmptyAreaPostPaint(lvDetail_, cd);
+            return CDRF_DODEFAULT;
+        case CDDS_ITEMPREPAINT:
+            return CDRF_NOTIFYSUBITEMDRAW;
+        case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
+            int idx = static_cast<int>(cd->nmcd.dwItemSpec);
+            bool selected = (ListView_GetItemState(lvDetail_, idx, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+            COLORREF bg = selected ? pal.bgRowSelected : ((idx % 2 == 1) ? pal.bgRowAlt : pal.bgSurface);
+            RECT cellRc{};
+            VirtualListView::GetSubItemRectFixed(lvDetail_, idx, cd->iSubItem, cellRc);
+
+            std::string type;
+            std::string proc;
+            int64_t downR = 0, upR = 0;
+            if (host_.state->watchDetailLiveMode) {
+                if (idx < 0 || idx >= static_cast<int>(filteredLiveFlows_.size())) return CDRF_DODEFAULT;
+                type = filteredLiveFlows_[idx].trafficType;
+                proc = filteredLiveFlows_[idx].process;
+                downR = filteredLiveFlows_[idx].downloadRateBps;
+                upR = filteredLiveFlows_[idx].uploadRateBps;
+            } else {
+                if (idx < 0 || idx >= static_cast<int>(filteredHistoryFlows_.size())) return CDRF_DODEFAULT;
+                type = filteredHistoryFlows_[idx].trafficType;
+                proc = filteredHistoryFlows_[idx].process;
+            }
+
+            if (cd->iSubItem == 0) {
+                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
+                DrawTrafficPillAA(cd->nmcd.hdc, cellRc, type, host_.res->fontBadge, host_.res->dpi);
+                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                return CDRF_SKIPDEFAULT;
+            }
+            if (cd->iSubItem == 1) {
+                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
+                HICON ico = host_.iconService->LookupOrQueue(proc);
+                DrawProcessCellWithIconAA(cd->nmcd.hdc, cellRc, ico, Utf8ToWide(proc), host_.res->fontMedium, host_.res->dpi, false, false, false);
+                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                return CDRF_SKIPDEFAULT;
+            }
+            COLORREF fg = pal.textBody;
+            if (host_.state->watchDetailLiveMode && cd->iSubItem == 7 && downR > 0) fg = pal.seriesProxy;
+            else if (host_.state->watchDetailLiveMode && cd->iSubItem == 8 && upR > 0) fg = pal.seriesDirect;
+            VirtualListView::ApplySubItemColors(cd, bg, fg);
+            return CDRF_NEWFONT;
+        }
+        default:
+            return CDRF_DODEFAULT;
+    }
+}
+
+bool WatchlistView::HandleMouseMove(POINT pt) {
+    if (!visible_) return false;
+    bool changed = false;
+    int nm = -1;
+    if (PtIn(rcModeHist_, pt)) nm = 0;
+    else if (PtIn(rcModeLive_, pt)) nm = 1;
+    if (nm != hoveredDetailMode_) { hoveredDetailMode_ = nm; changed = true; }
+
+    bool nc = !host_.state->watchDetailSearch.empty() && PtIn(rcDetailSearchClear_, pt);
+    if (nc != hoveredSearchClear_) { hoveredSearchClear_ = nc; changed = true; }
+
+    if (changed) InvalidateRect(host_.hwnd, &rcDetailCard_, FALSE);
+    return changed;
+}
+
+void WatchlistView::HandleMouseLeave() {
+    bool dirty = (hoveredDetailMode_ != -1 || hoveredSearchClear_);
+    hoveredDetailMode_ = -1;
+    hoveredSearchClear_ = false;
+    if (dirty && visible_) InvalidateRect(host_.hwnd, &rcDetailCard_, FALSE);
+}
+
+bool WatchlistView::HandleLButtonDown(POINT pt) {
+    if (!visible_) return false;
+    if (PtIn(rcModeHist_, pt)) {
+        if (host_.state->watchDetailLiveMode) {
+            host_.state->watchDetailLiveMode = false;
+            RequestDetailRefresh();
+        }
+        return true;
+    }
+    if (PtIn(rcModeLive_, pt)) {
+        if (!host_.state->watchDetailLiveMode) {
+            host_.state->watchDetailLiveMode = true;
+            RequestDetailRefresh();
+        }
+        return true;
+    }
+    if (!host_.state->watchDetailSearch.empty() && PtIn(rcDetailSearchClear_, pt)) {
+        host_.state->watchDetailSearch.clear();
+        suppressSearchChange_ = true;
+        if (editDetailSearch_) SetWindowTextW(editDetailSearch_, L"");
+        suppressSearchChange_ = false;
+        Layout(bounds_);
+        if (host_.state->watchDetailLiveMode) RefreshLive();
+        else {
+            FilterAndSortDetail();
+            SyncDetailList();
+        }
+        InvalidateRect(host_.hwnd, &rcDetailCard_, FALSE);
+        return true;
+    }
+    return false;
+}
+
+bool WatchlistView::HandleSetCursor(POINT clientPt) {
+    if (!visible_) return false;
+    if (PtIn(rcModeHist_, clientPt) || PtIn(rcModeLive_, clientPt)) {
+        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        return true;
+    }
+    if (!host_.state->watchDetailSearch.empty() && PtIn(rcDetailSearchClear_, clientPt)) {
+        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        return true;
+    }
+    return false;
+}
+
+} // namespace tl

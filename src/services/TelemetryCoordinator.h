@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../common/Types.h"
+#include "../probes/DualDeduplicator.h"
 #include "../probes/EtwNetworkProbe.h"
 #include "../probes/ProxyApiProbe.h"
 #include "../storage/ConfigStore.h"
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -27,21 +29,33 @@ struct RateSample {
     int64_t directUpBps = 0;
     int64_t systemDownBps = 0;
     int64_t systemUpBps = 0;
+    int64_t rejectDownBps = 0;
+    int64_t rejectUpBps = 0;
 };
 
 struct LiveSummary {
     bool proxyEnabled = false;
     bool proxyConnected = false;
     std::string proxyStatus;
+    ProbeHealth proxyHealth;
     bool etwEnabled = false;
     bool etwConnected = false;
     std::string etwStatus;
+    ProbeHealth etwHealth;
+    int activeConnections = 0;
     int64_t liveDownloadBps = 0;
     int64_t liveUploadBps = 0;
+    int64_t rawEtwDownBps = 0;
+    int64_t rawEtwUpBps = 0;
+    int64_t totalExcludedEtwBytes = 0;
+    int64_t lastFlushDurationMs = 0;
+    int flushFailureCount = 0;
 };
 
 class TelemetryCoordinator {
 public:
+    using AlertCallback = std::function<void(const std::string& title, const std::string& body)>;
+
     TelemetryCoordinator(ConfigStore& configStore, TrafficDatabase& database);
     ~TelemetryCoordinator();
 
@@ -50,17 +64,61 @@ public:
 
     void SetUiActive(bool active);
     bool IsUiActive() const { return uiActive_.load(); }
+    void SetAlertCallback(AlertCallback cb);
 
     AppConfig GetConfig() const;
     void UpdateConfig(const AppConfig& updated);
+    void ReconnectProbes();
 
     TrafficDatabase& Database() { return database_; }
     ConfigStore& Store() { return configStore_; }
+    DualDeduplicator& Deduplicator() { return deduplicator_; }
 
     LiveSummary GetLiveSummary(const std::string& scope = "ALL") const;
     std::vector<RateSample> GetRateHistory(const std::string& scope = "ALL") const;
     std::vector<LiveConnectionRow> GetLiveConnections() const;
 
+    // 统一查询层（自动合并内存中未刷盘 pending_ 增量，确保零延迟一致性）
+    OverviewStats QueryOverviewMerged(
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch = std::nullopt) const;
+
+    std::vector<HourlyTrendPoint> QueryTimeSeriesMerged(
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope,
+        const DrillFilter& drill = {},
+        bool hourlyGranularity = true) const;
+
+    std::vector<AggregateRow> QueryTopByDimensionMerged(
+        const std::string& dimension,
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope,
+        const std::string& searchKeyword,
+        const DrillFilter& drill = {},
+        int limit = 100) const;
+
+    std::vector<ProcessTreeNode> QueryProcessTreeMerged(
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope,
+        const std::string& searchKeyword = {},
+        const DrillFilter& drill = {},
+        int limit = 50) const;
+
+    std::vector<WatchStatRow> ComputeWatchStatsEpoch(
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope) const;
+
+    std::vector<DetailedFlowRow> GetWatchMatchedFlowsEpoch(
+        const WatchRule& rule,
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope) const;
+
+    // 兼容旧字符串桶接口
     std::vector<WatchStatRow> ComputeWatchStats(
         const std::optional<std::string>& startBucket,
         const std::string& scope,
@@ -72,11 +130,20 @@ public:
         const std::string& scope,
         const std::optional<std::string>& endBucket = std::nullopt) const;
 
+    // 主动代理控制与诊断汇总
+    std::vector<std::string> FetchProxyGroups() const;
+    std::pair<bool, std::string> CloseProxyConnection(const std::string& connId) const;
+    int CloseProxyConnectionsByProcess(const std::string& processName) const;
+    std::string BuildDiagnosticsSummary() const;
+
     void FlushNow();
+    void EmergencyFlushOnShutdown();
+    void OnPowerEvent(bool resuming);
 
 private:
     ConfigStore& configStore_;
     TrafficDatabase& database_;
+    DualDeduplicator deduplicator_;
 
     mutable std::mutex configMutex_;
     AppConfig config_;
@@ -93,17 +160,40 @@ private:
     mutable std::mutex snapMutex_;
     std::unordered_map<std::string, ProbeSnapshot> latestSnapshots_;
     std::deque<RateSample> rateHistory_;
+    int64_t totalExcludedEtwBytes_ = 0;
+
+    mutable std::mutex alertMutex_;
+    AlertCallback alertCallback_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> alertCooldown_;
+
+    std::atomic<int64_t> lastFlushDurationMs_{ 0 };
+    std::atomic<int> flushFailureCount_{ 0 };
 
     std::thread flushThread_;
+    std::thread synthThread_;
     std::mutex flushSleepMutex_;
     std::condition_variable flushSleepCv_;
+    std::mutex synthSleepMutex_;
+    std::condition_variable synthSleepCv_;
     std::atomic<bool> autoPruneRequested_{ false };
     std::chrono::steady_clock::time_point lastAutoPrune_{};
 
+    void ApplyDeduplicatorConfig(const AppConfig& cfg);
     void ApplyProbeMode(bool restartProxy = true, bool restartEtw = true);
     void OnSnapshotAvailable(ProbeSnapshot snap);
+    void SynthClockLoop();
+    void EvaluateLiveAlerts();
     void FlushLoop();
     void RunAutoPruneIfNeeded(bool force);
+
+    std::unordered_map<TrafficBucketKey, BytePair, TrafficBucketKeyHash> SnapshotPending() const;
+    static bool MatchesBucketFilter(
+        const TrafficBucketKey& k,
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope,
+        const std::string& keyword,
+        const DrillFilter& drill);
 };
 
 } // namespace tl

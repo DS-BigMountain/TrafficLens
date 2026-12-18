@@ -18,12 +18,14 @@ enum class RuleMatchKind : int {
     DomainExact = 1,
     DomainKeyword = 2,
     ProcessName = 3,
-    IpCidr = 4,
-    DestPort = 5
+    ProcessPath = 4,
+    IpCidr = 5,
+    DestPort = 6
 };
 
 struct RuleCandidateContext {
     std::string process;
+    std::string processPath;
     std::string host;
     std::string destIp;
     int destPort = 0;
@@ -32,6 +34,8 @@ struct RuleCandidateContext {
 class ProxyRuleGenerator {
 public:
     static std::vector<std::string> GetPresetTargets(ProxyKernelType kernel);
+    static std::string ExtractRootDomain(const std::string& host);
+    static std::string GeneralizeIpToSubnet(const std::string& ip);
     static std::string NormalizeValue(RuleMatchKind kind, const std::string& raw);
     static std::pair<RuleMatchKind, std::string> InferDefaultRule(
         const RuleCandidateContext& ctx,
