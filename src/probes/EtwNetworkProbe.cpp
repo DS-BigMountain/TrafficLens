@@ -1,5 +1,6 @@
 #include "EtwNetworkProbe.h"
 #include "../core/Logger.h"
+#include "../services/LanDeviceService.h"
 #include "../services/Localization.h"
 #include "../services/ProcessPathService.h"
 #include <winsock2.h>
@@ -251,6 +252,7 @@ void WINAPI EtwNetworkProbe::StaticEventCallback(void* rawRec) {
         ev.size = p->size;
         std::memcpy(ev.destIp.data(), &p->daddr, 4);
         ev.destPort = ntohs(p->dport);
+        ev.localPort = ntohs(p->sport);
         ev.flags = static_cast<uint8_t>((isUdp << 1) | ((op == 10) ? 4 : 0));
         self->PushRawEvent(ev);
     } else if (op == 26 || op == 27) {
@@ -262,6 +264,7 @@ void WINAPI EtwNetworkProbe::StaticEventCallback(void* rawRec) {
         ev.size = p->size;
         std::memcpy(ev.destIp.data(), p->daddr, 16);
         ev.destPort = ntohs(p->dport);
+        ev.localPort = ntohs(p->sport);
         ev.flags = static_cast<uint8_t>(1u | (isUdp << 1) | ((op == 26) ? 4 : 0));
         self->PushRawEvent(ev);
     }
@@ -429,6 +432,9 @@ void EtwNetworkProbe::EmitLoop() {
             k.pid = ev.pid;
             k.destIp = ev.destIp;
             k.destPort = ev.destPort;
+            // 仅当本机端口像服务/代理监听端（非临时高位端口，或明显小于对端临时端口）时保留以识别局域网入站
+            bool looksInboundPort = (ev.localPort > 0 && ev.localPort < 49152 && (ev.destPort >= 49152 || ev.localPort <= 10000));
+            k.localPort = looksInboundPort ? ev.localPort : 0;
             k.isIpv6 = ev.flags & 1u;
             k.isUdp = (ev.flags >> 1) & 1u;
             bool isSend = (ev.flags & 4u) != 0;
@@ -477,11 +483,19 @@ void EtwNetworkProbe::EmitLoop() {
                 continue;
             }
 
-            std::string ipText = FormatBinaryIp(k.destIp, k.isIpv6 != 0);
+            std::string ipText = LanDeviceService::NormalizeIp(FormatBinaryIp(k.destIp, k.isIpv6 != 0));
             if (ipText.empty()) continue;
 
             totalUp += val.up;
             totalDown += val.down;
+
+            bool isPrivatePeer = DualDeduplicator::IsPrivateOrMulticastIp(k.destIp, k.isIpv6 != 0);
+            ClientKind peerKind = isPrivatePeer ? LanDeviceService::ClassifyClient(ipText) : ClientKind::Local;
+            bool isRemoteClientInbound = (peerKind == ClientKind::Hotspot) ||
+                (peerKind == ClientKind::Lan && k.localPort > 0);
+            std::string srcIpStr = isRemoteClientInbound ? ipText : "127.0.0.1";
+            int inPort = isRemoteClientInbound ? static_cast<int>(k.localPort) : 0;
+            int cKindInt = isRemoteClientInbound ? static_cast<int>(peerKind) : 0;
 
             const char* protoStr = k.isUdp ? "UDP" : "TCP";
             TrafficDelta td;
@@ -496,6 +510,9 @@ void EtwNetworkProbe::EmitLoop() {
             td.protocol = protoStr;
             td.rule = "ETW-Kernel";
             td.outbound = "SYSTEM";
+            td.sourceIp = srcIpStr;
+            td.inboundPort = inPort;
+            td.inboundType = "ETW";
             td.uploadBytes = val.up;
             td.downloadBytes = val.down;
             snap.deltas.push_back(std::move(td));
@@ -513,6 +530,10 @@ void EtwNetworkProbe::EmitLoop() {
             lr.host = ipText;
             lr.destIp = std::move(ipText);
             lr.destPort = static_cast<int>(k.destPort);
+            lr.sourceIp = std::move(srcIpStr);
+            lr.inboundPort = inPort;
+            lr.inboundType = "ETW";
+            lr.clientKind = cKindInt;
             lr.protocol = protoStr;
             lr.rule = "ETW-Kernel";
             lr.outbound = "SYSTEM";

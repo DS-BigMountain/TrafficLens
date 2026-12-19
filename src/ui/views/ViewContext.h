@@ -45,9 +45,9 @@ struct UiSessionState {
 
     // Live Traffic 状态
     bool livePaused = false;
-    int liveFilterMode = 0; // 0=All, 1=Transferring, 2=Proxy, 3=Direct, 4=System
+    int liveFilterMode = 0; // 0=All, 1=Transferring, 2=Proxy, 3=Direct, 4=System, 5=Lan/Hotspot
     std::string liveSearch;
-    SortState liveSort{ 7, false };
+    SortState liveSort{ 8, false };
 
     // Watch Rules 状态
     std::string selectedWatchRuleId;
@@ -102,6 +102,9 @@ struct RowActionTarget {
     std::string host;
     std::string destIp;
     int destPort = 0;
+    std::string sourceIp;
+    int inboundPort = 0;
+    std::string inboundType;
     std::string protocol;
     std::string rule;
     std::string outbound;

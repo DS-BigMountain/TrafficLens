@@ -55,14 +55,6 @@ const char* kRangeKeys[5] = {
     "Toolbar.Range.Custom"
 };
 
-std::wstring ScopeDisplayLabel(const std::string& scope) {
-    if (EqualsIgnoreCase(scope, "PROXY")) return Localization::TW("Toolbar.Scope.Proxy");
-    if (EqualsIgnoreCase(scope, "DIRECT")) return Localization::TW("Toolbar.Scope.Direct");
-    if (EqualsIgnoreCase(scope, "SYSTEM")) return Localization::TW("Toolbar.Scope.System");
-    if (EqualsIgnoreCase(scope, "REJECT")) return Localization::TW("Toolbar.Scope.Reject");
-    return Localization::TW("Toolbar.Scope.All");
-}
-
 } // namespace
 
 bool MainWindow::IsProcessElevated() {
@@ -152,6 +144,7 @@ bool MainWindow::CreateAndShow() {
     if (!registered) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
+        wc.style = CS_DBLCLKS;
         wc.lpfnWndProc = WndProc;
         wc.hInstance = hInst_;
         wc.hIcon = LoadIconW(hInst_, MAKEINTRESOURCEW(101));
@@ -258,7 +251,7 @@ void MainWindow::InitViews() {
     host_.onNavigate = [this](int nav) { SwitchNav(nav); };
     host_.onScopeChanged = [this](const std::string& scope) { SetGlobalScope(scope); };
     host_.onDrillIntoAnalytics = [this](int dim, const DrillFilter& drill) {
-        state_.analyticsDim = std::clamp(dim, 0, 5);
+        state_.analyticsDim = std::clamp(dim, 0, 6);
         state_.drill = drill;
         if (dim != 0) state_.analyticsTreeMode = false;
         SwitchNav(2);
@@ -455,17 +448,56 @@ void MainWindow::LayoutAll() {
         for (auto& r : rcRangeBtns_) r = {};
     }
 
+    scopeBtns_.clear();
     if (showScope) {
-        std::wstring sLbl = ScopeDisplayLabel(state_.scope) + L" ▾";
-        SIZE ssz{ res_.S(62), res_.S(16) };
-        if (hdc) {
-            SelectObject(hdc, res_.fontSmall);
-            GetTextExtentPoint32W(hdc, sLbl.c_str(), static_cast<int>(sLbl.size()), &ssz);
+        auto cfg = coordinator_.GetConfig();
+        std::vector<std::pair<const char*, const char*>> defs;
+        if (cfg.probeMode == ProbeMode::EtwOnly) {
+            defs = { { "SYSTEM", "Toolbar.Scope.System" } };
+        } else if (cfg.probeMode == ProbeMode::ProxyOnly) {
+            defs = {
+                { "ALL", "Toolbar.Scope.All" },
+                { "PROXY", "Toolbar.Scope.Proxy" },
+                { "DIRECT", "Toolbar.Scope.Direct" },
+                { "REJECT", "Toolbar.Scope.Reject" }
+            };
+        } else {
+            defs = {
+                { "ALL", "Toolbar.Scope.All" },
+                { "PROXY", "Toolbar.Scope.Proxy" },
+                { "DIRECT", "Toolbar.Scope.Direct" },
+                { "SYSTEM", "Toolbar.Scope.System" },
+                { "REJECT", "Toolbar.Scope.Reject" }
+            };
         }
-        int sw = std::max(res_.S(64), static_cast<int>(ssz.cx) + res_.S(20));
-        rcScopePill_ = { rx - sw, toolY, rx, toolY + toolSz };
+
+        int dockH = res_.S(30);
+        int dockY = (hdrH - dockH) / 2;
+        int dockPad = res_.S(3);
+        std::vector<int> ws(defs.size(), res_.S(44));
+        int totalW = dockPad * 2;
+        for (size_t i = 0; i < defs.size(); ++i) {
+            std::wstring lbl = Localization::TW(defs[i].second);
+            SIZE ssz{ res_.S(42), res_.S(16) };
+            if (hdc) {
+                SelectObject(hdc, res_.fontSmall);
+                GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &ssz);
+            }
+            ws[i] = std::max(res_.S(42), static_cast<int>(ssz.cx) + res_.S(14));
+            totalW += ws[i] + (i > 0 ? res_.S(2) : 0);
+        }
+        rcScopeDock_ = { rx - totalW, dockY, rx, dockY + dockH };
+        int bx = rcScopeDock_.left + dockPad;
+        for (size_t i = 0; i < defs.size(); ++i) {
+            ScopeBtn sb;
+            sb.rect = { bx, dockY + dockPad, bx + ws[i], dockY + dockH - dockPad };
+            sb.scope = defs[i].first;
+            sb.locKey = defs[i].second;
+            scopeBtns_.push_back(std::move(sb));
+            bx += ws[i] + res_.S(2);
+        }
     } else {
-        rcScopePill_ = {};
+        rcScopeDock_ = {};
     }
 
     if (hdc) {
@@ -746,16 +778,29 @@ void MainWindow::PaintContextHeader(HDC hdc, Gdiplus::Graphics& g) {
     RECT tr = { rcHeader_.left + padX, rcHeader_.top + res_.S(4), rcHeader_.left + padX + res_.S(240), rcHeader_.bottom };
     DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    // 口径选择器（仅审计 / 监控规则页）
-    if (rcScopePill_.right > rcScopePill_.left) {
-        DrawRoundRectAA(g, rcScopePill_, res_.Sf(5.0f),
-            ToGpColor(hoveredScope_ ? pal.bgHover : pal.bgSurface),
-            ToGpColor(hoveredScope_ ? pal.borderStrong : pal.borderSubtle), 1.0f);
-        SelectObject(hdc, res_.fontSmall);
-        SetTextColor(hdc, pal.textPrimary);
-        std::wstring sLbl = ScopeDisplayLabel(state_.scope) + L" ▾";
-        RECT sr = rcScopePill_;
-        DrawTextW(hdc, sLbl.c_str(), -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    // 显式直连/代理/全部/系统/拦截分段口径切换槽（审计 / 监控规则页）
+    if (rcScopeDock_.right > rcScopeDock_.left && !scopeBtns_.empty()) {
+        DrawRoundRectAA(g, rcScopeDock_, res_.Sf(5.0f), ToGpColor(pal.bgDockTrack), ToGpColor(pal.borderSubtle), 1.0f);
+        for (size_t i = 0; i < scopeBtns_.size(); ++i) {
+            const auto& sb = scopeBtns_[i];
+            bool active = EqualsIgnoreCase(state_.scope, sb.scope);
+            bool hov = (hoveredScopeIdx_ == static_cast<int>(i));
+            if (active) {
+                DrawRoundRectAA(g, sb.rect, res_.Sf(4.0f), ToGpColor(pal.bgSurface), ToGpColor(pal.borderSubtle), 1.0f);
+            } else if (hov) {
+                DrawRoundRectAA(g, sb.rect, res_.Sf(4.0f), ToGpColor(pal.bgHover), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+            }
+            COLORREF activeFg = acc.base;
+            if (EqualsIgnoreCase(sb.scope, "PROXY")) activeFg = pal.seriesProxy;
+            else if (EqualsIgnoreCase(sb.scope, "DIRECT")) activeFg = pal.seriesDirect;
+            else if (EqualsIgnoreCase(sb.scope, "SYSTEM")) activeFg = pal.seriesSystem;
+            else if (EqualsIgnoreCase(sb.scope, "REJECT")) activeFg = pal.seriesReject;
+
+            SelectObject(hdc, active ? res_.fontSmallBold : res_.fontSmall);
+            SetTextColor(hdc, active ? activeFg : pal.textSecondary);
+            RECT sr = sb.rect;
+            DrawTextW(hdc, Localization::TW(sb.locKey).c_str(), -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
     }
 
     // 时间分段槽（总览 / 审计 / 监控规则页）
@@ -795,45 +840,6 @@ void MainWindow::PaintContextHeader(HDC hdc, Gdiplus::Graphics& g) {
     drawToolBtn(rcBtnExport_, VectorIconId::Export, hoveredTool_ == 1);
 
     SelectObject(hdc, oldF);
-}
-
-void MainWindow::ShowScopeMenu() {
-    auto cfg = coordinator_.GetConfig();
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-
-    struct Item { const char* scope; const char* key; };
-    std::vector<Item> items;
-    if (cfg.probeMode == ProbeMode::EtwOnly) {
-        items = { { "SYSTEM", "Toolbar.Scope.System" } };
-    } else if (cfg.probeMode == ProbeMode::ProxyOnly) {
-        items = {
-            { "ALL", "Toolbar.Scope.All" },
-            { "PROXY", "Toolbar.Scope.Proxy" },
-            { "DIRECT", "Toolbar.Scope.Direct" },
-            { "REJECT", "Toolbar.Scope.Reject" }
-        };
-    } else {
-        items = {
-            { "ALL", "Toolbar.Scope.All" },
-            { "PROXY", "Toolbar.Scope.Proxy" },
-            { "DIRECT", "Toolbar.Scope.Direct" },
-            { "SYSTEM", "Toolbar.Scope.System" },
-            { "REJECT", "Toolbar.Scope.Reject" }
-        };
-    }
-
-    for (size_t i = 0; i < items.size(); ++i) {
-        UINT flags = MF_STRING | (EqualsIgnoreCase(state_.scope, items[i].scope) ? MF_CHECKED : 0);
-        AppendMenuW(menu, flags, 100 + i, Localization::TW(items[i].key).c_str());
-    }
-    POINT pt = { rcScopePill_.left, rcScopePill_.bottom + res_.S(4) };
-    ClientToScreen(hwnd_, &pt);
-    UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd_, nullptr);
-    DestroyMenu(menu);
-    if (cmd >= 100 && cmd < 100 + items.size()) {
-        SetGlobalScope(items[cmd - 100].scope);
-    }
 }
 
 void MainWindow::OpenCustomDateRangePopup() {
@@ -927,6 +933,8 @@ void MainWindow::OpenRuleBuilderForTarget(const RowActionTarget& target) {
     rctx.host = target.host;
     rctx.destIp = target.destIp;
     rctx.destPort = target.destPort;
+    rctx.sourceIp = target.sourceIp;
+    rctx.inboundPort = target.inboundPort;
     if (!target.process.empty()) {
         std::wstring p = ProcessPathService::ResolveProcessPath(target.process);
         if (!p.empty()) rctx.processPath = WideToUtf8(p);
@@ -970,6 +978,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
         kCmdCopyName,
         kCmdCopyHost,
         kCmdCopyEndpoint,
+        kCmdCopyClientIp,
         kCmdCopyProcess
     };
 
@@ -981,7 +990,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
 
-    if (target.canDrill && (!target.process.empty() || !target.host.empty() || !target.destIp.empty() || !target.outbound.empty())) {
+    if (target.canDrill && (!target.process.empty() || !target.host.empty() || !target.destIp.empty() || !target.outbound.empty() || !target.sourceIp.empty())) {
         AppendMenuW(menu, MF_STRING, kCmdDrillDown,
             Localization::TW(target.isProxyLive ? "Ctx.InspectInAnalytics" : "Ctx.DrillDown").c_str());
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -992,6 +1001,8 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
     rctx.host = target.host;
     rctx.destIp = target.destIp;
     rctx.destPort = target.destPort;
+    rctx.sourceIp = target.sourceIp;
+    rctx.inboundPort = target.inboundPort;
     auto [inferKind, inferVal] = ProxyRuleGenerator::InferDefaultRule(rctx, target.preferredDimension);
     std::string rootDomain = !target.host.empty() ? ProxyRuleGenerator::ExtractRootDomain(target.host) : std::string{};
 
@@ -1006,7 +1017,8 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
     AppendMenuW(menu, MF_STRING, kCmdOpenRuleBuilder, Localization::TW("Ctx.OpenRuleBuilder").c_str());
     AppendMenuW(menu, MF_STRING, kCmdAddWatch, Localization::TW("Ctx.AddToWatchlist").c_str());
 
-    if (!target.process.empty() && ProxyRuleGenerator::IsUsableValue(target.process)) {
+    if (!target.process.empty() && ProxyRuleGenerator::IsUsableValue(target.process) &&
+        target.process.rfind("[Hotspot] ", 0) != 0 && target.process.rfind("[LAN] ", 0) != 0) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kCmdOpenProcDir, Localization::TW("Ctx.OpenProcessDir").c_str());
     }
@@ -1016,6 +1028,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
         if (!target.primaryName.empty()) AppendMenuW(copySub, MF_STRING, kCmdCopyName, Localization::TW("Ctx.CopyName").c_str());
         if (!target.host.empty()) AppendMenuW(copySub, MF_STRING, kCmdCopyHost, Localization::TW("Ctx.CopyHost").c_str());
         if (!target.destIp.empty()) AppendMenuW(copySub, MF_STRING, kCmdCopyEndpoint, Localization::TW("Ctx.CopyEndpoint").c_str());
+        if (!target.sourceIp.empty()) AppendMenuW(copySub, MF_STRING, kCmdCopyClientIp, Localization::TW("Ctx.CopyClientIp").c_str());
         if (!target.process.empty()) AppendMenuW(copySub, MF_STRING, kCmdCopyProcess, Localization::TW("Ctx.CopyProcess").c_str());
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(copySub), Localization::TW("Ctx.CopySubmenu").c_str());
@@ -1064,7 +1077,9 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
         case kCmdDrillDown: {
             DrillFilter df;
             int nextDim = 1;
-            if (!target.process.empty()) { df.process = target.process; nextDim = 1; }
+            if (target.preferredDimension == "client" && !target.sourceIp.empty()) { df.sourceIp = target.sourceIp; nextDim = 1; }
+            else if (!target.sourceIp.empty() && target.sourceIp != "127.0.0.1" && target.sourceIp != "::1" && target.isProxyLive) { df.sourceIp = target.sourceIp; nextDim = 1; }
+            else if (!target.process.empty()) { df.process = target.process; nextDim = 1; }
             else if (!target.host.empty()) { df.host = target.host; nextDim = 0; }
             else if (!target.destIp.empty()) { df.destIp = target.destIp; nextDim = 0; }
             else if (!target.outbound.empty()) { df.outbound = target.outbound; nextDim = 1; }
@@ -1118,6 +1133,10 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
             ShowToast(Localization::TW("Ctx.TextCopied"), false);
             break;
         }
+        case kCmdCopyClientIp:
+            CopyTextToClipboard(hwnd_, Utf8ToWide(target.sourceIp));
+            ShowToast(Localization::TW("Ctx.TextCopied"), false);
+            break;
         case kCmdCopyProcess:
             CopyTextToClipboard(hwnd_, Utf8ToWide(target.process));
             ShowToast(Localization::TW("Ctx.TextCopied"), false);
@@ -1235,8 +1254,11 @@ void MainWindow::OnMouseMove(POINT pt) {
     if (sideDirty) InvalidateRect(hwnd_, &rcSidebar_, FALSE);
 
     bool hdrDirty = false;
-    bool ns = PtIn(rcScopePill_, pt);
-    if (ns != hoveredScope_) { hoveredScope_ = ns; hdrDirty = true; }
+    int ns = -1;
+    for (size_t i = 0; i < scopeBtns_.size(); ++i) {
+        if (PtIn(scopeBtns_[i].rect, pt)) { ns = static_cast<int>(i); break; }
+    }
+    if (ns != hoveredScopeIdx_) { hoveredScopeIdx_ = ns; hdrDirty = true; }
 
     int nr = -1;
     for (int i = 0; i < 5; ++i) if (PtIn(rcRangeBtns_[i], pt)) { nr = i; break; }
@@ -1260,10 +1282,10 @@ void MainWindow::OnMouseMove(POINT pt) {
 
 void MainWindow::OnMouseLeave() {
     mouseTracked_ = false;
-    bool dirty = (hoveredNav_ != -1 || hoveredProbe_ || hoveredScope_ || hoveredRange_ != -1 || hoveredTool_ != -1);
+    bool dirty = (hoveredNav_ != -1 || hoveredProbe_ || hoveredScopeIdx_ != -1 || hoveredRange_ != -1 || hoveredTool_ != -1);
     hoveredNav_ = -1;
     hoveredProbe_ = false;
-    hoveredScope_ = false;
+    hoveredScopeIdx_ = -1;
     hoveredRange_ = -1;
     hoveredTool_ = -1;
     if (dirty) {
@@ -1283,7 +1305,9 @@ void MainWindow::OnLButtonDown(POINT pt) {
         if (PtIn(rcNavItems_[i], pt)) { SwitchNav(i); return; }
     }
     if (PtIn(rcProbeFooter_, pt)) { OpenProbeHealthPopup(); return; }
-    if (PtIn(rcScopePill_, pt)) { ShowScopeMenu(); return; }
+    for (const auto& sb : scopeBtns_) {
+        if (PtIn(sb.rect, pt)) { SetGlobalScope(sb.scope); return; }
+    }
     for (int i = 0; i < 5; ++i) {
         if (PtIn(rcRangeBtns_[i], pt)) {
             if (i == 4) {
@@ -1324,7 +1348,8 @@ bool MainWindow::OnSetCursor() {
     ScreenToClient(hwnd_, &pt);
 
     for (int i = 0; i < 5; ++i) if (PtIn(rcNavItems_[i], pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
-    if (PtIn(rcProbeFooter_, pt) || PtIn(rcScopePill_, pt) || PtIn(rcBtnRefresh_, pt) || PtIn(rcBtnExport_, pt)) {
+    for (const auto& sb : scopeBtns_) if (PtIn(sb.rect, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+    if (PtIn(rcProbeFooter_, pt) || PtIn(rcBtnRefresh_, pt) || PtIn(rcBtnExport_, pt)) {
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
         return true;
     }
@@ -1402,6 +1427,26 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_LBUTTONDOWN:
             OnLButtonDown({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
             return 0;
+
+        case WM_LBUTTONDBLCLK: {
+            POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            if (state_.activeNav == 2 && analyticsView_ && analyticsView_->HandleLButtonDblClk(pt)) return 0;
+            return 0;
+        }
+
+        case WM_RBUTTONDOWN: {
+            POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            if (state_.activeNav == 2 && analyticsView_ && analyticsView_->HandleRButtonDown(pt)) return 0;
+            return 0;
+        }
+
+        case WM_MOUSEWHEEL: {
+            POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hwnd_, &pt);
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (state_.activeNav == 2 && analyticsView_ && analyticsView_->HandleMouseWheel(pt, delta)) return 0;
+            break;
+        }
 
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT && OnSetCursor()) return TRUE;

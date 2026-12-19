@@ -107,6 +107,13 @@ public:
         const DrillFilter& drill = {},
         int limit = 50) const;
 
+    std::vector<AggregateRow> QueryInboundBreakdownMerged(
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope,
+        const DrillFilter& drill = {},
+        int limit = 16) const;
+
     std::vector<WatchStatRow> ComputeWatchStatsEpoch(
         std::optional<int64_t> startEpoch,
         std::optional<int64_t> endEpoch,
@@ -180,6 +187,7 @@ private:
 
     void ApplyDeduplicatorConfig(const AppConfig& cfg);
     void ApplyProbeMode(bool restartProxy = true, bool restartEtw = true);
+    bool HasActiveRateAlertRules() const;
     void OnSnapshotAvailable(ProbeSnapshot snap);
     void SynthClockLoop();
     void EvaluateLiveAlerts();

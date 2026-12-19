@@ -1,6 +1,7 @@
 #include "TrafficDatabase.h"
 #include "DataExporter.h"
 #include "../core/Logger.h"
+#include "../services/LanDeviceService.h"
 #include "../services/Localization.h"
 #include "../services/ProcessPathService.h"
 typedef const char* sqlite3_filename;
@@ -38,24 +39,26 @@ std::string EscapeLikePattern(const std::string& raw) {
     return out;
 }
 
-struct V2Filter {
+struct V3Filter {
     std::string whereSql;
     std::optional<int64_t> startEpoch;
     std::optional<int64_t> endEpoch;
     std::optional<int> typeId;
     std::optional<std::string> keywordLike;
+    std::vector<std::string> extraClientIps;
     std::vector<std::pair<int, std::string>> drillTextBinds; // (0=text, 1=intStr)
     std::optional<int> drillPort;
+    std::optional<int> drillInboundPort;
     std::optional<int> drillProto;
 };
 
-V2Filter BuildV2Filter(
+V3Filter BuildV3Filter(
     std::optional<int64_t> startEpoch,
     std::optional<int64_t> endEpoch,
     const std::string& scope,
     const std::string& keyword,
     const DrillFilter& drill) {
-    V2Filter f;
+    V3Filter f;
     std::vector<std::string> clauses;
     if (startEpoch.has_value()) {
         clauses.push_back("t.hour_epoch >= ?");
@@ -90,9 +93,25 @@ V2Filter BuildV2Filter(
         clauses.push_back("o.name = ?");
         f.drillTextBinds.emplace_back(0, *drill.outbound);
     }
+    if (drill.sourceIp.has_value() && !drill.sourceIp->empty()) {
+        if (*drill.sourceIp == "127.0.0.1") {
+            clauses.push_back("(s.name = '' OR s.name = '127.0.0.1' OR s.name = '::1')");
+        } else {
+            clauses.push_back("s.name = ?");
+            f.drillTextBinds.emplace_back(0, *drill.sourceIp);
+        }
+    }
+    if (drill.inboundType.has_value() && !drill.inboundType->empty()) {
+        clauses.push_back("it.name = ?");
+        f.drillTextBinds.emplace_back(0, *drill.inboundType);
+    }
     if (drill.destPort.has_value()) {
         clauses.push_back("t.dest_port = ?");
         f.drillPort = *drill.destPort;
+    }
+    if (drill.inboundPort.has_value()) {
+        clauses.push_back("t.inbound_port = ?");
+        f.drillInboundPort = *drill.inboundPort;
     }
     if (drill.protocol.has_value() && !drill.protocol->empty()) {
         int pid = EqualsIgnoreCase(*drill.protocol, "UDP") ? 1 : (EqualsIgnoreCase(*drill.protocol, "TCP") ? 0 : 2);
@@ -102,7 +121,29 @@ V2Filter BuildV2Filter(
 
     std::string kw = TrimAscii(keyword);
     if (!kw.empty()) {
-        clauses.push_back("(LOWER(p.name) LIKE ? ESCAPE '\\' OR LOWER(h.name) LIKE ? ESCAPE '\\' OR LOWER(t.dest_ip) LIKE ? ESCAPE '\\' OR CAST(t.dest_port AS TEXT) LIKE ? ESCAPE '\\' OR LOWER(r.name) LIKE ? ESCAPE '\\' OR LOWER(o.name) LIKE ? ESCAPE '\\')");
+        std::string kwExpr =
+            "(LOWER(p.name) LIKE ? ESCAPE '\\' OR LOWER(h.name) LIKE ? ESCAPE '\\' OR LOWER(t.dest_ip) LIKE ? ESCAPE '\\' "
+            "OR CAST(t.dest_port AS TEXT) LIKE ? ESCAPE '\\' OR LOWER(r.name) LIKE ? ESCAPE '\\' OR LOWER(o.name) LIKE ? ESCAPE '\\' "
+            "OR LOWER(s.name) LIKE ? ESCAPE '\\' OR (t.inbound_port > 0 AND CAST(t.inbound_port AS TEXT) LIKE ? ESCAPE '\\') "
+            "OR LOWER(it.name) LIKE ? ESCAPE '\\'";
+        auto cm = LanDeviceService::ExpandKeywordForClients(kw);
+        if (cm.matchAllHotspot) {
+            kwExpr += " OR s.name LIKE '192.168.137.%' OR LOWER(p.name) LIKE '[hotspot]%'";
+        }
+        if (cm.matchAllRemote) {
+            kwExpr += " OR (s.name != '' AND s.name != '127.0.0.1' AND s.name != '::1') OR LOWER(p.name) LIKE '[lan]%' OR LOWER(p.name) LIKE '[hotspot]%'";
+        }
+        if (!cm.matchedIps.empty()) {
+            kwExpr += " OR s.name IN (";
+            for (size_t i = 0; i < cm.matchedIps.size(); ++i) {
+                if (i > 0) kwExpr += ",";
+                kwExpr += "?";
+            }
+            kwExpr += ")";
+            f.extraClientIps = std::move(cm.matchedIps);
+        }
+        kwExpr += ")";
+        clauses.push_back(std::move(kwExpr));
         f.keywordLike = "%" + EscapeLikePattern(ToLowerAscii(kw)) + "%";
     }
 
@@ -117,7 +158,7 @@ V2Filter BuildV2Filter(
     return f;
 }
 
-int BindV2Filter(sqlite3_stmt* stmt, const V2Filter& f) {
+int BindV3Filter(sqlite3_stmt* stmt, const V3Filter& f) {
     int idx = 1;
     if (f.startEpoch.has_value()) sqlite3_bind_int64(stmt, idx++, *f.startEpoch);
     if (f.endEpoch.has_value())   sqlite3_bind_int64(stmt, idx++, *f.endEpoch);
@@ -125,11 +166,15 @@ int BindV2Filter(sqlite3_stmt* stmt, const V2Filter& f) {
     for (const auto& [_, txt] : f.drillTextBinds) {
         sqlite3_bind_text(stmt, idx++, txt.c_str(), -1, SQLITE_TRANSIENT);
     }
-    if (f.drillPort.has_value())  sqlite3_bind_int(stmt, idx++, *f.drillPort);
-    if (f.drillProto.has_value()) sqlite3_bind_int(stmt, idx++, *f.drillProto);
+    if (f.drillPort.has_value())        sqlite3_bind_int(stmt, idx++, *f.drillPort);
+    if (f.drillInboundPort.has_value()) sqlite3_bind_int(stmt, idx++, *f.drillInboundPort);
+    if (f.drillProto.has_value())       sqlite3_bind_int(stmt, idx++, *f.drillProto);
     if (f.keywordLike.has_value()) {
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 9; ++i) {
             sqlite3_bind_text(stmt, idx++, f.keywordLike->c_str(), -1, SQLITE_TRANSIENT);
+        }
+        for (const auto& ip : f.extraClientIps) {
+            sqlite3_bind_text(stmt, idx++, ip.c_str(), -1, SQLITE_TRANSIENT);
         }
     }
     return idx;
@@ -141,12 +186,14 @@ std::optional<int64_t> BucketOptToEpoch(const std::optional<std::string>& b) {
     return ep > 0 ? std::optional<int64_t>(ep) : std::nullopt;
 }
 
-constexpr const char* kV2FromJoin =
-    "FROM traffic_hourly_v2 t "
+constexpr const char* kV3FromJoin =
+    "FROM traffic_hourly_v3 t "
     "JOIN dim_process p ON t.process_id = p.id "
     "JOIN dim_host h ON t.host_id = h.id "
     "JOIN dim_rule r ON t.rule_id = r.id "
-    "JOIN dim_outbound o ON t.outbound_id = o.id ";
+    "JOIN dim_outbound o ON t.outbound_id = o.id "
+    "JOIN dim_source_ip s ON t.source_ip_id = s.id "
+    "JOIN dim_inbound_type it ON t.inbound_type_id = it.id ";
 
 } // namespace
 
@@ -240,7 +287,7 @@ void TrafficDatabase::QuarantineCorruptDbLocked() {
     Logger::Error("TrafficDatabase", "Corrupt database quarantined and recreated cleanly.");
 }
 
-void TrafficDatabase::CreateV2TablesLocked() {
+void TrafficDatabase::CreateV3TablesLocked() {
     const char* ddl = R"SQL(
         PRAGMA auto_vacuum=INCREMENTAL;
         PRAGMA journal_mode=WAL;
@@ -273,7 +320,17 @@ void TrafficDatabase::CreateV2TablesLocked() {
             name TEXT NOT NULL UNIQUE
         );
 
-        CREATE TABLE IF NOT EXISTS traffic_hourly_v2 (
+        CREATE TABLE IF NOT EXISTS dim_source_ip (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE
+        );
+
+        CREATE TABLE IF NOT EXISTS dim_inbound_type (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE
+        );
+
+        CREATE TABLE IF NOT EXISTS traffic_hourly_v3 (
             hour_epoch INTEGER NOT NULL,
             source_id INTEGER NOT NULL,
             type_id INTEGER NOT NULL,
@@ -284,22 +341,29 @@ void TrafficDatabase::CreateV2TablesLocked() {
             proto_id INTEGER NOT NULL,
             rule_id INTEGER NOT NULL,
             outbound_id INTEGER NOT NULL,
+            source_ip_id INTEGER NOT NULL,
+            inbound_port INTEGER NOT NULL DEFAULT 0,
+            inbound_type_id INTEGER NOT NULL,
             upload_bytes INTEGER NOT NULL DEFAULT 0,
             download_bytes INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (
                 hour_epoch, source_id, type_id, process_id, host_id,
-                dest_ip, dest_port, proto_id, rule_id, outbound_id
+                dest_ip, dest_port, proto_id, rule_id, outbound_id,
+                source_ip_id, inbound_port, inbound_type_id
             )
         ) WITHOUT ROWID;
 
-        CREATE INDEX IF NOT EXISTS idx_v2_type_hour
-        ON traffic_hourly_v2 (type_id, hour_epoch);
+        CREATE INDEX IF NOT EXISTS idx_v3_type_hour
+        ON traffic_hourly_v3 (type_id, hour_epoch);
 
-        CREATE INDEX IF NOT EXISTS idx_v2_proc_hour
-        ON traffic_hourly_v2 (process_id, hour_epoch);
+        CREATE INDEX IF NOT EXISTS idx_v3_proc_hour
+        ON traffic_hourly_v3 (process_id, hour_epoch);
 
-        CREATE INDEX IF NOT EXISTS idx_v2_outbound_hour
-        ON traffic_hourly_v2 (outbound_id, hour_epoch);
+        CREATE INDEX IF NOT EXISTS idx_v3_outbound_hour
+        ON traffic_hourly_v3 (outbound_id, hour_epoch);
+
+        CREATE INDEX IF NOT EXISTS idx_v3_srcip_hour
+        ON traffic_hourly_v3 (source_ip_id, hour_epoch);
 
         CREATE TABLE IF NOT EXISTS traffic_daily_rollup (
             day_epoch INTEGER NOT NULL,
@@ -324,6 +388,8 @@ void TrafficDatabase::LoadDimCachesLocked() {
     dimHostCache_.clear();
     dimRuleCache_.clear();
     dimOutboundCache_.clear();
+    dimSrcIpCache_.clear();
+    dimInTypeCache_.clear();
 
     auto loadOne = [&](const char* sql, std::unordered_map<std::string, int64_t>& dst) {
         StmtGuard s;
@@ -339,6 +405,8 @@ void TrafficDatabase::LoadDimCachesLocked() {
     loadOne("SELECT id, name FROM dim_host;", dimHostCache_);
     loadOne("SELECT id, name FROM dim_rule;", dimRuleCache_);
     loadOne("SELECT id, name FROM dim_outbound;", dimOutboundCache_);
+    loadOne("SELECT id, name FROM dim_source_ip;", dimSrcIpCache_);
+    loadOne("SELECT id, name FROM dim_inbound_type;", dimInTypeCache_);
 }
 
 int64_t TrafficDatabase::GetOrCreateDimIdLocked(
@@ -392,22 +460,23 @@ void TrafficDatabase::MigrateFromV1IfNeededLocked() {
     }
 
     if (!hasLegacyTable) {
-        if (curVer < 2) {
-            sqlite3_exec(db_, "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2');", nullptr, nullptr, nullptr);
-        }
         return;
     }
 
-    Logger::Info("TrafficDatabase", "Migrating legacy v1 traffic_hourly table to Schema v2...");
+    Logger::Info("TrafficDatabase", "Migrating legacy v1 traffic_hourly table to Schema v3...");
     if (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) return;
 
+    int64_t defSrcIpId = GetOrCreateDimIdLocked("dim_source_ip", dimSrcIpCache_, "127.0.0.1");
+    int64_t defInTypeId = GetOrCreateDimIdLocked("dim_inbound_type", dimInTypeCache_, "");
+
     const char* upsertHourly = R"SQL(
-        INSERT INTO traffic_hourly_v2 (
+        INSERT INTO traffic_hourly_v3 (
             hour_epoch, source_id, type_id, process_id, host_id,
             dest_ip, dest_port, proto_id, rule_id, outbound_id,
+            source_ip_id, inbound_port, inbound_type_id,
             upload_bytes, download_bytes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(hour_epoch, source_id, type_id, process_id, host_id, dest_ip, dest_port, proto_id, rule_id, outbound_id)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+        ON CONFLICT(hour_epoch, source_id, type_id, process_id, host_id, dest_ip, dest_port, proto_id, rule_id, outbound_id, source_ip_id, inbound_port, inbound_type_id)
         DO UPDATE SET
             upload_bytes = upload_bytes + excluded.upload_bytes,
             download_bytes = download_bytes + excluded.download_bytes;
@@ -461,8 +530,10 @@ void TrafficDatabase::MigrateFromV1IfNeededLocked() {
             sqlite3_bind_int(uh.stmt, 8, protoId);
             sqlite3_bind_int64(uh.stmt, 9, ruleId);
             sqlite3_bind_int64(uh.stmt, 10, obId);
-            sqlite3_bind_int64(uh.stmt, 11, up);
-            sqlite3_bind_int64(uh.stmt, 12, dn);
+            sqlite3_bind_int64(uh.stmt, 11, defSrcIpId);
+            sqlite3_bind_int64(uh.stmt, 12, defInTypeId);
+            sqlite3_bind_int64(uh.stmt, 13, up);
+            sqlite3_bind_int64(uh.stmt, 14, dn);
             if (sqlite3_step(uh.stmt) != SQLITE_DONE) { ok = false; break; }
 
             sqlite3_reset(ud.stmt);
@@ -494,12 +565,165 @@ void TrafficDatabase::MigrateFromV1IfNeededLocked() {
             }
         }
         sqlite3_exec(db_, "DROP TABLE IF EXISTS traffic_hourly; DROP TABLE IF EXISTS collector_meta;", nullptr, nullptr, nullptr);
-        sqlite3_exec(db_, "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2');", nullptr, nullptr, nullptr);
+        sqlite3_exec(db_, "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '3');", nullptr, nullptr, nullptr);
         sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
-        Logger::Info("TrafficDatabase", "Migration to Schema v2 completed: " + std::to_string(migrated) + " rows migrated.");
+        Logger::Info("TrafficDatabase", "Migration from v1 to Schema v3 completed: " + std::to_string(migrated) + " rows migrated.");
     } else {
         sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
-        Logger::Error("TrafficDatabase", "Migration to Schema v2 failed; rolled back.");
+        Logger::Error("TrafficDatabase", "Migration from v1 to Schema v3 failed; rolled back.");
+    }
+}
+
+void TrafficDatabase::MigrateFromV2IfNeededLocked() {
+    bool hasV2Table = false;
+    {
+        StmtGuard chk;
+        if (sqlite3_prepare_v2(db_, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='traffic_hourly_v2';", -1, &chk.stmt, nullptr) == SQLITE_OK) {
+            hasV2Table = (sqlite3_step(chk.stmt) == SQLITE_ROW);
+        }
+    }
+
+    int curVer = 0;
+    {
+        StmtGuard vq;
+        if (sqlite3_prepare_v2(db_, "SELECT value FROM schema_meta WHERE key='schema_version';", -1, &vq.stmt, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(vq.stmt) == SQLITE_ROW) {
+                curVer = std::atoi(ColText(vq.stmt, 0).c_str());
+            }
+        }
+    }
+
+    if (!hasV2Table) {
+        if (curVer < 3) {
+            sqlite3_exec(db_, "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '3');", nullptr, nullptr, nullptr);
+        }
+        return;
+    }
+
+    Logger::Info("TrafficDatabase", "Migrating Schema v2 traffic_hourly_v2 to Schema v3 (adding client/inbound dimensions)...");
+    if (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) return;
+
+    int64_t defSrcIpId = GetOrCreateDimIdLocked("dim_source_ip", dimSrcIpCache_, "127.0.0.1");
+    int64_t defInTypeId = GetOrCreateDimIdLocked("dim_inbound_type", dimInTypeCache_, "");
+
+    int64_t existingV3Rows = 0;
+    {
+        StmtGuard cnt;
+        if (sqlite3_prepare_v2(db_, "SELECT COUNT(*) FROM traffic_hourly_v3;", -1, &cnt.stmt, nullptr) == SQLITE_OK &&
+            sqlite3_step(cnt.stmt) == SQLITE_ROW) {
+            existingV3Rows = sqlite3_column_int64(cnt.stmt, 0);
+        }
+    }
+
+    bool ok = false;
+    int64_t migratedRows = 0;
+    std::string errMsg;
+
+    if (existingV3Rows == 0) {
+        // 目标表为空时直接执行单语句批量拷贝（规避 SQLite SELECT ... FROM ... ON CONFLICT 语法解析歧义）
+        const char* fastSql = R"SQL(
+            INSERT INTO traffic_hourly_v3 (
+                hour_epoch, source_id, type_id, process_id, host_id,
+                dest_ip, dest_port, proto_id, rule_id, outbound_id,
+                source_ip_id, inbound_port, inbound_type_id,
+                upload_bytes, download_bytes
+            )
+            SELECT
+                hour_epoch, source_id, type_id, process_id, host_id,
+                dest_ip, dest_port, proto_id, rule_id, outbound_id,
+                ?, 0, ?,
+                upload_bytes, download_bytes
+            FROM traffic_hourly_v2;
+        )SQL";
+        StmtGuard st;
+        if (sqlite3_prepare_v2(db_, fastSql, -1, &st.stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(st.stmt, 1, defSrcIpId);
+            sqlite3_bind_int64(st.stmt, 2, defInTypeId);
+            if (sqlite3_step(st.stmt) == SQLITE_DONE) {
+                migratedRows = sqlite3_changes(db_);
+                ok = true;
+            } else {
+                errMsg = sqlite3_errmsg(db_);
+            }
+        } else {
+            errMsg = sqlite3_errmsg(db_);
+        }
+    } else {
+        // 目标表已有增量记录时采用标准预编译 VALUES UPSERT 逐行无损合并，完全兼容所有 winsqlite3 版本
+        const char* selSql =
+            "SELECT hour_epoch, source_id, type_id, process_id, host_id, "
+            "dest_ip, dest_port, proto_id, rule_id, outbound_id, upload_bytes, download_bytes "
+            "FROM traffic_hourly_v2;";
+        const char* upsertSql = R"SQL(
+            INSERT INTO traffic_hourly_v3 (
+                hour_epoch, source_id, type_id, process_id, host_id,
+                dest_ip, dest_port, proto_id, rule_id, outbound_id,
+                source_ip_id, inbound_port, inbound_type_id,
+                upload_bytes, download_bytes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            ON CONFLICT(
+                hour_epoch, source_id, type_id, process_id, host_id,
+                dest_ip, dest_port, proto_id, rule_id, outbound_id,
+                source_ip_id, inbound_port, inbound_type_id
+            )
+            DO UPDATE SET
+                upload_bytes = upload_bytes + excluded.upload_bytes,
+                download_bytes = download_bytes + excluded.download_bytes;
+        )SQL";
+
+        StmtGuard sel, up;
+        if (sqlite3_prepare_v2(db_, selSql, -1, &sel.stmt, nullptr) == SQLITE_OK &&
+            sqlite3_prepare_v2(db_, upsertSql, -1, &up.stmt, nullptr) == SQLITE_OK) {
+            ok = true;
+            while (true) {
+                int rc = sqlite3_step(sel.stmt);
+                if (rc == SQLITE_DONE) break;
+                if (rc != SQLITE_ROW) {
+                    errMsg = sqlite3_errmsg(db_);
+                    ok = false;
+                    break;
+                }
+                sqlite3_reset(up.stmt);
+                sqlite3_bind_int64(up.stmt, 1, sqlite3_column_int64(sel.stmt, 0));
+                sqlite3_bind_int(up.stmt, 2, sqlite3_column_int(sel.stmt, 1));
+                sqlite3_bind_int(up.stmt, 3, sqlite3_column_int(sel.stmt, 2));
+                sqlite3_bind_int64(up.stmt, 4, sqlite3_column_int64(sel.stmt, 3));
+                sqlite3_bind_int64(up.stmt, 5, sqlite3_column_int64(sel.stmt, 4));
+                const unsigned char* ipTxt = sqlite3_column_text(sel.stmt, 5);
+                sqlite3_bind_text(up.stmt, 6, ipTxt ? reinterpret_cast<const char*>(ipTxt) : "", -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(up.stmt, 7, sqlite3_column_int(sel.stmt, 6));
+                sqlite3_bind_int(up.stmt, 8, sqlite3_column_int(sel.stmt, 7));
+                sqlite3_bind_int64(up.stmt, 9, sqlite3_column_int64(sel.stmt, 8));
+                sqlite3_bind_int64(up.stmt, 10, sqlite3_column_int64(sel.stmt, 9));
+                sqlite3_bind_int64(up.stmt, 11, defSrcIpId);
+                sqlite3_bind_int64(up.stmt, 12, defInTypeId);
+                sqlite3_bind_int64(up.stmt, 13, sqlite3_column_int64(sel.stmt, 10));
+                sqlite3_bind_int64(up.stmt, 14, sqlite3_column_int64(sel.stmt, 11));
+                if (sqlite3_step(up.stmt) != SQLITE_DONE) {
+                    errMsg = sqlite3_errmsg(db_);
+                    ok = false;
+                    break;
+                }
+                ++migratedRows;
+            }
+        } else {
+            errMsg = sqlite3_errmsg(db_);
+        }
+    }
+
+    if (ok) {
+        sqlite3_exec(db_, "DROP TABLE IF EXISTS traffic_hourly_v2;", nullptr, nullptr, nullptr);
+        sqlite3_exec(db_, "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '3');", nullptr, nullptr, nullptr);
+        if (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
+            Logger::Info("TrafficDatabase", "Migration from Schema v2 to Schema v3 completed seamlessly: " + std::to_string(migratedRows) + " rows migrated.");
+        } else {
+            errMsg = sqlite3_errmsg(db_);
+            sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+            Logger::Error("TrafficDatabase", "Migration from Schema v2 to v3 COMMIT failed: " + errMsg);
+        }
+    } else {
+        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        Logger::Error("TrafficDatabase", "Migration from Schema v2 to v3 failed: " + errMsg);
     }
 }
 
@@ -521,9 +745,10 @@ void TrafficDatabase::OpenAndInitializeLocked() {
         }
     }
 
-    CreateV2TablesLocked();
+    CreateV3TablesLocked();
     LoadDimCachesLocked();
     MigrateFromV1IfNeededLocked();
+    MigrateFromV2IfNeededLocked();
 }
 
 bool TrafficDatabase::FlushBatch(
@@ -542,12 +767,13 @@ bool TrafficDatabase::FlushBatch(
     }
 
     const char* upsertHourly = R"SQL(
-        INSERT INTO traffic_hourly_v2 (
+        INSERT INTO traffic_hourly_v3 (
             hour_epoch, source_id, type_id, process_id, host_id,
             dest_ip, dest_port, proto_id, rule_id, outbound_id,
+            source_ip_id, inbound_port, inbound_type_id,
             upload_bytes, download_bytes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(hour_epoch, source_id, type_id, process_id, host_id, dest_ip, dest_port, proto_id, rule_id, outbound_id)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(hour_epoch, source_id, type_id, process_id, host_id, dest_ip, dest_port, proto_id, rule_id, outbound_id, source_ip_id, inbound_port, inbound_type_id)
         DO UPDATE SET
             upload_bytes = upload_bytes + excluded.upload_bytes,
             download_bytes = download_bytes + excluded.download_bytes;
@@ -585,6 +811,9 @@ bool TrafficDatabase::FlushBatch(
                 int protoId = ProtoToId(key.protocol);
                 int64_t ruleId = GetOrCreateDimIdLocked("dim_rule", dimRuleCache_, key.rule);
                 int64_t obId = GetOrCreateDimIdLocked("dim_outbound", dimOutboundCache_, key.outbound);
+                std::string normSrcIp = key.sourceIp.empty() ? "127.0.0.1" : key.sourceIp;
+                int64_t srcIpId = GetOrCreateDimIdLocked("dim_source_ip", dimSrcIpCache_, normSrcIp);
+                int64_t inTypeId = GetOrCreateDimIdLocked("dim_inbound_type", dimInTypeCache_, key.inboundType);
 
                 sqlite3_reset(uh.stmt);
                 sqlite3_bind_int64(uh.stmt, 1, hrEpoch);
@@ -597,8 +826,11 @@ bool TrafficDatabase::FlushBatch(
                 sqlite3_bind_int(uh.stmt, 8, protoId);
                 sqlite3_bind_int64(uh.stmt, 9, ruleId);
                 sqlite3_bind_int64(uh.stmt, 10, obId);
-                sqlite3_bind_int64(uh.stmt, 11, val.up);
-                sqlite3_bind_int64(uh.stmt, 12, val.down);
+                sqlite3_bind_int64(uh.stmt, 11, srcIpId);
+                sqlite3_bind_int(uh.stmt, 12, key.inboundPort);
+                sqlite3_bind_int64(uh.stmt, 13, inTypeId);
+                sqlite3_bind_int64(uh.stmt, 14, val.up);
+                sqlite3_bind_int64(uh.stmt, 15, val.down);
                 if (sqlite3_step(uh.stmt) != SQLITE_DONE) { ok = false; break; }
 
                 sqlite3_reset(ud.stmt);
@@ -661,7 +893,7 @@ OverviewStats TrafficDatabase::GetOverviewByEpoch(
         }
     }
 
-    std::string sql = "SELECT type_id, COALESCE(SUM(upload_bytes), 0), COALESCE(SUM(download_bytes), 0) FROM traffic_hourly_v2 WHERE 1=1";
+    std::string sql = "SELECT type_id, COALESCE(SUM(upload_bytes), 0), COALESCE(SUM(download_bytes), 0) FROM traffic_hourly_v3 WHERE 1=1";
     if (startEpoch.has_value()) sql += " AND hour_epoch >= ?";
     if (endEpoch.has_value())   sql += " AND hour_epoch <= ?";
     sql += " GROUP BY type_id;";
@@ -694,17 +926,17 @@ std::vector<HourlyTrendPoint> TrafficDatabase::QueryTimeSeries(
     std::vector<HourlyTrendPoint> out;
     if (!db_) return out;
 
-    V2Filter f = BuildV2Filter(startEpoch, endEpoch, scope, {}, drill);
+    V3Filter f = BuildV3Filter(startEpoch, endEpoch, scope, {}, drill);
     std::string sql =
         "SELECT t.hour_epoch, t.type_id, COALESCE(SUM(t.upload_bytes), 0), COALESCE(SUM(t.download_bytes), 0) " +
-        std::string(kV2FromJoin) + "WHERE " + f.whereSql + " GROUP BY t.hour_epoch, t.type_id ORDER BY t.hour_epoch ASC;";
+        std::string(kV3FromJoin) + "WHERE " + f.whereSql + " GROUP BY t.hour_epoch, t.type_id ORDER BY t.hour_epoch ASC;";
 
     std::unordered_map<int64_t, HourlyTrendPoint> buckets;
     std::vector<int64_t> orderedKeys;
 
     StmtGuard q;
     if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &q.stmt, nullptr) == SQLITE_OK) {
-        BindV2Filter(q.stmt, f);
+        BindV3Filter(q.stmt, f);
         while (sqlite3_step(q.stmt) == SQLITE_ROW) {
             int64_t hr = sqlite3_column_int64(q.stmt, 0);
             int tid = sqlite3_column_int(q.stmt, 1);
@@ -763,25 +995,33 @@ std::vector<AggregateRow> TrafficDatabase::QueryTopByDimensionEpoch(
     else if (dimension == "dest_port") expr = "(CASE t.proto_id WHEN 1 THEN 'UDP' WHEN 0 THEN 'TCP' ELSE 'OTHER' END) || '/' || CAST(t.dest_port AS TEXT)";
     else if (dimension == "rule") expr = "r.name";
     else if (dimension == "outbound") expr = "o.name";
+    else if (dimension == "client") expr = "CASE WHEN s.name != '' THEN s.name ELSE '127.0.0.1' END";
 
-    V2Filter f = BuildV2Filter(startEpoch, endEpoch, scope, searchKeyword, drill);
-    V2Filter scopeOnly = BuildV2Filter(startEpoch, endEpoch, scope, {}, drill);
+    V3Filter f = BuildV3Filter(startEpoch, endEpoch, scope, searchKeyword, drill);
+    V3Filter scopeOnly = BuildV3Filter(startEpoch, endEpoch, scope, {}, drill);
 
     int64_t grandTotal = 0;
     {
-        std::string sumSql = "SELECT COALESCE(SUM(t.upload_bytes + t.download_bytes), 0) " + std::string(kV2FromJoin) + "WHERE " + scopeOnly.whereSql + ";";
+        std::string sumSql = "SELECT COALESCE(SUM(t.upload_bytes + t.download_bytes), 0) " + std::string(kV3FromJoin) + "WHERE " + scopeOnly.whereSql + ";";
         StmtGuard sumStmt;
         if (sqlite3_prepare_v2(db_, sumSql.c_str(), -1, &sumStmt.stmt, nullptr) == SQLITE_OK) {
-            BindV2Filter(sumStmt.stmt, scopeOnly);
+            BindV3Filter(sumStmt.stmt, scopeOnly);
             if (sqlite3_step(sumStmt.stmt) == SQLITE_ROW) {
                 grandTotal = sqlite3_column_int64(sumStmt.stmt, 0);
             }
         }
     }
 
-    std::string sql = "SELECT " + expr + " AS dim_name, COALESCE(SUM(t.upload_bytes), 0) AS up_b, "
-                      "COALESCE(SUM(t.download_bytes), 0) AS down_b " + std::string(kV2FromJoin) +
-                      "WHERE " + f.whereSql + " GROUP BY dim_name ORDER BY (up_b + down_b) DESC";
+    std::string sql =
+        "SELECT " + expr + " AS dim_name, "
+        "COALESCE(SUM(t.upload_bytes), 0) AS up_b, "
+        "COALESCE(SUM(t.download_bytes), 0) AS down_b, "
+        "COALESCE(SUM(CASE WHEN t.type_id = 0 THEN t.upload_bytes + t.download_bytes ELSE 0 END), 0) AS proxy_b, "
+        "COALESCE(SUM(CASE WHEN t.type_id = 1 THEN t.upload_bytes + t.download_bytes ELSE 0 END), 0) AS direct_b, "
+        "COALESCE(SUM(CASE WHEN t.type_id = 2 THEN t.upload_bytes + t.download_bytes ELSE 0 END), 0) AS sys_b, "
+        "COALESCE(SUM(CASE WHEN t.type_id = 3 THEN t.upload_bytes + t.download_bytes ELSE 0 END), 0) AS rej_b " +
+        std::string(kV3FromJoin) +
+        "WHERE " + f.whereSql + " GROUP BY dim_name ORDER BY (up_b + down_b) DESC";
     if (limit > 0) sql += " LIMIT ?";
     sql += ";";
 
@@ -789,14 +1029,22 @@ std::vector<AggregateRow> TrafficDatabase::QueryTopByDimensionEpoch(
     {
         StmtGuard q;
         if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &q.stmt, nullptr) == SQLITE_OK) {
-            int nextIdx = BindV2Filter(q.stmt, f);
+            int nextIdx = BindV3Filter(q.stmt, f);
             if (limit > 0) sqlite3_bind_int(q.stmt, nextIdx, limit);
             while (sqlite3_step(q.stmt) == SQLITE_ROW) {
                 AggregateRow row;
                 row.name = ColText(q.stmt, 0, "<unknown>");
                 row.uploadBytes = sqlite3_column_int64(q.stmt, 1);
                 row.downloadBytes = sqlite3_column_int64(q.stmt, 2);
+                row.proxyBytes = sqlite3_column_int64(q.stmt, 3);
+                row.directBytes = sqlite3_column_int64(q.stmt, 4);
+                row.systemBytes = sqlite3_column_int64(q.stmt, 5);
+                row.rejectBytes = sqlite3_column_int64(q.stmt, 6);
                 row.sharePercent = grandTotal > 0 ? (row.TotalBytes() * 100.0 / static_cast<double>(grandTotal)) : 0.0;
+                if (dimension == "outbound") {
+                    row.primaryOutbound = row.name;
+                    row.outboundSummary = row.name;
+                }
                 topNames.insert(row.name);
                 out.push_back(std::move(row));
             }
@@ -806,10 +1054,10 @@ std::vector<AggregateRow> TrafficDatabase::QueryTopByDimensionEpoch(
     if (dimension != "outbound" && !out.empty()) {
         std::unordered_map<std::string, std::vector<std::pair<std::string, int64_t>>> obMap;
         std::string obSql = "SELECT " + expr + " AS dim_name, o.name, COALESCE(SUM(t.upload_bytes + t.download_bytes), 0) AS total_b " +
-                            std::string(kV2FromJoin) + "WHERE " + f.whereSql + " GROUP BY dim_name, o.name ORDER BY total_b DESC;";
+                            std::string(kV3FromJoin) + "WHERE " + f.whereSql + " GROUP BY dim_name, o.name ORDER BY total_b DESC;";
         StmtGuard obQ;
         if (sqlite3_prepare_v2(db_, obSql.c_str(), -1, &obQ.stmt, nullptr) == SQLITE_OK) {
-            BindV2Filter(obQ.stmt, f);
+            BindV3Filter(obQ.stmt, f);
             while (sqlite3_step(obQ.stmt) == SQLITE_ROW) {
                 std::string dName = ColText(obQ.stmt, 0, "<unknown>");
                 if (!topNames.count(dName)) continue;
@@ -823,6 +1071,7 @@ std::vector<AggregateRow> TrafficDatabase::QueryTopByDimensionEpoch(
             auto it = obMap.find(row.name);
             if (it != obMap.end() && !it->second.empty()) {
                 FormatOutboundDistribution(it->second, row.TotalBytes(), row.outboundSummary, row.outboundTooltip);
+                if (!it->second.empty()) row.primaryOutbound = it->second.front().first;
             }
         }
     }
@@ -841,22 +1090,28 @@ std::vector<ProcessTreeNode> TrafficDatabase::QueryProcessTreeEpoch(
     std::vector<ProcessTreeNode> nodes;
     if (!db_) return nodes;
 
-    V2Filter f = BuildV2Filter(startEpoch, endEpoch, scope, searchKeyword, drill);
-    V2Filter scopeOnly = BuildV2Filter(startEpoch, endEpoch, scope, {}, drill);
+    V3Filter f = BuildV3Filter(startEpoch, endEpoch, scope, searchKeyword, drill);
+    V3Filter scopeOnly = BuildV3Filter(startEpoch, endEpoch, scope, {}, drill);
 
     int64_t grandTotal = 0;
     {
-        std::string sumSql = "SELECT COALESCE(SUM(t.upload_bytes + t.download_bytes), 0) " + std::string(kV2FromJoin) + "WHERE " + scopeOnly.whereSql + ";";
+        std::string sumSql = "SELECT COALESCE(SUM(t.upload_bytes + t.download_bytes), 0) " + std::string(kV3FromJoin) + "WHERE " + scopeOnly.whereSql + ";";
         StmtGuard sumStmt;
         if (sqlite3_prepare_v2(db_, sumSql.c_str(), -1, &sumStmt.stmt, nullptr) == SQLITE_OK) {
-            BindV2Filter(sumStmt.stmt, scopeOnly);
+            BindV3Filter(sumStmt.stmt, scopeOnly);
             if (sqlite3_step(sumStmt.stmt) == SQLITE_ROW) grandTotal = sqlite3_column_int64(sumStmt.stmt, 0);
         }
     }
 
-    std::string procSql = "SELECT p.name, COALESCE(SUM(t.upload_bytes), 0) AS up_b, "
-                          "COALESCE(SUM(t.download_bytes), 0) AS down_b " + std::string(kV2FromJoin) +
-                          "WHERE " + f.whereSql + " GROUP BY p.name ORDER BY (up_b + down_b) DESC";
+    std::string procSql =
+        "SELECT p.name, COALESCE(SUM(t.upload_bytes), 0) AS up_b, "
+        "COALESCE(SUM(t.download_bytes), 0) AS down_b, "
+        "COALESCE(SUM(CASE WHEN t.type_id = 0 THEN t.upload_bytes + t.download_bytes ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN t.type_id = 1 THEN t.upload_bytes + t.download_bytes ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN t.type_id = 2 THEN t.upload_bytes + t.download_bytes ELSE 0 END), 0), "
+        "COALESCE(SUM(CASE WHEN t.type_id = 3 THEN t.upload_bytes + t.download_bytes ELSE 0 END), 0) " +
+        std::string(kV3FromJoin) +
+        "WHERE " + f.whereSql + " GROUP BY p.name ORDER BY (up_b + down_b) DESC";
     if (limit > 0) procSql += " LIMIT ?";
     procSql += ";";
 
@@ -864,13 +1119,17 @@ std::vector<ProcessTreeNode> TrafficDatabase::QueryProcessTreeEpoch(
     {
         StmtGuard q;
         if (sqlite3_prepare_v2(db_, procSql.c_str(), -1, &q.stmt, nullptr) == SQLITE_OK) {
-            int nextIdx = BindV2Filter(q.stmt, f);
+            int nextIdx = BindV3Filter(q.stmt, f);
             if (limit > 0) sqlite3_bind_int(q.stmt, nextIdx, limit);
             while (sqlite3_step(q.stmt) == SQLITE_ROW) {
                 ProcessTreeNode node;
                 node.process = ColText(q.stmt, 0, "<unknown>");
                 node.uploadBytes = sqlite3_column_int64(q.stmt, 1);
                 node.downloadBytes = sqlite3_column_int64(q.stmt, 2);
+                node.proxyBytes = sqlite3_column_int64(q.stmt, 3);
+                node.directBytes = sqlite3_column_int64(q.stmt, 4);
+                node.systemBytes = sqlite3_column_int64(q.stmt, 5);
+                node.rejectBytes = sqlite3_column_int64(q.stmt, 6);
                 node.sharePercent = grandTotal > 0
                     ? (static_cast<double>(node.TotalBytes()) * 100.0 / static_cast<double>(grandTotal))
                     : 0.0;
@@ -884,14 +1143,14 @@ std::vector<ProcessTreeNode> TrafficDatabase::QueryProcessTreeEpoch(
     std::unordered_map<size_t, std::unordered_map<std::string, int64_t>> obTotals;
     std::string childSql =
         "SELECT p.name, CASE WHEN h.name != '' THEN h.name ELSE t.dest_ip END AS host_disp, "
-        "t.dest_ip, t.dest_port, o.name, COALESCE(SUM(t.upload_bytes), 0) AS up_b, "
-        "COALESCE(SUM(t.download_bytes), 0) AS down_b " + std::string(kV2FromJoin) +
-        "WHERE " + f.whereSql + " GROUP BY p.name, host_disp, t.dest_ip, t.dest_port, o.name ORDER BY (up_b + down_b) DESC;";
+        "t.dest_ip, t.dest_port, o.name, t.type_id, COALESCE(SUM(t.upload_bytes), 0) AS up_b, "
+        "COALESCE(SUM(t.download_bytes), 0) AS down_b " + std::string(kV3FromJoin) +
+        "WHERE " + f.whereSql + " GROUP BY p.name, host_disp, t.dest_ip, t.dest_port, o.name, t.type_id ORDER BY (up_b + down_b) DESC;";
 
     {
         StmtGuard cq;
         if (sqlite3_prepare_v2(db_, childSql.c_str(), -1, &cq.stmt, nullptr) == SQLITE_OK) {
-            BindV2Filter(cq.stmt, f);
+            BindV3Filter(cq.stmt, f);
             while (sqlite3_step(cq.stmt) == SQLITE_ROW) {
                 std::string proc = ColText(cq.stmt, 0, "<unknown>");
                 auto it = procIdxMap.find(proc);
@@ -903,14 +1162,21 @@ std::vector<ProcessTreeNode> TrafficDatabase::QueryProcessTreeEpoch(
                 child.destIp = ColText(cq.stmt, 2);
                 child.destPort = sqlite3_column_int(cq.stmt, 3);
                 child.outbound = ColText(cq.stmt, 4);
-                child.uploadBytes = sqlite3_column_int64(cq.stmt, 5);
-                child.downloadBytes = sqlite3_column_int64(cq.stmt, 6);
+                int tid = sqlite3_column_int(cq.stmt, 5);
+                child.trafficType = IdToType(tid);
+                child.uploadBytes = sqlite3_column_int64(cq.stmt, 6);
+                child.downloadBytes = sqlite3_column_int64(cq.stmt, 7);
+                int64_t tot = child.TotalBytes();
+                if (tid == 0) child.proxyBytes = tot;
+                else if (tid == 1) child.directBytes = tot;
+                else if (tid == 2) child.systemBytes = tot;
+                else if (tid == 3) child.rejectBytes = tot;
                 child.sharePercent = grandTotal > 0
-                    ? (static_cast<double>(child.TotalBytes()) * 100.0 / static_cast<double>(grandTotal))
+                    ? (static_cast<double>(tot) * 100.0 / static_cast<double>(grandTotal))
                     : 0.0;
 
-                if (!child.outbound.empty() && child.TotalBytes() > 0) {
-                    obTotals[it->second][child.outbound] += child.TotalBytes();
+                if (!child.outbound.empty() && tot > 0) {
+                    obTotals[it->second][child.outbound] += tot;
                 }
                 nodes[it->second].children.push_back(std::move(child));
             }
@@ -926,6 +1192,7 @@ std::vector<ProcessTreeNode> TrafficDatabase::QueryProcessTreeEpoch(
         if (obIt != obTotals.end() && !obIt->second.empty()) {
             std::vector<std::pair<std::string, int64_t>> obVec(obIt->second.begin(), obIt->second.end());
             FormatOutboundDistribution(obVec, nodes[i].TotalBytes(), nodes[i].outboundSummary, nodes[i].outboundTooltip);
+            if (!obVec.empty()) nodes[i].primaryOutbound = obVec.front().first;
         }
     }
 
@@ -941,17 +1208,18 @@ std::vector<DetailedFlowRow> TrafficDatabase::QueryDetailedFlowsEpoch(
     std::vector<DetailedFlowRow> out;
     if (!db_) return out;
 
-    V2Filter f = BuildV2Filter(startEpoch, endEpoch, scope, {}, drill);
+    V3Filter f = BuildV3Filter(startEpoch, endEpoch, scope, {}, drill);
     std::string sql =
         "SELECT t.source_id, t.type_id, p.name, h.name, t.dest_ip, t.dest_port, t.proto_id, r.name, o.name, "
+        "s.name, t.inbound_port, it.name, "
         "COALESCE(SUM(t.upload_bytes), 0) AS up_b, COALESCE(SUM(t.download_bytes), 0) AS down_b " +
-        std::string(kV2FromJoin) + "WHERE " + f.whereSql +
-        " GROUP BY t.source_id, t.type_id, p.name, h.name, t.dest_ip, t.dest_port, t.proto_id, r.name, o.name "
+        std::string(kV3FromJoin) + "WHERE " + f.whereSql +
+        " GROUP BY t.source_id, t.type_id, p.name, h.name, t.dest_ip, t.dest_port, t.proto_id, r.name, o.name, s.name, t.inbound_port, it.name "
         "ORDER BY (up_b + down_b) DESC;";
 
     StmtGuard q;
     if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &q.stmt, nullptr) == SQLITE_OK) {
-        BindV2Filter(q.stmt, f);
+        BindV3Filter(q.stmt, f);
         while (sqlite3_step(q.stmt) == SQLITE_ROW) {
             DetailedFlowRow r;
             r.source = IdToSource(sqlite3_column_int(q.stmt, 0));
@@ -963,9 +1231,59 @@ std::vector<DetailedFlowRow> TrafficDatabase::QueryDetailedFlowsEpoch(
             r.protocol = IdToProto(sqlite3_column_int(q.stmt, 6));
             r.rule = ColText(q.stmt, 7);
             r.outbound = ColText(q.stmt, 8);
-            r.uploadBytes = sqlite3_column_int64(q.stmt, 9);
-            r.downloadBytes = sqlite3_column_int64(q.stmt, 10);
+            r.sourceIp = ColText(q.stmt, 9);
+            r.inboundPort = sqlite3_column_int(q.stmt, 10);
+            r.inboundType = ColText(q.stmt, 11);
+            r.uploadBytes = sqlite3_column_int64(q.stmt, 12);
+            r.downloadBytes = sqlite3_column_int64(q.stmt, 13);
             out.push_back(std::move(r));
+        }
+    }
+    return out;
+}
+
+std::vector<AggregateRow> TrafficDatabase::QueryInboundBreakdownEpoch(
+    std::optional<int64_t> startEpoch,
+    std::optional<int64_t> endEpoch,
+    const std::string& scope,
+    const DrillFilter& drill,
+    int limit) const {
+    std::lock_guard<std::mutex> lock(dbMutex_);
+    std::vector<AggregateRow> out;
+    if (!db_) return out;
+
+    V3Filter f = BuildV3Filter(startEpoch, endEpoch, scope, {}, drill);
+    std::string expr =
+        "CASE "
+        "WHEN it.name != '' AND t.inbound_port > 0 THEN it.name || ':' || CAST(t.inbound_port AS TEXT) "
+        "WHEN it.name != '' THEN it.name "
+        "WHEN t.inbound_port > 0 THEN 'PORT:' || CAST(t.inbound_port AS TEXT) "
+        "ELSE '<direct/legacy>' END";
+
+    std::string sql =
+        "SELECT " + expr + " AS in_label, COALESCE(SUM(t.upload_bytes), 0) AS up_b, COALESCE(SUM(t.download_bytes), 0) AS down_b " +
+        std::string(kV3FromJoin) + "WHERE " + f.whereSql +
+        " GROUP BY in_label ORDER BY (up_b + down_b) DESC";
+    if (limit > 0) sql += " LIMIT ?";
+    sql += ";";
+
+    int64_t total = 0;
+    StmtGuard q;
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &q.stmt, nullptr) == SQLITE_OK) {
+        int nextIdx = BindV3Filter(q.stmt, f);
+        if (limit > 0) sqlite3_bind_int(q.stmt, nextIdx, limit);
+        while (sqlite3_step(q.stmt) == SQLITE_ROW) {
+            AggregateRow r;
+            r.name = ColText(q.stmt, 0);
+            r.uploadBytes = sqlite3_column_int64(q.stmt, 1);
+            r.downloadBytes = sqlite3_column_int64(q.stmt, 2);
+            total += r.TotalBytes();
+            out.push_back(std::move(r));
+        }
+    }
+    if (total > 0) {
+        for (auto& r : out) {
+            r.sharePercent = static_cast<double>(r.TotalBytes()) * 100.0 / static_cast<double>(total);
         }
     }
     return out;
@@ -980,14 +1298,14 @@ bool TrafficDatabase::StreamRawHourlyFlows(
     std::lock_guard<std::mutex> lock(dbMutex_);
     if (!db_) return false;
 
-    V2Filter f = BuildV2Filter(startEpoch, endEpoch, scope, {}, {});
+    V3Filter f = BuildV3Filter(startEpoch, endEpoch, scope, {}, {});
 
     if (outGrandTotal) {
         *outGrandTotal = 0;
-        std::string sumSql = "SELECT COALESCE(SUM(t.upload_bytes + t.download_bytes), 0) " + std::string(kV2FromJoin) + "WHERE " + f.whereSql + ";";
+        std::string sumSql = "SELECT COALESCE(SUM(t.upload_bytes + t.download_bytes), 0) " + std::string(kV3FromJoin) + "WHERE " + f.whereSql + ";";
         StmtGuard sq;
         if (sqlite3_prepare_v2(db_, sumSql.c_str(), -1, &sq.stmt, nullptr) == SQLITE_OK) {
-            BindV2Filter(sq.stmt, f);
+            BindV3Filter(sq.stmt, f);
             if (sqlite3_step(sq.stmt) == SQLITE_ROW) {
                 *outGrandTotal = sqlite3_column_int64(sq.stmt, 0);
             }
@@ -996,12 +1314,12 @@ bool TrafficDatabase::StreamRawHourlyFlows(
 
     std::string sql =
         "SELECT t.hour_epoch, t.source_id, t.type_id, p.name, h.name, t.dest_ip, t.dest_port, t.proto_id, r.name, o.name, "
-        "t.upload_bytes, t.download_bytes " + std::string(kV2FromJoin) +
+        "s.name, t.inbound_port, it.name, t.upload_bytes, t.download_bytes " + std::string(kV3FromJoin) +
         "WHERE " + f.whereSql + " ORDER BY t.hour_epoch DESC, (t.upload_bytes + t.download_bytes) DESC;";
 
     StmtGuard q;
     if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &q.stmt, nullptr) != SQLITE_OK) return false;
-    BindV2Filter(q.stmt, f);
+    BindV3Filter(q.stmt, f);
     while (sqlite3_step(q.stmt) == SQLITE_ROW) {
         RawFlowExportRow r;
         r.hourBucket = LocalHourBucketFromEpoch(sqlite3_column_int64(q.stmt, 0));
@@ -1014,8 +1332,11 @@ bool TrafficDatabase::StreamRawHourlyFlows(
         r.protocol = IdToProto(sqlite3_column_int(q.stmt, 7));
         r.rule = ColText(q.stmt, 8);
         r.outbound = ColText(q.stmt, 9);
-        r.uploadBytes = sqlite3_column_int64(q.stmt, 10);
-        r.downloadBytes = sqlite3_column_int64(q.stmt, 11);
+        r.sourceIp = ColText(q.stmt, 10);
+        r.inboundPort = sqlite3_column_int(q.stmt, 11);
+        r.inboundType = ColText(q.stmt, 12);
+        r.uploadBytes = sqlite3_column_int64(q.stmt, 13);
+        r.downloadBytes = sqlite3_column_int64(q.stmt, 14);
         if (!onRow(r)) return false;
     }
     return true;
@@ -1106,7 +1427,7 @@ int TrafficDatabase::DeleteBeforeEpoch(int64_t cutoffEpoch, bool incrementalVacu
     bool ok = false;
     {
         StmtGuard del;
-        if (sqlite3_prepare_v2(db_, "DELETE FROM traffic_hourly_v2 WHERE hour_epoch < ?;", -1, &del.stmt, nullptr) == SQLITE_OK) {
+        if (sqlite3_prepare_v2(db_, "DELETE FROM traffic_hourly_v3 WHERE hour_epoch < ?;", -1, &del.stmt, nullptr) == SQLITE_OK) {
             sqlite3_bind_int64(del.stmt, 1, cutoffEpoch);
             if (sqlite3_step(del.stmt) == SQLITE_DONE) {
                 deleted = sqlite3_changes(db_);
@@ -1125,7 +1446,7 @@ int TrafficDatabase::DeleteBeforeEpoch(int64_t cutoffEpoch, bool incrementalVacu
     if (ok && deleted > 0) {
         int64_t minEp = 0;
         StmtGuard minQ;
-        if (sqlite3_prepare_v2(db_, "SELECT COALESCE(MIN(hour_epoch), 0) FROM traffic_hourly_v2;", -1, &minQ.stmt, nullptr) == SQLITE_OK) {
+        if (sqlite3_prepare_v2(db_, "SELECT COALESCE(MIN(hour_epoch), 0) FROM traffic_hourly_v3;", -1, &minQ.stmt, nullptr) == SQLITE_OK) {
             if (sqlite3_step(minQ.stmt) == SQLITE_ROW) minEp = sqlite3_column_int64(minQ.stmt, 0);
         }
         if (minEp <= 0) {
@@ -1158,9 +1479,9 @@ void TrafficDatabase::ClearAllData() {
     if (!db_) return;
     sqlite3_exec(db_,
         "BEGIN IMMEDIATE;"
-        "DELETE FROM traffic_hourly_v2;"
+        "DELETE FROM traffic_hourly_v3;"
         "DELETE FROM traffic_daily_rollup;"
-        "DELETE FROM dim_process; DELETE FROM dim_host; DELETE FROM dim_rule; DELETE FROM dim_outbound;"
+        "DELETE FROM dim_process; DELETE FROM dim_host; DELETE FROM dim_rule; DELETE FROM dim_outbound; DELETE FROM dim_source_ip; DELETE FROM dim_inbound_type;"
         "DELETE FROM schema_meta WHERE key IN ('first_seen_at', 'last_seen_at');"
         "COMMIT;",
         nullptr, nullptr, nullptr);
@@ -1168,6 +1489,8 @@ void TrafficDatabase::ClearAllData() {
     dimHostCache_.clear();
     dimRuleCache_.clear();
     dimOutboundCache_.clear();
+    dimSrcIpCache_.clear();
+    dimInTypeCache_.clear();
     sqlite3_exec(db_, "PRAGMA incremental_vacuum(400); PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
     Logger::Info("TrafficDatabase", "All historical traffic data cleared.");
 }
@@ -1189,7 +1512,7 @@ DbStats TrafficDatabase::GetDbStats() const {
         }
         return 0;
     };
-    st.hourlyRowCount = scalarInt("SELECT COUNT(*) FROM traffic_hourly_v2;");
+    st.hourlyRowCount = scalarInt("SELECT COUNT(*) FROM traffic_hourly_v3;");
     st.dailyRowCount  = scalarInt("SELECT COUNT(*) FROM traffic_daily_rollup;");
     st.processCount   = scalarInt("SELECT COUNT(*) FROM dim_process;");
 
@@ -1261,9 +1584,10 @@ bool TrafficDatabase::RestoreFrom(const std::wstring& srcPath) {
     }
     sqlite3_close(srcDb);
     if (ok) {
-        CreateV2TablesLocked();
+        CreateV3TablesLocked();
         LoadDimCachesLocked();
         MigrateFromV1IfNeededLocked();
+        MigrateFromV2IfNeededLocked();
         Logger::Info("TrafficDatabase", "Database restored successfully from " + srcUtf8);
     }
     return ok;

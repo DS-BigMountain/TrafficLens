@@ -856,16 +856,18 @@ LRESULT CALLBACK ModernHeaderSubclassProc(
                 Header_GetItem(hwnd, i, &hi);
 
                 bool rightAlign = (hi.fmt & HDF_JUSTIFYMASK) == HDF_RIGHT;
+                bool centerAlign = (hi.fmt & HDF_JUSTIFYMASK) == HDF_CENTER;
                 bool sortUp = (hi.fmt & HDF_SORTUP) != 0;
                 bool sortDown = (hi.fmt & HDF_SORTDOWN) != 0;
 
-                int padX = MulDiv(10, static_cast<int>(ctx->dpi), 96);
+                int itemW = irc.right - irc.left;
+                int padX = std::min(MulDiv(10, static_cast<int>(ctx->dpi), 96), std::max(2, itemW / 8));
                 RECT tr{ irc.left + padX, irc.top, irc.right - padX, irc.bottom - 1 };
                 if (sortUp || sortDown) {
                     {
                         Gdiplus::Graphics g(memDc);
                         g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-                        float sz = 9.0f * sf;
+                        float sz = 8.5f * sf;
                         float ix = static_cast<float>(tr.right) - sz;
                         float iy = static_cast<float>(tr.top) + (static_cast<float>(tr.bottom - tr.top) - sz) * 0.5f;
                         const auto& acc = ThemeManager::Accent();
@@ -880,11 +882,14 @@ LRESULT CALLBACK ModernHeaderSubclassProc(
                             g.DrawLines(&sp, pts, 3);
                         }
                     }
-                    tr.right -= MulDiv(14, static_cast<int>(ctx->dpi), 96);
+                    tr.right -= MulDiv(13, static_cast<int>(ctx->dpi), 96);
                 }
 
-                UINT fmt = (rightAlign ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
-                DrawTextW(memDc, textBuf, -1, &tr, fmt);
+                if (tr.right > tr.left) {
+                    UINT align = rightAlign ? DT_RIGHT : (centerAlign ? DT_CENTER : DT_LEFT);
+                    UINT fmt = align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+                    DrawTextW(memDc, textBuf, -1, &tr, fmt);
+                }
             }
 
             SelectObject(memDc, oldFont);

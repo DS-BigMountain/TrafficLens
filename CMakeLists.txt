@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(TrafficLens VERSION 1.3.0 LANGUAGES CXX)
+project(TrafficLens VERSION 1.3.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,6 +22,7 @@ set(SOURCES
     src/probes/EtwNetworkProbe.cpp
     src/probes/WatchRuleMatcher.cpp
     src/services/Localization.cpp
+    src/services/LanDeviceService.cpp
     src/services/ProcessPathService.cpp
     src/services/ProcessIconService.cpp
     src/services/ProxyRuleGenerator.cpp

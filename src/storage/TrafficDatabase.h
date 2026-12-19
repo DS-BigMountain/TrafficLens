@@ -73,6 +73,14 @@ public:
         const std::function<bool(const RawFlowExportRow&)>& onRow,
         int64_t* outGrandTotal = nullptr) const;
 
+    // 查询指定下钻上下文的入站方式分布（如 Mixed:7897 / HTTP:7897 / TUN / ETW）
+    std::vector<AggregateRow> QueryInboundBreakdownEpoch(
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope,
+        const DrillFilter& drill = {},
+        int limit = 16) const;
+
     // 兼容旧字符串桶接口（供平滑过渡）
     OverviewStats GetOverview(
         const std::optional<std::string>& startBucket,
@@ -134,12 +142,15 @@ private:
     mutable std::unordered_map<std::string, int64_t> dimHostCache_;
     mutable std::unordered_map<std::string, int64_t> dimRuleCache_;
     mutable std::unordered_map<std::string, int64_t> dimOutboundCache_;
+    mutable std::unordered_map<std::string, int64_t> dimSrcIpCache_;
+    mutable std::unordered_map<std::string, int64_t> dimInTypeCache_;
 
     void OpenAndInitializeLocked();
     bool CheckIntegrityLocked();
     void QuarantineCorruptDbLocked();
-    void CreateV2TablesLocked();
+    void CreateV3TablesLocked();
     void MigrateFromV1IfNeededLocked();
+    void MigrateFromV2IfNeededLocked();
     void LoadDimCachesLocked();
     int64_t GetOrCreateDimIdLocked(
         const char* table,

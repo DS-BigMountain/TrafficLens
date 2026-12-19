@@ -1,4 +1,5 @@
 #include "TelemetryCoordinator.h"
+#include "LanDeviceService.h"
 #include "Localization.h"
 #include "ProcessPathService.h"
 #include "../core/Logger.h"
@@ -24,7 +25,7 @@ TelemetryCoordinator::TelemetryCoordinator(ConfigStore& configStore, TrafficData
       config_(configStore.Load()),
       proxyProbe_(
           [this]() { return GetConfig(); },
-          [this]() { return IsUiActive(); },
+          [this]() { return IsUiActive() || HasActiveRateAlertRules(); },
           deduplicator_,
           [this](ProbeSnapshot s) { OnSnapshotAvailable(std::move(s)); }),
       etwProbe_(deduplicator_, [this](ProbeSnapshot s) { OnSnapshotAvailable(std::move(s)); }) {
@@ -36,7 +37,18 @@ TelemetryCoordinator::~TelemetryCoordinator() {
 }
 
 void TelemetryCoordinator::SetUiActive(bool active) {
-    uiActive_.store(active);
+    bool prev = uiActive_.exchange(active);
+    if (active && !prev) {
+        proxyProbe_.WakeUp();
+    }
+}
+
+bool TelemetryCoordinator::HasActiveRateAlertRules() const {
+    std::lock_guard<std::mutex> lock(configMutex_);
+    for (const auto& r : config_.watchRules) {
+        if (r.enabled && r.rateAlertBps > 0) return true;
+    }
+    return false;
 }
 
 void TelemetryCoordinator::SetAlertCallback(AlertCallback cb) {
@@ -57,6 +69,7 @@ void TelemetryCoordinator::ApplyDeduplicatorConfig(const AppConfig& cfg) {
 
 void TelemetryCoordinator::Start() {
     stopRequested_.store(false);
+    LanDeviceService::Start();
     ApplyProbeMode();
     if (!flushThread_.joinable()) {
         flushThread_ = std::thread([this]() { FlushLoop(); });
@@ -75,6 +88,7 @@ void TelemetryCoordinator::Stop() {
     if (synthThread_.joinable()) synthThread_.join();
     if (flushThread_.joinable()) flushThread_.join();
     FlushNow();
+    LanDeviceService::Shutdown();
 }
 
 void TelemetryCoordinator::UpdateConfig(const AppConfig& updated) {
@@ -153,7 +167,10 @@ void TelemetryCoordinator::OnSnapshotAvailable(ProbeSnapshot snap) {
                 hrEpoch,
                 d.hourBucket.empty() ? LocalHourBucketFromEpoch(hrEpoch) : d.hourBucket,
                 d.source, d.trafficType, d.process,
-                d.host, d.destIp, d.destPort, d.protocol, d.rule, d.outbound
+                d.host, d.destIp, d.destPort, d.protocol, d.rule, d.outbound,
+                d.sourceIp.empty() ? "127.0.0.1" : d.sourceIp,
+                d.inboundPort,
+                d.inboundType
             };
             auto& cur = pending_[key];
             cur.up += d.uploadBytes;
@@ -413,6 +430,16 @@ bool TelemetryCoordinator::MatchesBucketFilter(
     if (drill.outbound && !drill.outbound->empty() && k.outbound != *drill.outbound) return false;
     if (drill.destPort && k.destPort != *drill.destPort) return false;
     if (drill.protocol && !drill.protocol->empty() && !EqualsIgnoreCase(k.protocol, *drill.protocol)) return false;
+    if (drill.sourceIp && !drill.sourceIp->empty()) {
+        std::string ks = k.sourceIp.empty() ? "127.0.0.1" : k.sourceIp;
+        if (*drill.sourceIp == "127.0.0.1") {
+            if (ks != "127.0.0.1" && ks != "::1") return false;
+        } else if (ks != *drill.sourceIp) {
+            return false;
+        }
+    }
+    if (drill.inboundPort && k.inboundPort != *drill.inboundPort) return false;
+    if (drill.inboundType && !drill.inboundType->empty() && !EqualsIgnoreCase(k.inboundType, *drill.inboundType)) return false;
 
     std::string kw = TrimAscii(keyword);
     if (!kw.empty()) {
@@ -421,7 +448,8 @@ bool TelemetryCoordinator::MatchesBucketFilter(
             !ContainsIgnoreCase(k.destIp, kw) &&
             !ContainsIgnoreCase(std::to_string(k.destPort), kw) &&
             !ContainsIgnoreCase(k.rule, kw) &&
-            !ContainsIgnoreCase(k.outbound, kw)) {
+            !ContainsIgnoreCase(k.outbound, kw) &&
+            !LanDeviceService::MatchesClientKeyword(k.sourceIp, k.inboundType, k.inboundPort, kw)) {
             return false;
         }
     }
@@ -600,7 +628,16 @@ std::vector<AggregateRow> TelemetryCoordinator::QueryTopByDimensionMerged(
         else if (dimension == "dest_port") dimVal = k.protocol + "/" + std::to_string(k.destPort);
         else if (dimension == "rule") dimVal = k.rule;
         else if (dimension == "outbound") dimVal = k.outbound;
+        else if (dimension == "client") dimVal = k.sourceIp.empty() ? "127.0.0.1" : k.sourceIp;
         if (dimVal.empty()) dimVal = "<unknown>";
+
+        int64_t deltaTot = v.up + v.down;
+        auto addTypeBytes = [&](AggregateRow& dst) {
+            if (k.trafficType == "PROXY") dst.proxyBytes += deltaTot;
+            else if (k.trafficType == "DIRECT" || k.trafficType == "PASS") dst.directBytes += deltaTot;
+            else if (k.trafficType == "SYSTEM") dst.systemBytes += deltaTot;
+            else if (k.trafficType == "REJECT" || k.trafficType == "REJECT-DROP") dst.rejectBytes += deltaTot;
+        };
 
         auto it = nameMap.find(dimVal);
         if (it == nameMap.end()) {
@@ -608,12 +645,17 @@ std::vector<AggregateRow> TelemetryCoordinator::QueryTopByDimensionMerged(
             r.name = dimVal;
             r.uploadBytes = v.up;
             r.downloadBytes = v.down;
+            addTypeBytes(r);
+            r.primaryOutbound = (dimension == "outbound") ? dimVal : k.outbound;
             if (dimension != "outbound") r.outboundSummary = k.outbound + " 100%";
+            else r.outboundSummary = dimVal;
             nameMap[dimVal] = rows.size();
             rows.push_back(std::move(r));
         } else {
             rows[it->second].uploadBytes += v.up;
             rows[it->second].downloadBytes += v.down;
+            addTypeBytes(rows[it->second]);
+            if (rows[it->second].primaryOutbound.empty()) rows[it->second].primaryOutbound = k.outbound;
         }
         touched = true;
     }
@@ -665,12 +707,22 @@ std::vector<ProcessTreeNode> TelemetryCoordinator::QueryProcessTreeMerged(
         auto& node = nodes[pit->second];
         node.uploadBytes += v.up;
         node.downloadBytes += v.down;
+        int64_t deltaTot = v.up + v.down;
+        if (k.trafficType == "PROXY") node.proxyBytes += deltaTot;
+        else if (k.trafficType == "DIRECT" || k.trafficType == "PASS") node.directBytes += deltaTot;
+        else if (k.trafficType == "SYSTEM") node.systemBytes += deltaTot;
+        else if (k.trafficType == "REJECT" || k.trafficType == "REJECT-DROP") node.rejectBytes += deltaTot;
+        if (node.primaryOutbound.empty()) node.primaryOutbound = k.outbound;
         std::string hDisp = k.host.empty() ? k.destIp : k.host;
         bool foundChild = false;
         for (auto& ch : node.children) {
             if (ch.HostDisplay() == hDisp && ch.destIp == k.destIp && ch.destPort == k.destPort && ch.outbound == k.outbound) {
                 ch.uploadBytes += v.up;
                 ch.downloadBytes += v.down;
+                if (k.trafficType == "PROXY") ch.proxyBytes += deltaTot;
+                else if (k.trafficType == "DIRECT" || k.trafficType == "PASS") ch.directBytes += deltaTot;
+                else if (k.trafficType == "SYSTEM") ch.systemBytes += deltaTot;
+                else if (k.trafficType == "REJECT" || k.trafficType == "REJECT-DROP") ch.rejectBytes += deltaTot;
                 foundChild = true;
                 break;
             }
@@ -682,8 +734,13 @@ std::vector<ProcessTreeNode> TelemetryCoordinator::QueryProcessTreeMerged(
             ch.destIp = k.destIp;
             ch.destPort = k.destPort;
             ch.outbound = k.outbound;
+            ch.trafficType = k.trafficType;
             ch.uploadBytes = v.up;
             ch.downloadBytes = v.down;
+            if (k.trafficType == "PROXY") ch.proxyBytes = deltaTot;
+            else if (k.trafficType == "DIRECT" || k.trafficType == "PASS") ch.directBytes = deltaTot;
+            else if (k.trafficType == "SYSTEM") ch.systemBytes = deltaTot;
+            else if (k.trafficType == "REJECT" || k.trafficType == "REJECT-DROP") ch.rejectBytes = deltaTot;
             node.children.push_back(std::move(ch));
         }
         touched = true;
@@ -711,6 +768,52 @@ std::vector<ProcessTreeNode> TelemetryCoordinator::QueryProcessTreeMerged(
     return nodes;
 }
 
+std::vector<AggregateRow> TelemetryCoordinator::QueryInboundBreakdownMerged(
+    std::optional<int64_t> startEpoch,
+    std::optional<int64_t> endEpoch,
+    const std::string& scope,
+    const DrillFilter& drill,
+    int limit) const {
+    auto rows = database_.QueryInboundBreakdownEpoch(startEpoch, endEpoch, scope, drill, limit);
+    auto pend = SnapshotPending();
+    if (pend.empty()) return rows;
+
+    std::unordered_map<std::string, size_t> idxMap;
+    for (size_t i = 0; i < rows.size(); ++i) idxMap[rows[i].name] = i;
+
+    bool touched = false;
+    for (const auto& [k, v] : pend) {
+        if (!MatchesBucketFilter(k, startEpoch, endEpoch, scope, {}, drill)) continue;
+        std::string label = LanDeviceService::FormatInboundDisplay(k.inboundType, k.inboundPort);
+        if (label.empty()) label = "<direct/legacy>";
+        auto it = idxMap.find(label);
+        if (it == idxMap.end()) {
+            AggregateRow r;
+            r.name = label;
+            r.uploadBytes = v.up;
+            r.downloadBytes = v.down;
+            idxMap[label] = rows.size();
+            rows.push_back(std::move(r));
+        } else {
+            rows[it->second].uploadBytes += v.up;
+            rows[it->second].downloadBytes += v.down;
+        }
+        touched = true;
+    }
+    if (touched) {
+        std::sort(rows.begin(), rows.end(), [](const AggregateRow& a, const AggregateRow& b) {
+            return a.TotalBytes() > b.TotalBytes();
+        });
+        if (limit > 0 && static_cast<int>(rows.size()) > limit) rows.resize(static_cast<size_t>(limit));
+        int64_t total = 0;
+        for (const auto& r : rows) total += r.TotalBytes();
+        if (total > 0) {
+            for (auto& r : rows) r.sharePercent = static_cast<double>(r.TotalBytes()) * 100.0 / static_cast<double>(total);
+        }
+    }
+    return rows;
+}
+
 std::vector<WatchStatRow> TelemetryCoordinator::ComputeWatchStatsEpoch(
     std::optional<int64_t> startEpoch,
     std::optional<int64_t> endEpoch,
@@ -730,6 +833,9 @@ std::vector<WatchStatRow> TelemetryCoordinator::ComputeWatchStatsEpoch(
         f.protocol = k.protocol;
         f.rule = k.rule;
         f.outbound = k.outbound;
+        f.sourceIp = k.sourceIp;
+        f.inboundPort = k.inboundPort;
+        f.inboundType = k.inboundType;
         f.uploadBytes = v.up;
         f.downloadBytes = v.down;
         flows.push_back(std::move(f));

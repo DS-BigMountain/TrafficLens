@@ -402,7 +402,10 @@ inline std::string FormatDurationSeconds(int64_t seconds) {
     if (m < 60) return std::to_string(m) + "m " + std::to_string(s) + "s";
     int64_t h = m / 60;
     m %= 60;
-    return std::to_string(h) + "h " + std::to_string(m) + "m";
+    if (h < 24) return std::to_string(h) + "h " + std::to_string(m) + "m";
+    int64_t d = h / 24;
+    h %= 24;
+    return std::to_string(d) + "d " + std::to_string(h) + "h";
 }
 
 inline std::string GenerateShortId() {
@@ -555,6 +558,9 @@ struct TrafficBucketKey {
     std::string protocol;
     std::string rule;
     std::string outbound;
+    std::string sourceIp;
+    int inboundPort = 0;
+    std::string inboundType;
 
     bool operator==(const TrafficBucketKey& o) const {
         return hourEpoch == o.hourEpoch &&
@@ -566,7 +572,10 @@ struct TrafficBucketKey {
                destPort == o.destPort &&
                protocol == o.protocol &&
                rule == o.rule &&
-               outbound == o.outbound;
+               outbound == o.outbound &&
+               sourceIp == o.sourceIp &&
+               inboundPort == o.inboundPort &&
+               inboundType == o.inboundType;
     }
 };
 
@@ -584,6 +593,9 @@ struct TrafficBucketKeyHash {
         mix(h(k.protocol));
         mix(h(k.rule));
         mix(h(k.outbound));
+        mix(h(k.sourceIp));
+        mix(std::hash<int>{}(k.inboundPort));
+        mix(h(k.inboundType));
         return res;
     }
 };
@@ -605,6 +617,9 @@ struct TrafficDelta {
     std::string protocol;
     std::string rule;
     std::string outbound;
+    std::string sourceIp;
+    int inboundPort = 0;
+    std::string inboundType;
     int64_t uploadBytes = 0;
     int64_t downloadBytes = 0;
 };
@@ -618,6 +633,12 @@ struct LiveConnectionRow {
     std::string destIp;
     int destPort = 0;
     int srcPort = 0;
+    std::string sourceIp;     // 来源客户端 IP（本机/热点设备/同局域网设备）
+    std::string inboundIp;    // 本机被接入的监听 IP
+    int inboundPort = 0;      // 本机代理监听端口（如 7897 / 7890）
+    std::string inboundType;  // 入站方式（HTTP / Socks5 / Mixed / TUN / ETW 等）
+    std::string inboundName;  // Mihomo 入站监听器名称
+    int clientKind = 0;       // 0=Local, 1=Hotspot, 2=Lan
     std::string protocol;
     std::string rule;
     std::string outbound;
@@ -668,9 +689,13 @@ struct DrillFilter {
     std::optional<int> destPort;
     std::optional<std::string> rule;
     std::optional<std::string> outbound;
+    std::optional<std::string> sourceIp;
+    std::optional<int> inboundPort;
+    std::optional<std::string> inboundType;
 
     bool IsEmpty() const {
-        return !process && !host && !destIp && !protocol && !destPort && !rule && !outbound;
+        return !process && !host && !destIp && !protocol && !destPort && !rule && !outbound &&
+               !sourceIp && !inboundPort && !inboundType;
     }
     void Clear() {
         process.reset();
@@ -680,6 +705,9 @@ struct DrillFilter {
         destPort.reset();
         rule.reset();
         outbound.reset();
+        sourceIp.reset();
+        inboundPort.reset();
+        inboundType.reset();
     }
 };
 
@@ -700,7 +728,12 @@ struct AggregateRow {
     std::string name;
     int64_t uploadBytes = 0;
     int64_t downloadBytes = 0;
+    int64_t proxyBytes = 0;
+    int64_t directBytes = 0;
+    int64_t systemBytes = 0;
+    int64_t rejectBytes = 0;
     double sharePercent = 0.0;
+    std::string primaryOutbound;
     std::string outboundSummary;
     std::string outboundTooltip;
 
@@ -713,8 +746,13 @@ struct CombinedTrafficRow {
     std::string destIp;
     int destPort = 0;
     std::string outbound;
+    std::string trafficType;
     int64_t uploadBytes = 0;
     int64_t downloadBytes = 0;
+    int64_t proxyBytes = 0;
+    int64_t directBytes = 0;
+    int64_t systemBytes = 0;
+    int64_t rejectBytes = 0;
     double sharePercent = 0.0;
 
     int64_t TotalBytes() const { return uploadBytes + downloadBytes; }
@@ -723,10 +761,15 @@ struct CombinedTrafficRow {
 
 struct ProcessTreeNode {
     std::string process;
+    std::string primaryOutbound;
     std::string outboundSummary;
     std::string outboundTooltip;
     int64_t uploadBytes = 0;
     int64_t downloadBytes = 0;
+    int64_t proxyBytes = 0;
+    int64_t directBytes = 0;
+    int64_t systemBytes = 0;
+    int64_t rejectBytes = 0;
     double sharePercent = 0.0;
     std::vector<CombinedTrafficRow> children;
 
@@ -757,6 +800,9 @@ struct DetailedFlowRow {
     std::string protocol;
     std::string rule;
     std::string outbound;
+    std::string sourceIp;
+    int inboundPort = 0;
+    std::string inboundType;
     int64_t uploadBytes = 0;
     int64_t downloadBytes = 0;
 
@@ -777,6 +823,9 @@ struct RawFlowExportRow {
     std::string protocol;
     std::string rule;
     std::string outbound;
+    std::string sourceIp;
+    int inboundPort = 0;
+    std::string inboundType;
     int64_t uploadBytes = 0;
     int64_t downloadBytes = 0;
 

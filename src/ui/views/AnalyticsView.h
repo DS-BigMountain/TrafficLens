@@ -36,6 +36,9 @@ public:
     bool HandleMouseMove(POINT pt);
     void HandleMouseLeave();
     bool HandleLButtonDown(POINT pt);
+    bool HandleLButtonDblClk(POINT pt);
+    bool HandleRButtonDown(POINT pt);
+    bool HandleMouseWheel(POINT clientPt, int wheelDelta);
     bool HandleSetCursor(POINT clientPt);
 
 private:
@@ -48,8 +51,13 @@ private:
         int destPort = 0;
         std::string outbound;
         std::string outboundTooltip;
+        std::string primaryOutbound;
         int64_t uploadBytes = 0;
         int64_t downloadBytes = 0;
+        int64_t proxyBytes = 0;
+        int64_t directBytes = 0;
+        int64_t systemBytes = 0;
+        int64_t rejectBytes = 0;
         double sharePercent = 0.0;
         int childCount = 0;
 
@@ -62,18 +70,35 @@ private:
         std::wstring label;
     };
 
+    struct HitRectItem {
+        RECT rect{};
+        int index = -1;
+    };
+
     struct InspectorData {
         bool valid = false;
         std::string key;
         std::wstring title;
         std::wstring subtitle;
+        std::wstring deviceProfileLine;
         std::string iconProcess;
         int64_t totalBytes = 0;
         int64_t downloadBytes = 0;
         int64_t uploadBytes = 0;
+        int64_t proxyBytes = 0;
+        int64_t directBytes = 0;
+        int64_t systemBytes = 0;
+        int64_t rejectBytes = 0;
         double sharePercent = 0.0;
-        std::wstring outboundText;
+
+        // 实体基础下钻条件与关联维度（用于点击出站策略时联动重新筛选主要目标）
+        DrillFilter entityDrill;
+        std::string relatedDim = "host";
+        std::string selectedOutboundFilter;
         std::wstring relatedTitle;
+
+        std::vector<AggregateRow> inboundRows;
+        std::vector<AggregateRow> outboundRows;
         std::vector<AggregateRow> relatedRows;
         RowActionTarget target;
     };
@@ -94,8 +119,10 @@ private:
     RECT rcTabOutbound_{};
     RECT rcTabHost_{};
     RECT rcInspectorCard_{};
+    RECT rcInspScrollArea_{};
+    RECT rcInspClearOutbound_{};
     RECT rcDimDock_{};
-    RECT rcDimBtns_[6]{};
+    RECT rcDimBtns_[7]{};
     RECT rcTreeBtn_{};
     RECT rcFlatBtn_{};
     RECT rcLimitBtn_{};
@@ -105,6 +132,12 @@ private:
     std::vector<FilterChip> chips_;
     RECT rcInspActions_[4]{}; // 0=Drill, 1=Rule, 2=Watch, 3=Folder
 
+    // 取证检视滚动与命中热区（视口坐标系）
+    int inspScrollY_ = 0;
+    int inspContentH_ = 0;
+    std::vector<HitRectItem> inspOutboundHits_;
+    std::vector<HitRectItem> inspRelatedHits_;
+
     // 悬浮态
     int hoveredDim_ = -1;
     int hoveredMode_ = -1;
@@ -113,6 +146,9 @@ private:
     int hoveredChip_ = -1;
     int hoveredRouteTab_ = -1;
     int hoveredInspBtn_ = -1;
+    int hoveredInspOutbound_ = -1;
+    int hoveredInspRelated_ = -1;
+    bool hoveredInspClearOb_ = false;
 
     // 数据缓存
     std::vector<AggregateRow> flatRows_;
@@ -140,8 +176,12 @@ private:
     void RebuildBreadcrumbChips(HDC hdc);
     void ShowLimitPopupMenu();
     void DrillDownRow(int rowIdx);
+    void DrillDownRelatedItem(int relIdx);
     RowActionTarget BuildRowTarget(int rowIdx) const;
+    RowActionTarget BuildRelatedRowTarget(int relIdx) const;
     void RefreshInspectorForRow(int rowIdx);
+    void FetchInspectorRelatedAsync();
+    void ClampInspectorScroll();
     void PaintRouteCard(HDC hdc, Gdiplus::Graphics& g);
     void PaintInspector(HDC hdc, Gdiplus::Graphics& g);
 

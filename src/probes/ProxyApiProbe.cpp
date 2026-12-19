@@ -1,6 +1,7 @@
 #include "ProxyApiProbe.h"
 #include "../common/Json.h"
 #include "../core/Logger.h"
+#include "../services/LanDeviceService.h"
 #include "../services/Localization.h"
 #include "../services/ProcessPathService.h"
 #include <windows.h>
@@ -36,6 +37,12 @@ struct ConnMeta {
     std::string destIp;
     int destPort = 0;
     int srcPort = 0;
+    std::string sourceIp;
+    std::string inboundIp;
+    int inboundPort = 0;
+    std::string inboundType;
+    std::string inboundName;
+    int clientKind = 0; // 0=Local, 1=Hotspot, 2=Lan
     std::string protocol;
     std::string rule;
     std::string outbound;
@@ -102,10 +109,25 @@ ConnMeta ExtractMeta(const JsonValue& item) {
             ProcessPathService::RememberProcessPath(m.process, Utf8ToWide(procPath));
         }
 
+        m.sourceIp = LanDeviceService::NormalizeIp(GetJsonStr(*meta, "sourceIP"));
+        m.inboundIp = LanDeviceService::NormalizeIp(GetJsonStr(*meta, "inboundIP"));
+        std::string inPortStr = GetJsonStr(*meta, "inboundPort");
+        if (!inPortStr.empty()) m.inboundPort = std::atoi(inPortStr.c_str());
+        m.inboundName = GetJsonStr(*meta, "inboundName");
+        std::string typeStr = GetJsonStr(*meta, "type");
+        if (!typeStr.empty()) m.inboundType = std::move(typeStr);
+        else if (!m.inboundName.empty()) m.inboundType = m.inboundName;
+
+        ClientKind ckind = LanDeviceService::ClassifyClient(m.sourceIp);
+        m.clientKind = static_cast<int>(ckind);
+        if (ckind != ClientKind::Local && (m.process.empty() || m.process == "<system/unknown>")) {
+            m.process = LanDeviceService::BuildRemoteProcessTag(m.sourceIp, ckind);
+        }
+
         std::string sniffHost = GetJsonStr(*meta, "sniffHost");
         std::string hostStr = GetJsonStr(*meta, "host");
-        m.destIp = GetJsonStr(*meta, "destinationIP");
-        if (m.destIp.empty()) m.destIp = GetJsonStr(*meta, "remoteDestination");
+        m.destIp = LanDeviceService::NormalizeIp(GetJsonStr(*meta, "destinationIP"));
+        if (m.destIp.empty()) m.destIp = LanDeviceService::NormalizeIp(GetJsonStr(*meta, "remoteDestination"));
 
         if (!sniffHost.empty()) m.host = std::move(sniffHost);
         else if (!hostStr.empty()) m.host = std::move(hostStr);
@@ -250,6 +272,10 @@ void ProxyApiProbe::Stop() {
     h.statusKey = "Probe.Proxy.Stopped";
     SetHealth(std::move(h));
     Logger::Info("ProxyApiProbe", "ProxyApiProbe stopped.");
+}
+
+void ProxyApiProbe::WakeUp() {
+    sleepCv_.notify_all();
 }
 
 void ProxyApiProbe::WaitInterruptible(int milliseconds) {
@@ -926,6 +952,7 @@ bool ProxyApiProbe::RunTcpWebSocket(const AppConfig& cfg, const std::string& end
     std::string msgBuf;
     msgBuf.reserve(65536);
 
+    int consecutiveTimeouts = 0;
     while (!stopRequested_.load()) {
         AppConfig liveCfg = configProvider_();
         if (liveCfg.proxyEndpointMode != ProxyEndpointMode::ManualTcp || !liveCfg.useWebSocketProxy ||
@@ -937,9 +964,13 @@ bool ProxyApiProbe::RunTcpWebSocket(const AppConfig& cfg, const std::string& end
         WINHTTP_WEB_SOCKET_BUFFER_TYPE bufType = WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
         DWORD err = WinHttpWebSocketReceive(hWs, chunk.data(), static_cast<DWORD>(chunk.size()), &bytesRead, &bufType);
         if (err != ERROR_SUCCESS) {
-            if (err == ERROR_WINHTTP_TIMEOUT) continue;
+            if (err == ERROR_WINHTTP_TIMEOUT) {
+                if (++consecutiveTimeouts >= 6) break;
+                continue;
+            }
             break;
         }
+        consecutiveTimeouts = 0;
 
         if (bufType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
         if (bytesRead > 0) {
@@ -1129,6 +1160,9 @@ void ProxyApiProbe::ProcessConnectionsPayload(
             td.protocol = m.protocol;
             td.rule = m.rule;
             td.outbound = m.outbound;
+            td.sourceIp = (m.clientKind == static_cast<int>(ClientKind::Local)) ? "127.0.0.1" : m.sourceIp;
+            td.inboundPort = m.inboundPort;
+            td.inboundType = m.inboundType;
             td.uploadBytes = deltaUp;
             td.downloadBytes = deltaDown;
             snap.deltas.push_back(std::move(td));
@@ -1155,6 +1189,12 @@ void ProxyApiProbe::ProcessConnectionsPayload(
             lr.destIp = std::move(m.destIp);
             lr.destPort = m.destPort;
             lr.srcPort = m.srcPort;
+            lr.sourceIp = std::move(m.sourceIp);
+            lr.inboundIp = std::move(m.inboundIp);
+            lr.inboundPort = m.inboundPort;
+            lr.inboundType = std::move(m.inboundType);
+            lr.inboundName = std::move(m.inboundName);
+            lr.clientKind = m.clientKind;
             lr.protocol = std::move(m.protocol);
             lr.rule = std::move(m.rule);
             lr.outbound = std::move(m.outbound);

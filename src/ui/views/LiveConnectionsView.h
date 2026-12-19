@@ -53,12 +53,14 @@ private:
     RECT rcPauseBtn_{};
     RECT rcTableCard_{};
     RECT rcFilterDock_{};
-    RECT rcFilterBtns_[5]{};
+    RECT rcFilterBtns_[6]{};
+    RECT rcRemoteHint_{};
     RECT rcSearchBox_{};
     RECT rcSearchClear_{};
 
     // 悬浮态
     bool hoveredPause_ = false;
+    bool hoveredRemoteHint_ = false;
     int hoveredFilter_ = -1;
     bool hoveredSearchClear_ = false;
     int hoveredSparkSlot_ = -1;
@@ -71,9 +73,12 @@ private:
     int64_t nowEpochSec_ = 0;
     int64_t totalDownBps_ = 0;
     int64_t totalUpBps_ = 0;
+    int remoteFlowCount_ = 0;
+    int activeHotspotDeviceCount_ = 0;
     std::wstring dispBuf_;
 
     static std::string FormatTargetEndpoint(const LiveConnectionRow& c);
+    static std::string FormatClientCell(const LiveConnectionRow& c);
     void ApplyFilterAndSort();
     void SyncListView();
     RowActionTarget BuildRowTarget(int rowIdx) const;

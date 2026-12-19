@@ -111,7 +111,7 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
     if (req.mode == ExportMode::RawHourlyCsv) {
         const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
         ofs.write(reinterpret_cast<const char*>(bom), 3);
-        ofs << "HourBucket,Source,TrafficType,Process,ProcessPath,Host,DestIP,DestPort,Protocol,Rule,Outbound,WatchRules,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n";
+        ofs << "HourBucket,Source,TrafficType,SourceIP,InboundType,InboundPort,Process,ProcessPath,Host,DestIP,DestPort,Protocol,Rule,Outbound,WatchRules,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n";
     }
 
     char pctBuf[32];
@@ -137,6 +137,7 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
 
             std::string hostOut = req.anonymize ? HashAnonymize("host", f.host) : f.host;
             std::string ipOut = req.anonymize ? HashAnonymize("ip", f.destIp) : f.destIp;
+            std::string srcIpOut = req.anonymize ? HashAnonymize("src", f.sourceIp) : f.sourceIp;
             std::string pathOut = req.anonymize ? "" : procPath;
 
             int64_t total = f.TotalBytes();
@@ -147,7 +148,10 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
                 ofs << "{\"hour\":\"" << JsonEscape(f.hourBucket)
                     << "\",\"source\":\"" << JsonEscape(f.source)
                     << "\",\"type\":\"" << JsonEscape(f.trafficType)
-                    << "\",\"process\":\"" << JsonEscape(f.process)
+                    << "\",\"sourceIp\":\"" << JsonEscape(srcIpOut)
+                    << "\",\"inboundType\":\"" << JsonEscape(f.inboundType)
+                    << "\",\"inboundPort\":" << f.inboundPort
+                    << ",\"process\":\"" << JsonEscape(f.process)
                     << "\",\"host\":\"" << JsonEscape(hostOut)
                     << "\",\"destIp\":\"" << JsonEscape(ipOut)
                     << "\",\"destPort\":" << f.destPort
@@ -162,6 +166,9 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
                 ofs << CsvEscape(f.hourBucket) << ','
                     << CsvEscape(f.source) << ','
                     << CsvEscape(f.trafficType) << ','
+                    << CsvEscape(srcIpOut) << ','
+                    << CsvEscape(f.inboundType) << ','
+                    << f.inboundPort << ','
                     << CsvEscape(f.process) << ','
                     << CsvEscape(pathOut) << ','
                     << CsvEscape(hostOut) << ','

@@ -136,6 +136,8 @@ constexpr int IDC_R_CHIP_HOST = 2101;
 constexpr int IDC_R_CHIP_PROC = 2102;
 constexpr int IDC_R_CHIP_IP   = 2103;
 constexpr int IDC_R_CHIP_PORT = 2104;
+constexpr int IDC_R_CHIP_SRCIP = 2112;
+constexpr int IDC_R_CHIP_INPORT = 2113;
 constexpr int IDC_R_KERNEL    = 2105;
 constexpr int IDC_R_MATCH     = 2106;
 constexpr int IDC_R_VALUE     = 2107;
@@ -212,6 +214,14 @@ LRESULT CALLBACK RuleDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             } else if (id == IDC_R_CHIP_PORT && code == BN_CLICKED) {
                 SendMessageW(st->cmbMatch, CB_SETCURSEL, static_cast<WPARAM>(RuleMatchKind::DestPort), 0);
                 SetWindowTextW(st->edtValue, std::to_wstring(st->ctx.destPort).c_str());
+                st->UpdatePreview();
+            } else if (id == IDC_R_CHIP_SRCIP && code == BN_CLICKED) {
+                SendMessageW(st->cmbMatch, CB_SETCURSEL, static_cast<WPARAM>(RuleMatchKind::SrcIpCidr), 0);
+                SetWindowTextW(st->edtValue, Utf8ToWide(ProxyRuleGenerator::NormalizeValue(RuleMatchKind::SrcIpCidr, st->ctx.sourceIp)).c_str());
+                st->UpdatePreview();
+            } else if (id == IDC_R_CHIP_INPORT && code == BN_CLICKED) {
+                SendMessageW(st->cmbMatch, CB_SETCURSEL, static_cast<WPARAM>(RuleMatchKind::InboundPort), 0);
+                SetWindowTextW(st->edtValue, std::to_wstring(st->ctx.inboundPort).c_str());
                 st->UpdatePreview();
             } else if (id == IDC_R_KERNEL && code == CBN_SELCHANGE) {
                 SetWindowTextW(st->cmbTarget, L"");
@@ -883,10 +893,13 @@ void ShowRuleBuilderDialog(
     st.res.Init(dpi, th.bgCanvas, th.bgSurface, th.bgSurfaceAlt, th.bgMuted);
     auto S = [&](int px) { return st.res.S(px); };
 
+    bool hasSrcIpChip = ProxyRuleGenerator::IsUsableValue(ctx.sourceIp) && ctx.sourceIp != "127.0.0.1" && ctx.sourceIp != "::1";
+    bool hasInPortChip = ctx.inboundPort > 0;
     bool hasRootChip = !st.rootDomain.empty();
     bool hasFullHostChip = !st.rootDomain.empty() && st.rootDomain != ToLowerAscii(TrimAscii(ctx.host));
     bool hasChips = hasRootChip || ProxyRuleGenerator::IsUsableValue(ctx.process) ||
-                    ProxyRuleGenerator::IsUsableValue(ctx.destIp) || ctx.destPort > 0;
+                    ProxyRuleGenerator::IsUsableValue(ctx.destIp) || ctx.destPort > 0 ||
+                    hasSrcIpChip || hasInPortChip;
 
     int clientW = S(560);
     int clientH = S(hasChips ? 364 : 324);
@@ -923,8 +936,16 @@ void ShowRuleBuilderDialog(
         mkCtrl(L"BUTTON", Localization::TW("RuleDlg.ChipIp").c_str(), BS_OWNERDRAW, 0, chipX, y, S(82), S(28), IDC_R_CHIP_IP);
         chipX += S(88);
     }
-    if (ctx.destPort > 0) {
+    if (ctx.destPort > 0 && chipX + S(64) <= clientW - pad) {
         mkCtrl(L"BUTTON", Localization::TW("RuleDlg.ChipPort").c_str(), BS_OWNERDRAW, 0, chipX, y, S(64), S(28), IDC_R_CHIP_PORT);
+        chipX += S(70);
+    }
+    if (hasSrcIpChip && chipX + S(74) <= clientW - pad) {
+        mkCtrl(L"BUTTON", Localization::TW("RuleDlg.ChipSrcIp").c_str(), BS_OWNERDRAW, 0, chipX, y, S(74), S(28), IDC_R_CHIP_SRCIP);
+        chipX += S(80);
+    }
+    if (hasInPortChip && chipX + S(74) <= clientW - pad) {
+        mkCtrl(L"BUTTON", Localization::TW("RuleDlg.ChipInPort").c_str(), BS_OWNERDRAW, 0, chipX, y, S(74), S(28), IDC_R_CHIP_INPORT);
     }
     if (hasChips) y += S(40);
 
@@ -947,6 +968,8 @@ void ShowRuleBuilderDialog(
     SendMessageW(st.cmbMatch, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"PROCESS-PATH"));
     SendMessageW(st.cmbMatch, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"IP-CIDR"));
     SendMessageW(st.cmbMatch, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"DST-PORT"));
+    SendMessageW(st.cmbMatch, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"SRC-IP-CIDR"));
+    SendMessageW(st.cmbMatch, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"IN-PORT"));
     y += rowH;
 
     mkCtrl(L"STATIC", Localization::TW("RuleDlg.Value").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(24), 0);

@@ -1,4 +1,5 @@
 #include "LiveConnectionsView.h"
+#include "../../services/LanDeviceService.h"
 #include "../../services/Localization.h"
 #include "../ThemeManager.h"
 #include "../VectorGraphics.h"
@@ -12,12 +13,13 @@ bool PtIn(const RECT& r, POINT p) {
     return PtInRect(&r, p) != FALSE;
 }
 
-const char* kFilterLocKeys[5] = {
+const char* kFilterLocKeys[6] = {
     "Live.Filter.All",
     "Live.Filter.Transferring",
     "Live.Filter.Proxy",
     "Live.Filter.Direct",
-    "Live.Filter.System"
+    "Live.Filter.System",
+    "Live.Filter.Remote"
 };
 
 } // namespace
@@ -29,7 +31,7 @@ LiveConnectionsView::~LiveConnectionsView() {
 }
 
 void LiveConnectionsView::SaveColumnWidths() const {
-    if (lv_ && host_.onSaveColumnWidths) host_.onSaveColumnWidths("live_v3", lv_);
+    if (lv_ && host_.onSaveColumnWidths) host_.onSaveColumnWidths("live_v4", lv_);
 }
 
 std::string LiveConnectionsView::FormatTargetEndpoint(const LiveConnectionRow& c) {
@@ -39,24 +41,37 @@ std::string LiveConnectionsView::FormatTargetEndpoint(const LiveConnectionRow& c
     return c.EndpointDisplay();
 }
 
+std::string LiveConnectionsView::FormatClientCell(const LiveConnectionRow& c) {
+    std::string base = LanDeviceService::FormatClientDisplay(c.sourceIp, false);
+    std::string inb = LanDeviceService::FormatInboundDisplay(c.inboundType, c.inboundPort);
+    if (!inb.empty()) {
+        return base + " · " + inb;
+    }
+    return base;
+}
+
 void LiveConnectionsView::CreateControls() {
     auto& res = *host_.res;
     lv_ = VirtualListView::Create(host_.hwnd, host_.hInst, kIdList, res, host_.rowHeightImgList);
     ListView_SetExtendedListViewStyleEx(lv_, LVS_EX_LABELTIP, LVS_EX_LABELTIP);
 
     VirtualListView::SetColumns(lv_, {
-        { Localization::TW("Col.Type"), res.S(58), LVCFMT_LEFT },
-        { Localization::TW("Col.Process"), res.S(126), LVCFMT_LEFT },
-        { Localization::TW("Col.Target"), res.S(210), LVCFMT_LEFT },
-        { Localization::TW("Col.Protocol"), res.S(46), LVCFMT_CENTER },
-        { Localization::TW("Col.Rule"), res.S(124), LVCFMT_LEFT },
-        { Localization::TW("Col.Chain"), res.S(136), LVCFMT_LEFT },
-        { Localization::TW("Col.Duration"), res.S(54), LVCFMT_RIGHT },
+        { Localization::TW("Col.Type"), res.S(60), LVCFMT_LEFT },
+        { Localization::TW("Col.Process"), res.S(118), LVCFMT_LEFT },
+        { Localization::TW("Col.Client"), res.S(146), LVCFMT_LEFT },
+        { Localization::TW("Col.Target"), res.S(180), LVCFMT_LEFT },
+        { Localization::TW("Col.Protocol"), res.S(48), LVCFMT_CENTER },
+        { Localization::TW("Col.Rule"), res.S(112), LVCFMT_LEFT },
+        { Localization::TW("Col.Chain"), res.S(118), LVCFMT_LEFT },
+        { Localization::TW("Col.Duration"), res.S(78), LVCFMT_RIGHT },
         { Localization::TW("Col.DownRate"), res.S(82), LVCFMT_RIGHT },
-        { Localization::TW("Col.UpRate"), res.S(80), LVCFMT_RIGHT },
+        { Localization::TW("Col.UpRate"), res.S(78), LVCFMT_RIGHT },
         { Localization::TW("Col.Total"), res.S(78), LVCFMT_RIGHT }
     });
-    if (host_.onApplySavedColumnWidths) host_.onApplySavedColumnWidths("live_v3", lv_);
+    if (host_.onApplySavedColumnWidths) host_.onApplySavedColumnWidths("live_v4", lv_);
+    if (host_.state->liveSort.column < 0 || host_.state->liveSort.column > 10) {
+        host_.state->liveSort = { 8, false };
+    }
     VirtualListView::UpdateSortArrows(lv_, host_.state->liveSort);
 
     editSearch_ = CreateWindowExW(
@@ -92,6 +107,7 @@ void LiveConnectionsView::ApplyThemeAndLanguage() {
         VirtualListView::UpdateColumnHeaders(lv_, {
             Localization::TW("Col.Type"),
             Localization::TW("Col.Process"),
+            Localization::TW("Col.Client"),
             Localization::TW("Col.Target"),
             Localization::TW("Col.Protocol"),
             Localization::TW("Col.Rule"),
@@ -125,11 +141,12 @@ void LiveConnectionsView::Layout(const RECT& rc) {
     int gap = res.S(12);
     int pad = res.S(14);
 
-    // 1. 顶部实时带宽监控带（左侧实时 ↓/↑ 读数与暂停按钮，右侧 60s 实时波形图）
-    int heroH = res.S(112);
+    // 1. 顶部实时带宽监控带（左侧实时 ↓/↑ 读数、外接/热点提示与暂停按钮，右侧 60s 实时波形图）
+    int heroH = res.S(118);
     rcHeroCard_ = { rc.left, rc.top, rc.right, rc.top + heroH };
-    int leftPaneW = std::clamp<int>(W * 33 / 100, res.S(270), res.S(340));
-    rcPauseBtn_ = { rcHeroCard_.left + pad, rcHeroCard_.bottom - res.S(12) - res.S(28), rcHeroCard_.left + pad + res.S(86), rcHeroCard_.bottom - res.S(12) };
+    int leftPaneW = std::clamp<int>(W * 35 / 100, res.S(290), res.S(380));
+    rcPauseBtn_ = { rcHeroCard_.left + pad, rcHeroCard_.bottom - res.S(12) - res.S(28), rcHeroCard_.left + pad + res.S(84), rcHeroCard_.bottom - res.S(12) };
+    rcRemoteHint_ = { rcHeroCard_.left + pad, rcHeroCard_.top + res.S(58), rcHeroCard_.left + leftPaneW - res.S(10), rcHeroCard_.top + res.S(76) };
     rcSparkPlot_ = {
         rcHeroCard_.left + leftPaneW + res.S(14),
         rcHeroCard_.top + res.S(26),
@@ -146,12 +163,12 @@ void LiveConnectionsView::Layout(const RECT& rc) {
     int dockPad = res.S(3);
     int x = dockLeft + dockPad;
     HDC hdc = GetDC(host_.hwnd);
-    HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontMedium) : nullptr;
-    for (int i = 0; i < 5; ++i) {
+    HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontSmall) : nullptr;
+    for (int i = 0; i < 6; ++i) {
         std::wstring lbl = Localization::TW(kFilterLocKeys[i]);
-        SIZE sz{ res.S(48), res.S(16) };
+        SIZE sz{ res.S(46), res.S(16) };
         if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
-        int bw = std::max<int>(res.S(48), static_cast<int>(sz.cx) + res.S(18));
+        int bw = std::max<int>(res.S(44), static_cast<int>(sz.cx) + res.S(16));
         rcFilterBtns_[i] = { x, topY + dockPad, x + bw, topY + ctlH - dockPad };
         x += bw + res.S(2);
     }
@@ -161,22 +178,29 @@ void LiveConnectionsView::Layout(const RECT& rc) {
         ReleaseDC(host_.hwnd, hdc);
     }
 
-    int searchW = std::clamp<int>(static_cast<int>(rcTableCard_.right - pad - (rcFilterDock_.right + res.S(14))), res.S(180), res.S(320));
-    rcSearchBox_ = { rcTableCard_.right - pad - searchW, topY, rcTableCard_.right - pad, topY + ctlH };
+    int searchAvail = static_cast<int>(rcTableCard_.right - pad - (rcFilterDock_.right + res.S(12)));
+    int listTop = topY + ctlH + res.S(10);
+    if (searchAvail >= res.S(180)) {
+        int searchW = std::min<int>(searchAvail, res.S(360));
+        rcSearchBox_ = { rcTableCard_.right - pad - searchW, topY, rcTableCard_.right - pad, topY + ctlH };
+    } else {
+        int sY = topY + ctlH + res.S(8);
+        rcSearchBox_ = { rcTableCard_.left + pad, sY, rcTableCard_.right - pad, sY + ctlH };
+        listTop = sY + ctlH + res.S(10);
+    }
     int clearSz = res.S(20);
-    rcSearchClear_ = { rcSearchBox_.right - res.S(6) - clearSz, topY + (ctlH - clearSz) / 2, rcSearchBox_.right - res.S(6), topY + (ctlH + clearSz) / 2 };
+    rcSearchClear_ = { rcSearchBox_.right - res.S(6) - clearSz, rcSearchBox_.top + (ctlH - clearSz) / 2, rcSearchBox_.right - res.S(6), rcSearchBox_.top + (ctlH + clearSz) / 2 };
 
     if (editSearch_) {
         int editH = res.S(18);
         int editRight = host_.state->liveSearch.empty() ? (rcSearchBox_.right - res.S(8)) : (rcSearchClear_.left - res.S(4));
         MoveWindow(editSearch_,
             rcSearchBox_.left + res.S(28),
-            topY + (ctlH - editH) / 2 + res.S(1),
+            rcSearchBox_.top + (ctlH - editH) / 2 + res.S(1),
             std::max<int>(30, static_cast<int>(editRight - (rcSearchBox_.left + res.S(28)))),
             editH, TRUE);
     }
 
-    int listTop = topY + ctlH + res.S(10);
     if (lv_) {
         int lvW = std::max<int>(10, W - res.S(2));
         MoveWindow(lv_,
@@ -186,23 +210,26 @@ void LiveConnectionsView::Layout(const RECT& rc) {
             std::max<int>(10, static_cast<int>(rcTableCard_.bottom - listTop - res.S(2))),
             TRUE);
         VirtualListView::FitColumnsToWidth(lv_, {
-            { 0.00, res.S(64),  res.S(68) },  // Type pill
-            { 0.14, res.S(118), res.S(200) }, // Process
-            { 0.28, res.S(170), 0 },          // Target host:port
-            { 0.00, res.S(48),  res.S(52) },  // Protocol
-            { 0.16, res.S(108), 0 },          // Rule
-            { 0.16, res.S(118), 0 },          // Policy Chain
-            { 0.00, res.S(54),  res.S(62) },  // Duration
-            { 0.09, res.S(80),  res.S(114) }, // Down Rate
-            { 0.09, res.S(78),  res.S(112) }, // Up Rate
-            { 0.08, res.S(76),  res.S(110) }  // Total
+            { 0.00, res.S(60),  res.S(64) },  // Type pill
+            { 0.12, res.S(112), res.S(188) }, // Process
+            { 0.15, res.S(126), res.S(230) }, // Source Client / Inbound
+            { 0.22, res.S(155), 0 },          // Target host:port
+            { 0.00, res.S(46),  res.S(52) },  // Protocol
+            { 0.13, res.S(96),  0 },          // Rule
+            { 0.13, res.S(104), 0 },          // Policy Chain
+            { 0.04, res.S(76),  res.S(96) },  // Duration (never squeezed / wrapped)
+            { 0.07, res.S(80),  res.S(112) }, // Down Rate
+            { 0.07, res.S(78),  res.S(110) }, // Up Rate
+            { 0.07, res.S(76),  res.S(108) }  // Total
         }, lvW, res.dpi);
     }
 }
 
 void LiveConnectionsView::RefreshLive(bool forceWhenPaused) {
     rateHistory_ = host_.coordinator->GetRateHistory("ALL");
-    if (!host_.state->livePaused || forceWhenPaused || rawSnapshot_.empty()) {
+    activeHotspotDeviceCount_ = LanDeviceService::CountActiveHotspotDevices();
+    bool wasEmpty = rawSnapshot_.empty();
+    if (!host_.state->livePaused || forceWhenPaused || wasEmpty) {
         rawSnapshot_ = host_.coordinator->GetLiveConnections();
         nowEpochSec_ = CurrentUtcEpochSeconds();
     }
@@ -210,6 +237,9 @@ void LiveConnectionsView::RefreshLive(bool forceWhenPaused) {
     SyncListView();
     if (visible_) {
         InvalidateRect(host_.hwnd, &rcHeroCard_, FALSE);
+        if (wasEmpty && !rawSnapshot_.empty()) {
+            InvalidateRect(host_.hwnd, &rcTableCard_, FALSE);
+        }
     }
 }
 
@@ -250,14 +280,17 @@ void LiveConnectionsView::ApplyFilterAndSort() {
     filteredRows_.clear();
     totalDownBps_ = 0;
     totalUpBps_ = 0;
+    remoteFlowCount_ = 0;
     int fm = host_.state->liveFilterMode;
     std::string kw = host_.state->liveSearch;
 
     for (const auto& c : rawSnapshot_) {
+        if (c.clientKind != 0) ++remoteFlowCount_;
         if (fm == 1 && c.downloadRateBps <= 0 && c.uploadRateBps <= 0) continue;
         if (fm == 2 && !EqualsIgnoreCase(c.trafficType, "PROXY")) continue;
         if (fm == 3 && !EqualsIgnoreCase(c.trafficType, "DIRECT")) continue;
         if (fm == 4 && !EqualsIgnoreCase(c.trafficType, "SYSTEM")) continue;
+        if (fm == 5 && c.clientKind == 0) continue;
 
         if (!kw.empty()) {
             bool hit = ContainsIgnoreCase(c.process, kw)
@@ -267,7 +300,10 @@ void LiveConnectionsView::ApplyFilterAndSort() {
                 || ContainsIgnoreCase(c.protocol, kw)
                 || ContainsIgnoreCase(c.rule, kw)
                 || ContainsIgnoreCase(c.outbound, kw)
-                || ContainsIgnoreCase(c.chainSummary, kw);
+                || ContainsIgnoreCase(c.chainSummary, kw)
+                || ContainsIgnoreCase(c.inboundName, kw)
+                || ContainsIgnoreCase(c.inboundIp, kw)
+                || LanDeviceService::MatchesClientKeyword(c.sourceIp, c.inboundType, c.inboundPort, kw);
             if (!hit) continue;
         }
         totalDownBps_ += c.downloadRateBps;
@@ -276,7 +312,7 @@ void LiveConnectionsView::ApplyFilterAndSort() {
     }
 
     const auto& s = host_.state->liveSort;
-    int col = s.column < 0 ? 7 : s.column;
+    int col = (s.column < 0 || s.column > 10) ? 8 : s.column;
     bool asc = s.ascending;
     int64_t nowSec = nowEpochSec_;
 
@@ -285,24 +321,29 @@ void LiveConnectionsView::ApplyFilterAndSort() {
         switch (col) {
             case 0: cmp = _stricmp(a.trafficType.c_str(), b.trafficType.c_str()); break;
             case 1: cmp = _stricmp(a.process.c_str(), b.process.c_str()); break;
-            case 2: cmp = _stricmp(FormatTargetEndpoint(a).c_str(), FormatTargetEndpoint(b).c_str()); break;
-            case 3: cmp = _stricmp(a.protocol.c_str(), b.protocol.c_str()); break;
-            case 4: cmp = _stricmp(a.rule.c_str(), b.rule.c_str()); break;
-            case 5: {
+            case 2: {
+                if (a.clientKind != b.clientKind) cmp = (a.clientKind > b.clientKind) ? -1 : 1;
+                else cmp = _stricmp(a.sourceIp.c_str(), b.sourceIp.c_str());
+                break;
+            }
+            case 3: cmp = _stricmp(FormatTargetEndpoint(a).c_str(), FormatTargetEndpoint(b).c_str()); break;
+            case 4: cmp = _stricmp(a.protocol.c_str(), b.protocol.c_str()); break;
+            case 5: cmp = _stricmp(a.rule.c_str(), b.rule.c_str()); break;
+            case 6: {
                 const std::string& ca = a.chainSummary.empty() ? a.outbound : a.chainSummary;
                 const std::string& cb = b.chainSummary.empty() ? b.outbound : b.chainSummary;
                 cmp = _stricmp(ca.c_str(), cb.c_str());
                 break;
             }
-            case 6: {
+            case 7: {
                 int64_t da = a.startedEpochSec > 0 ? std::max<int64_t>(0, nowSec - a.startedEpochSec) : 0;
                 int64_t db = b.startedEpochSec > 0 ? std::max<int64_t>(0, nowSec - b.startedEpochSec) : 0;
                 cmp = (da < db) ? -1 : (da > db ? 1 : 0);
                 break;
             }
-            case 7: cmp = (a.downloadRateBps < b.downloadRateBps) ? -1 : (a.downloadRateBps > b.downloadRateBps ? 1 : 0); break;
-            case 8: cmp = (a.uploadRateBps < b.uploadRateBps) ? -1 : (a.uploadRateBps > b.uploadRateBps ? 1 : 0); break;
-            case 9: cmp = (a.TotalBytes() < b.TotalBytes()) ? -1 : (a.TotalBytes() > b.TotalBytes() ? 1 : 0); break;
+            case 8: cmp = (a.downloadRateBps < b.downloadRateBps) ? -1 : (a.downloadRateBps > b.downloadRateBps ? 1 : 0); break;
+            case 9: cmp = (a.uploadRateBps < b.uploadRateBps) ? -1 : (a.uploadRateBps > b.uploadRateBps ? 1 : 0); break;
+            case 10: cmp = (a.TotalBytes() < b.TotalBytes()) ? -1 : (a.TotalBytes() > b.TotalBytes() ? 1 : 0); break;
             default: break;
         }
         if (cmp == 0) cmp = (a.TotalBytes() < b.TotalBytes()) ? -1 : (a.TotalBytes() > b.TotalBytes() ? 1 : 0);
@@ -335,6 +376,9 @@ RowActionTarget LiveConnectionsView::BuildRowTarget(int rowIdx) const {
     t.host = c.host;
     t.destIp = c.destIp;
     t.destPort = c.destPort;
+    t.sourceIp = c.sourceIp;
+    t.inboundPort = c.inboundPort;
+    t.inboundType = c.inboundType;
     t.protocol = c.protocol;
     t.rule = c.rule;
     t.outbound = c.outbound;
@@ -365,8 +409,17 @@ void LiveConnectionsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     SelectObject(hdc, res.fontMedium);
     SetTextColor(hdc, totalUpBps_ > 0 ? pal.seriesDirect : pal.textSecondary);
     std::wstring upTxt = L"↑ " + FormatRateW(totalUpBps_);
-    RECT urc = { rcHeroCard_.left + pad, rcHeroCard_.top + res.S(42), splitX - res.S(8), rcHeroCard_.top + res.S(64) };
+    RECT urc = { rcHeroCard_.left + pad, rcHeroCard_.top + res.S(38), splitX - res.S(8), rcHeroCard_.top + res.S(58) };
     DrawTextW(hdc, upTxt.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // 外接局域网 / 热点设备活跃摘要（可点击一键筛选）
+    SelectObject(hdc, res.fontSmall);
+    bool hasRemote = (remoteFlowCount_ > 0 || activeHotspotDeviceCount_ > 0);
+    SetTextColor(hdc, (hasRemote || hoveredRemoteHint_) ? acc.base : pal.textMuted);
+    std::wstring remTxt = Localization::F2W("Client.RemoteSummary",
+        std::to_wstring(remoteFlowCount_), std::to_wstring(activeHotspotDeviceCount_));
+    RECT rrc = rcRemoteHint_;
+    DrawTextW(hdc, remTxt.c_str(), -1, &rrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // 暂停/继续按钮 + 活跃数
     bool paused = host_.state->livePaused;
@@ -400,7 +453,7 @@ void LiveConnectionsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     // 2. 下半区连接表卡片
     DrawElevatedCard(g, rcTableCard_, res.Sf(6.0f));
     DrawRoundRectAA(g, rcFilterDock_, res.Sf(5.0f), ToGpColor(pal.bgDockTrack), ToGpColor(pal.borderSubtle), 1.0f);
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         bool active = (host_.state->liveFilterMode == i);
         bool hov = (hoveredFilter_ == i);
         if (active) DrawRoundRectAA(g, rcFilterBtns_[i], res.Sf(4.0f), ToGpColor(pal.bgSurface), ToGpColor(pal.borderSubtle), 1.0f);
@@ -468,11 +521,12 @@ bool LiveConnectionsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
             switch (di->item.iSubItem) {
                 case 0: dispBuf_ = Utf8ToWide(c.trafficType); break;
                 case 1: dispBuf_ = Utf8ToWide(c.process); break;
-                case 2: dispBuf_ = Utf8ToWide(FormatTargetEndpoint(c)); break;
-                case 3: dispBuf_ = Utf8ToWide(c.protocol); break;
-                case 4: dispBuf_ = Utf8ToWide(c.rule.empty() ? "-" : c.rule); break;
-                case 5: dispBuf_ = Utf8ToWide(c.chainSummary.empty() ? c.outbound : c.chainSummary); break;
-                case 6: {
+                case 2: dispBuf_ = Utf8ToWide(FormatClientCell(c)); break;
+                case 3: dispBuf_ = Utf8ToWide(FormatTargetEndpoint(c)); break;
+                case 4: dispBuf_ = Utf8ToWide(c.protocol); break;
+                case 5: dispBuf_ = Utf8ToWide(c.rule.empty() ? "-" : c.rule); break;
+                case 6: dispBuf_ = Utf8ToWide(c.chainSummary.empty() ? c.outbound : c.chainSummary); break;
+                case 7: {
                     if (c.startedEpochSec > 0) {
                         int64_t age = std::max<int64_t>(0, nowEpochSec_ - c.startedEpochSec);
                         dispBuf_ = Utf8ToWide(FormatDurationSeconds(age));
@@ -481,9 +535,9 @@ bool LiveConnectionsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
                     }
                     break;
                 }
-                case 7: dispBuf_ = c.downloadRateBps > 0 ? FormatRateW(c.downloadRateBps) : L"-"; break;
-                case 8: dispBuf_ = c.uploadRateBps > 0 ? FormatRateW(c.uploadRateBps) : L"-"; break;
-                case 9: dispBuf_ = FormatBytesW(c.TotalBytes()); break;
+                case 8: dispBuf_ = c.downloadRateBps > 0 ? FormatRateW(c.downloadRateBps) : L"-"; break;
+                case 9: dispBuf_ = c.uploadRateBps > 0 ? FormatRateW(c.uploadRateBps) : L"-"; break;
+                case 10: dispBuf_ = FormatBytesW(c.TotalBytes()); break;
                 default: dispBuf_.clear(); break;
             }
             wcsncpy_s(di->item.pszText, di->item.cchTextMax, dispBuf_.c_str(), _TRUNCATE);
@@ -498,7 +552,7 @@ bool LiveConnectionsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
         if (s.column == lv->iSubItem) s.ascending = !s.ascending;
         else {
             s.column = lv->iSubItem;
-            s.ascending = (lv->iSubItem <= 5);
+            s.ascending = (lv->iSubItem <= 6);
         }
         VirtualListView::UpdateSortArrows(lv_, s);
         ApplyFilterAndSort();
@@ -512,9 +566,14 @@ bool LiveConnectionsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
         if (sel >= 0 && sel < static_cast<int>(filteredRows_.size())) {
             const auto& c = filteredRows_[sel];
             DrillFilter df;
-            if (!c.process.empty()) df.process = c.process;
-            if (!c.host.empty()) df.host = c.host;
-            host_.onDrillIntoAnalytics(1, df);
+            if (c.clientKind != 0 && !c.sourceIp.empty()) {
+                df.sourceIp = c.sourceIp;
+                host_.onDrillIntoAnalytics(1, df);
+            } else {
+                if (!c.process.empty()) df.process = c.process;
+                if (!c.host.empty()) df.host = c.host;
+                host_.onDrillIntoAnalytics(1, df);
+            }
         }
         outResult = 0;
         return true;
@@ -566,10 +625,53 @@ LRESULT LiveConnectionsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
+            // 显式单行自绘来源/接入列、协议列与时长列，彻底杜绝窄列换行挤压
+            if (cd->iSubItem == 2 || cd->iSubItem == 4 || cd->iSubItem == 7) {
+                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
+                std::wstring txt;
+                COLORREF fg = pal.textSecondary;
+                UINT align = DT_LEFT;
+                HFONT useFont = host_.res->fontRegular;
+                if (cd->iSubItem == 2) {
+                    txt = Utf8ToWide(FormatClientCell(c));
+                    if (c.clientKind == 1) {
+                        fg = pal.warnFg;
+                        useFont = host_.res->fontMedium;
+                    } else if (c.clientKind == 2) {
+                        fg = ThemeManager::Accent().base;
+                        useFont = host_.res->fontMedium;
+                    } else {
+                        fg = pal.textSecondary;
+                    }
+                    align = DT_LEFT;
+                } else if (cd->iSubItem == 4) {
+                    txt = Utf8ToWide(c.protocol);
+                    fg = pal.textSecondary;
+                    align = DT_CENTER;
+                } else {
+                    if (c.startedEpochSec > 0) {
+                        int64_t age = std::max<int64_t>(0, nowEpochSec_ - c.startedEpochSec);
+                        txt = Utf8ToWide(FormatDurationSeconds(age));
+                    } else {
+                        txt = L"-";
+                    }
+                    fg = pal.textSecondary;
+                    align = DT_RIGHT;
+                }
+                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, useFont);
+                SetBkMode(cd->nmcd.hdc, TRANSPARENT);
+                SetTextColor(cd->nmcd.hdc, fg);
+                RECT tr = cellRc;
+                tr.left += host_.res->S(6);
+                tr.right -= host_.res->S(6);
+                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(cd->nmcd.hdc, oldF);
+                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                return CDRF_SKIPDEFAULT;
+            }
             COLORREF fg = pal.textBody;
-            if (cd->iSubItem == 7) fg = c.downloadRateBps > 0 ? pal.seriesProxy : pal.textMuted;
-            else if (cd->iSubItem == 8) fg = c.uploadRateBps > 0 ? pal.seriesDirect : pal.textMuted;
-            else if (cd->iSubItem == 3 || cd->iSubItem == 6) fg = pal.textSecondary;
+            if (cd->iSubItem == 8) fg = c.downloadRateBps > 0 ? pal.seriesProxy : pal.textMuted;
+            else if (cd->iSubItem == 9) fg = c.uploadRateBps > 0 ? pal.seriesDirect : pal.textMuted;
             VirtualListView::ApplySubItemColors(cd, bg, fg);
             return CDRF_NEWFONT;
         }
@@ -584,11 +686,14 @@ bool LiveConnectionsView::HandleMouseMove(POINT pt) {
     bool np = PtIn(rcPauseBtn_, pt);
     if (np != hoveredPause_) { hoveredPause_ = np; InvalidateRect(host_.hwnd, &rcHeroCard_, FALSE); changed = true; }
 
+    bool nrh = PtIn(rcRemoteHint_, pt);
+    if (nrh != hoveredRemoteHint_) { hoveredRemoteHint_ = nrh; InvalidateRect(host_.hwnd, &rcHeroCard_, FALSE); changed = true; }
+
     int nsp = SparklineChart::HitTestSlot(rcSparkPlot_, pt);
     if (nsp != hoveredSparkSlot_) { hoveredSparkSlot_ = nsp; InvalidateRect(host_.hwnd, &rcHeroCard_, FALSE); }
 
     int nf = -1;
-    for (int i = 0; i < 5; ++i) if (PtIn(rcFilterBtns_[i], pt)) { nf = i; break; }
+    for (int i = 0; i < 6; ++i) if (PtIn(rcFilterBtns_[i], pt)) { nf = i; break; }
     if (nf != hoveredFilter_) { hoveredFilter_ = nf; InvalidateRect(host_.hwnd, &rcTableCard_, FALSE); changed = true; }
 
     bool nc = !host_.state->liveSearch.empty() && PtIn(rcSearchClear_, pt);
@@ -598,8 +703,9 @@ bool LiveConnectionsView::HandleMouseMove(POINT pt) {
 }
 
 void LiveConnectionsView::HandleMouseLeave() {
-    bool dirty = (hoveredPause_ || hoveredFilter_ != -1 || hoveredSearchClear_ || hoveredSparkSlot_ != -1);
+    bool dirty = (hoveredPause_ || hoveredRemoteHint_ || hoveredFilter_ != -1 || hoveredSearchClear_ || hoveredSparkSlot_ != -1);
     hoveredPause_ = false;
+    hoveredRemoteHint_ = false;
     hoveredFilter_ = -1;
     hoveredSearchClear_ = false;
     hoveredSparkSlot_ = -1;
@@ -609,7 +715,15 @@ void LiveConnectionsView::HandleMouseLeave() {
 bool LiveConnectionsView::HandleLButtonDown(POINT pt) {
     if (!visible_) return false;
     if (PtIn(rcPauseBtn_, pt)) { TogglePause(); return true; }
-    for (int i = 0; i < 5; ++i) {
+    if (PtIn(rcRemoteHint_, pt)) {
+        host_.state->liveFilterMode = (host_.state->liveFilterMode == 5) ? 0 : 5;
+        ApplyFilterAndSort();
+        SyncListView();
+        InvalidateRect(host_.hwnd, &rcTableCard_, FALSE);
+        InvalidateRect(host_.hwnd, &rcHeroCard_, FALSE);
+        return true;
+    }
+    for (int i = 0; i < 6; ++i) {
         if (PtIn(rcFilterBtns_[i], pt)) {
             if (host_.state->liveFilterMode != i) {
                 host_.state->liveFilterMode = i;
@@ -637,8 +751,8 @@ bool LiveConnectionsView::HandleLButtonDown(POINT pt) {
 
 bool LiveConnectionsView::HandleSetCursor(POINT clientPt) {
     if (!visible_) return false;
-    if (PtIn(rcPauseBtn_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
-    for (int i = 0; i < 5; ++i) if (PtIn(rcFilterBtns_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+    if (PtIn(rcPauseBtn_, clientPt) || PtIn(rcRemoteHint_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+    for (int i = 0; i < 6; ++i) if (PtIn(rcFilterBtns_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
     if (!host_.state->liveSearch.empty() && PtIn(rcSearchClear_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
     return false;
 }

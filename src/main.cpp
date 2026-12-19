@@ -132,6 +132,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     auto ensureAndShowMainWindow = [&](int jumpNav = -1) {
         pendingMainWinRelease = false;
         SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+        coordinator.SetUiActive(true);
         if (jumpNav >= 0) uiState.activeNav = jumpNav;
         if (!mainWin) {
             mainWin = std::make_unique<MainWindow>(

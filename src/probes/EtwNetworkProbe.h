@@ -43,6 +43,7 @@ private:
         uint32_t size = 0;
         std::array<uint8_t, 16> destIp{};
         uint16_t destPort = 0;
+        uint16_t localPort = 0;
         uint8_t flags = 0; // bit0=isIpv6, bit1=isUdp, bit2=isSend
     };
 
@@ -50,6 +51,7 @@ private:
         uint32_t pid = 0;
         std::array<uint8_t, 16> destIp{};
         uint16_t destPort = 0;
+        uint16_t localPort = 0;
         uint8_t isIpv6 = 0;
         uint8_t isUdp = 0;
 
@@ -66,6 +68,7 @@ private:
             mix(std::hash<uint64_t>{}(lo));
             mix(std::hash<uint64_t>{}(hi));
             mix(static_cast<size_t>((k.destPort << 2) | (k.isIpv6 << 1) | k.isUdp));
+            mix(static_cast<size_t>(k.localPort));
             return r;
         }
     };

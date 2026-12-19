@@ -94,8 +94,15 @@ private:
     RECT rcLiveFooter_{};
     RECT rcProbeFooter_{};
 
+    struct ScopeBtn {
+        RECT rect{};
+        std::string scope;
+        const char* locKey = nullptr;
+    };
+
     RECT rcHeader_{};
-    RECT rcScopePill_{};
+    RECT rcScopeDock_{};
+    std::vector<ScopeBtn> scopeBtns_;
     RECT rcRangeDock_{};
     RECT rcRangeBtns_[5]{};
     RECT rcBtnRefresh_{};
@@ -105,7 +112,7 @@ private:
     // 悬浮态
     int hoveredNav_ = -1;
     bool hoveredProbe_ = false;
-    bool hoveredScope_ = false;
+    int hoveredScopeIdx_ = -1;
     int hoveredRange_ = -1;
     int hoveredTool_ = -1; // 0=Refresh, 1=Export
 
@@ -130,7 +137,6 @@ private:
     void PaintSidebar(HDC hdc, Gdiplus::Graphics& g);
     void PaintContextHeader(HDC hdc, Gdiplus::Graphics& g);
 
-    void ShowScopeMenu();
     void OpenCustomDateRangePopup();
     void OpenProbeHealthPopup();
     void OpenExportFlow();

@@ -28,6 +28,7 @@ public:
 
     void Start();
     void Stop();
+    void WakeUp();
 
     bool IsRunning() const { return running_.load(); }
     std::string StatusText() const;

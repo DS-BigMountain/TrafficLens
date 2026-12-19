@@ -92,13 +92,13 @@ std::string ProxyRuleGenerator::NormalizeValue(RuleMatchKind kind, const std::st
     std::string v = TrimAscii(raw);
     if (v.empty()) return {};
 
-    if (kind == RuleMatchKind::IpCidr) {
+    if (kind == RuleMatchKind::IpCidr || kind == RuleMatchKind::SrcIpCidr) {
         if (v.find('/') != std::string::npos) return v;
         bool isV6 = false;
         if (CompiledWatchRule::IsValidIpAddress(v, &isV6)) {
             return isV6 ? (v + "/128") : (v + "/32");
         }
-    } else if (kind == RuleMatchKind::DestPort) {
+    } else if (kind == RuleMatchKind::DestPort || kind == RuleMatchKind::InboundPort) {
         size_t slash = v.find_last_of('/');
         if (slash != std::string::npos && slash + 1 < v.size()) {
             v = v.substr(slash + 1);
@@ -110,8 +110,17 @@ std::string ProxyRuleGenerator::NormalizeValue(RuleMatchKind kind, const std::st
 std::pair<RuleMatchKind, std::string> ProxyRuleGenerator::InferDefaultRule(
     const RuleCandidateContext& ctx,
     const std::string& preferredDimension) {
-    if (preferredDimension == "process" && IsUsableValue(ctx.process))
+    if (preferredDimension == "client" && IsUsableValue(ctx.sourceIp))
+        return { RuleMatchKind::SrcIpCidr, NormalizeValue(RuleMatchKind::SrcIpCidr, ctx.sourceIp) };
+
+    if (preferredDimension == "process" && IsUsableValue(ctx.process)) {
+        if (ctx.process.rfind("[Hotspot] ", 0) == 0 || ctx.process.rfind("[LAN] ", 0) == 0) {
+            std::string ip = ctx.process.rfind("[Hotspot] ", 0) == 0 ? ctx.process.substr(10) : ctx.process.substr(6);
+            if (CompiledWatchRule::IsValidIpAddress(ip))
+                return { RuleMatchKind::SrcIpCidr, NormalizeValue(RuleMatchKind::SrcIpCidr, ip) };
+        }
         return { RuleMatchKind::ProcessName, TrimAscii(ctx.process) };
+    }
 
     if (preferredDimension == "dest_ip" && IsUsableValue(ctx.destIp))
         return { RuleMatchKind::IpCidr, NormalizeValue(RuleMatchKind::IpCidr, ctx.destIp) };
@@ -129,11 +138,17 @@ std::pair<RuleMatchKind, std::string> ProxyRuleGenerator::InferDefaultRule(
     if (IsUsableValue(ctx.destIp))
         return { RuleMatchKind::IpCidr, NormalizeValue(RuleMatchKind::IpCidr, ctx.destIp) };
 
+    if (IsUsableValue(ctx.sourceIp) && ctx.sourceIp != "127.0.0.1" && ctx.sourceIp != "::1")
+        return { RuleMatchKind::SrcIpCidr, NormalizeValue(RuleMatchKind::SrcIpCidr, ctx.sourceIp) };
+
     if (IsUsableValue(ctx.process))
         return { RuleMatchKind::ProcessName, TrimAscii(ctx.process) };
 
     if (ctx.destPort > 0)
         return { RuleMatchKind::DestPort, std::to_string(ctx.destPort) };
+
+    if (ctx.inboundPort > 0)
+        return { RuleMatchKind::InboundPort, std::to_string(ctx.inboundPort) };
 
     return { RuleMatchKind::DomainSuffix, {} };
 }
@@ -159,6 +174,8 @@ std::string ProxyRuleGenerator::Generate(
                 case RuleMatchKind::ProcessPath: return "- PROCESS-PATH," + value + "," + outbound;
                 case RuleMatchKind::IpCidr: return std::string(value.find(':') != std::string::npos ? "- IP-CIDR6," : "- IP-CIDR,") + value + "," + outbound + ",no-resolve";
                 case RuleMatchKind::DestPort: return "- DST-PORT," + value + "," + outbound;
+                case RuleMatchKind::SrcIpCidr: return "- SRC-IP-CIDR," + value + "," + outbound;
+                case RuleMatchKind::InboundPort: return "- IN-PORT," + value + "," + outbound;
             }
             break;
 
@@ -171,6 +188,8 @@ std::string ProxyRuleGenerator::Generate(
                 case RuleMatchKind::ProcessPath: return "PROCESS-NAME," + value + "," + outbound;
                 case RuleMatchKind::IpCidr: return std::string(value.find(':') != std::string::npos ? "IP-CIDR6," : "IP-CIDR,") + value + "," + outbound + ",no-resolve";
                 case RuleMatchKind::DestPort: return "DEST-PORT," + value + "," + outbound;
+                case RuleMatchKind::SrcIpCidr: return "SRC-IP," + value + "," + outbound;
+                case RuleMatchKind::InboundPort: return "IN-PORT," + value + "," + outbound;
             }
             break;
 
@@ -191,6 +210,8 @@ std::string ProxyRuleGenerator::Generate(
                         return "{\"port\": [" + std::to_string(p) + "], \"outbound\": \"" + eo + "\"}";
                     return "{\"port_range\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
                 }
+                case RuleMatchKind::SrcIpCidr: return "{\"source_ip_cidr\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
+                case RuleMatchKind::InboundPort: return "{\"inbound\": [\"in-" + ev + "\"], \"outbound\": \"" + eo + "\"}";
             }
             break;
         }
@@ -204,6 +225,8 @@ std::string ProxyRuleGenerator::Generate(
                 case RuleMatchKind::DomainKeyword: return "{\"type\": \"field\", \"domain\": [\"" + ev + "\"], \"outboundTag\": \"" + eo + "\"}";
                 case RuleMatchKind::IpCidr: return "{\"type\": \"field\", \"ip\": [\"" + ev + "\"], \"outboundTag\": \"" + eo + "\"}";
                 case RuleMatchKind::DestPort: return "{\"type\": \"field\", \"port\": \"" + ev + "\", \"outboundTag\": \"" + eo + "\"}";
+                case RuleMatchKind::SrcIpCidr: return "{\"type\": \"field\", \"source\": [\"" + ev + "\"], \"outboundTag\": \"" + eo + "\"}";
+                case RuleMatchKind::InboundPort: return "{\"type\": \"field\", \"inboundTag\": [\"in-" + ev + "\"], \"outboundTag\": \"" + eo + "\"}";
                 case RuleMatchKind::ProcessName:
                 case RuleMatchKind::ProcessPath:
                     return "// V2Ray / Xray routing does not match process names/paths (" + ev + "); use domain or IP rules.";

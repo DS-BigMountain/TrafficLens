@@ -20,7 +20,9 @@ enum class RuleMatchKind : int {
     ProcessName = 3,
     ProcessPath = 4,
     IpCidr = 5,
-    DestPort = 6
+    DestPort = 6,
+    SrcIpCidr = 7,
+    InboundPort = 8
 };
 
 struct RuleCandidateContext {
@@ -29,6 +31,8 @@ struct RuleCandidateContext {
     std::string host;
     std::string destIp;
     int destPort = 0;
+    std::string sourceIp;
+    int inboundPort = 0;
 };
 
 class ProxyRuleGenerator {
