@@ -530,7 +530,7 @@ void DrawTrafficPillAA(HDC hdc, const RECT& cellRc, const std::string& type, HFO
     {
         Gdiplus::Graphics g(hdc);
         g.SetClip(Gdiplus::Rect(cellRc.left, cellRc.top, cellRc.right - cellRc.left, cellRc.bottom - cellRc.top));
-        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         DrawRoundRectAA(g, pillRc, 4.0f * sf, ToGpColor(bg), ToGpColor(border), 1.0f);
     }
 
@@ -569,7 +569,7 @@ void DrawUsageBarCellAA(HDC hdc, const RECT& cellRc, double ratio01, const std::
 
         Gdiplus::Graphics g(hdc);
         g.SetClip(Gdiplus::Rect(cellRc.left, cellRc.top, cellRc.right - cellRc.left, cellRc.bottom - cellRc.top));
-        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         DrawRoundRectAA(g, trackRc, 3.0f * sf, ToGpColor(th.bgDockTrack), ToGpColor(th.bgDockTrack, 0), 0.0f);
 
         double clamped = std::clamp(ratio01, 0.0, 1.0);
@@ -617,7 +617,7 @@ void DrawSpeedBarCellAA(HDC hdc, const RECT& cellRc, double ratio01, COLORREF cS
 
     Gdiplus::Graphics g(hdc);
     g.SetClip(Gdiplus::Rect(cellRc.left, cellRc.top, cellRc.right - cellRc.left, cellRc.bottom - cellRc.top));
-    g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     DrawRoundRectAA(g, trackRc, 3.0f * sf, ToGpColor(th.bgDockTrack), ToGpColor(th.bgDockTrack, 0), 0.0f);
 
     double clamped = std::clamp(ratio01, 0.0, 1.0);
@@ -657,7 +657,7 @@ void DrawProcessCellWithIconAA(
     if ((isTreeParent && hasChildren) || !hIcon) {
         Gdiplus::Graphics g(hdc);
         g.SetClip(Gdiplus::Rect(cellRc.left, cellRc.top, cellRc.right - cellRc.left, cellRc.bottom - cellRc.top));
-        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         if (isTreeParent && hasChildren) {
             float chevSz = 12.0f * sf;
             float cx = static_cast<float>(cellRc.left) + 6.0f * sf;
@@ -705,7 +705,7 @@ void DrawTreeChildGuideAA(HDC hdc, const RECT& cellRc, bool isLastChild, UINT dp
     float sf = static_cast<float>(dpi) / 96.0f;
     Gdiplus::Graphics g(hdc);
     g.SetClip(Gdiplus::Rect(cellRc.left, cellRc.top, cellRc.right - cellRc.left, cellRc.bottom - cellRc.top));
-    g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
     float x = static_cast<float>(cellRc.left) + 14.0f * sf;
     float midY = (static_cast<float>(cellRc.top) + static_cast<float>(cellRc.bottom)) * 0.5f;
     float endX = x + 11.0f * sf;
@@ -806,7 +806,7 @@ LRESULT CALLBACK ModernHeaderSubclassProc(
         LRESULT r = DefSubclassProc(hwnd, msg, wParam, lParam);
         auto* hdl = reinterpret_cast<HDLAYOUT*>(lParam);
         if (hdl && hdl->pwpos && hdl->prc) {
-            int hdrH = MulDiv(34, static_cast<int>(ctx->dpi), 96);
+            int hdrH = MulDiv(36, static_cast<int>(ctx->dpi), 96);
             hdl->pwpos->cy = hdrH;
             hdl->prc->top = hdrH;
         }
@@ -1013,11 +1013,13 @@ void DrawModernButtonGdiPlus(
         oldFont = SelectObject(hdc, font);
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, fg);
+        int textPadX = MulDiv(8, static_cast<int>(dpi), 96);
         if (icon != VectorIconId::None) {
-            RECT txtRc{ static_cast<LONG>(std::round(startX + iconSz + gap)), 0, w - 4, h };
+            RECT txtRc{ static_cast<LONG>(std::round(startX + iconSz + gap)), 0, std::max<LONG>(0, w - textPadX), h };
             DrawTextW(hdc, buf, len, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else {
-            DrawTextW(hdc, buf, len, &localRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            RECT txtRc{ textPadX, 0, std::max<LONG>(textPadX, w - textPadX), h };
+            DrawTextW(hdc, buf, len, &txtRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         SelectObject(hdc, oldFont);
     }

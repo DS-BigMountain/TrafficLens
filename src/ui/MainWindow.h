@@ -71,6 +71,16 @@ private:
     bool forceClose_ = false;
     bool mouseTracked_ = false;
     bool proxyGroupsLoaded_ = false;
+    bool inSizeMove_ = false;
+    bool pendingLiveTick_ = false;
+    bool pendingDbRefresh_ = false;
+    bool viewLayoutDirty_[5] = { true, true, true, true, true };
+    ProbeMode cachedProbeMode_ = ProbeMode::ProxyOnly;
+    HDC backDc_ = nullptr;
+    HBITMAP backBmp_ = nullptr;
+    HGDIOBJ backOldBmp_ = nullptr;
+    int backW_ = 0;
+    int backH_ = 0;
     std::unordered_map<std::string, std::vector<int>>* batchColSave_ = nullptr;
 
     LifecycleGuard lifecycle_;
@@ -126,6 +136,7 @@ private:
     void DrainUiQueue();
 
     void LayoutAll();
+    void LayoutActiveViewOnly();
     void SwitchNav(int nav);
     void SetGlobalScope(const std::string& scope);
     void RequestActiveViewDbRefresh();
@@ -133,7 +144,9 @@ private:
     void RefreshAppearance(bool langChanged, bool themeChanged);
     void FetchProxyGroupsAsync();
 
-    void PaintAll(HDC hdc);
+    void EnsureBackBuffer(HDC refDc, int w, int h);
+    void ReleaseBackBuffer();
+    void PaintAll(HDC hdc, const RECT& paintRc);
     void PaintSidebar(HDC hdc, Gdiplus::Graphics& g);
     void PaintContextHeader(HDC hdc, Gdiplus::Graphics& g);
 

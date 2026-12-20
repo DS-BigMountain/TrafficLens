@@ -108,6 +108,15 @@ void VirtualListView::FitColumnsToWidth(HWND lv, const std::vector<FlexColumn>& 
         }
     }
 
+    bool anyChanged = false;
+    for (size_t i = 0; i < n; ++i) {
+        if (ListView_GetColumnWidth(lv, static_cast<int>(i)) != widths[i]) {
+            anyChanged = true;
+            break;
+        }
+    }
+    if (!anyChanged) return;
+
     SendMessageW(lv, WM_SETREDRAW, FALSE, 0);
     for (size_t i = 0; i < n; ++i) {
         if (ListView_GetColumnWidth(lv, static_cast<int>(i)) != widths[i]) {
@@ -115,7 +124,7 @@ void VirtualListView::FitColumnsToWidth(HWND lv, const std::vector<FlexColumn>& 
         }
     }
     SendMessageW(lv, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(lv, nullptr, FALSE);
+    RedrawWindow(lv, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 void VirtualListView::ApplyTheme(HWND lv, const UiResources& res, HIMAGELIST rowHeightImgList) {
@@ -186,18 +195,18 @@ void VirtualListView::SyncCountAndSelection(
 
 void VirtualListView::DrawRowBottomHairline(HDC hdc, const RECT& rc) {
     const auto& th = ThemeManager::Colors();
-    HPEN pen = CreatePen(PS_SOLID, 1, th.hairline);
-    HGDIOBJ old = SelectObject(hdc, pen);
+    HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(DC_PEN));
+    COLORREF oldCol = SetDCPenColor(hdc, th.hairline);
     MoveToEx(hdc, rc.left, rc.bottom - 1, nullptr);
     LineTo(hdc, rc.right, rc.bottom - 1);
-    SelectObject(hdc, old);
-    DeleteObject(pen);
+    SetDCPenColor(hdc, oldCol);
+    SelectObject(hdc, oldPen);
 }
 
 void VirtualListView::FillSubItemBackground(HDC hdc, const RECT& rc, COLORREF bg) {
-    HBRUSH br = CreateSolidBrush(bg);
-    FillRect(hdc, &rc, br);
-    DeleteObject(br);
+    COLORREF oldBk = SetBkColor(hdc, bg);
+    ExtTextOutW(hdc, 0, 0, ETO_OPAQUE, &rc, nullptr, 0, nullptr);
+    SetBkColor(hdc, oldBk);
 }
 
 bool VirtualListView::GetSubItemRectFixed(HWND lv, int row, int col, RECT& outRc) {
@@ -240,9 +249,7 @@ void VirtualListView::FillEmptyAreaPostPaint(HWND lv, NMLVCUSTOMDRAW* cd) {
     }
     if (emptyTop < cli.bottom) {
         RECT emptyRc{ cli.left, emptyTop, cli.right, cli.bottom };
-        HBRUSH br = CreateSolidBrush(th.bgSurface);
-        FillRect(cd->nmcd.hdc, &emptyRc, br);
-        DeleteObject(br);
+        FillSubItemBackground(cd->nmcd.hdc, emptyRc, th.bgSurface);
     }
     // 若总列宽小于控件宽度，同步擦除最右列外的空白区残影线
     int totalColW = 0;
@@ -252,10 +259,23 @@ void VirtualListView::FillEmptyAreaPostPaint(HWND lv, NMLVCUSTOMDRAW* cd) {
     }
     if (totalColW > 0 && totalColW < cli.right) {
         RECT rightEmpty{ totalColW, topY, cli.right, cli.bottom };
-        HBRUSH br = CreateSolidBrush(th.bgSurface);
-        FillRect(cd->nmcd.hdc, &rightEmpty, br);
-        DeleteObject(br);
+        FillSubItemBackground(cd->nmcd.hdc, rightEmpty, th.bgSurface);
     }
+}
+
+void VirtualListView::SetChildRect(HWND child, int x, int y, int w, int h) {
+    if (!child || !IsWindow(child)) return;
+    w = std::max(0, w);
+    h = std::max(0, h);
+    if (HWND parent = GetParent(child)) {
+        RECT wr{};
+        GetWindowRect(child, &wr);
+        MapWindowPoints(HWND_DESKTOP, parent, reinterpret_cast<LPPOINT>(&wr), 2);
+        if (wr.left == x && wr.top == y && (wr.right - wr.left) == w && (wr.bottom - wr.top) == h) {
+            return;
+        }
+    }
+    SetWindowPos(child, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
 }
 
 } // namespace tl

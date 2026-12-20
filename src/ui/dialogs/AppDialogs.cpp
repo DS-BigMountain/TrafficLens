@@ -901,8 +901,8 @@ void ShowRuleBuilderDialog(
                     ProxyRuleGenerator::IsUsableValue(ctx.destIp) || ctx.destPort > 0 ||
                     hasSrcIpChip || hasInPortChip;
 
-    int clientW = S(560);
-    int clientH = S(hasChips ? 364 : 324);
+    int clientW = S(600);
+    int clientH = S(hasChips ? 396 : 350);
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
     SIZE wndSz = CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
@@ -919,38 +919,38 @@ void ShowRuleBuilderDialog(
         return c;
     };
 
-    int pad = S(20), y = S(16), chipX = pad;
-    if (hasRootChip) {
-        mkCtrl(L"BUTTON", Localization::TW("RuleDlg.ChipRoot").c_str(), BS_OWNERDRAW, 0, chipX, y, S(80), S(28), IDC_R_CHIP_ROOT);
-        chipX += S(86);
-    }
-    if (hasFullHostChip) {
-        mkCtrl(L"BUTTON", Localization::TW("RuleDlg.ChipHost").c_str(), BS_OWNERDRAW, 0, chipX, y, S(86), S(28), IDC_R_CHIP_HOST);
-        chipX += S(92);
-    }
-    if (ProxyRuleGenerator::IsUsableValue(ctx.process)) {
-        mkCtrl(L"BUTTON", Localization::TW("RuleDlg.ChipProcess").c_str(), BS_OWNERDRAW, 0, chipX, y, S(76), S(28), IDC_R_CHIP_PROC);
-        chipX += S(82);
-    }
-    if (ProxyRuleGenerator::IsUsableValue(ctx.destIp)) {
-        mkCtrl(L"BUTTON", Localization::TW("RuleDlg.ChipIp").c_str(), BS_OWNERDRAW, 0, chipX, y, S(82), S(28), IDC_R_CHIP_IP);
-        chipX += S(88);
-    }
-    if (ctx.destPort > 0 && chipX + S(64) <= clientW - pad) {
-        mkCtrl(L"BUTTON", Localization::TW("RuleDlg.ChipPort").c_str(), BS_OWNERDRAW, 0, chipX, y, S(64), S(28), IDC_R_CHIP_PORT);
-        chipX += S(70);
-    }
-    if (hasSrcIpChip && chipX + S(74) <= clientW - pad) {
-        mkCtrl(L"BUTTON", Localization::TW("RuleDlg.ChipSrcIp").c_str(), BS_OWNERDRAW, 0, chipX, y, S(74), S(28), IDC_R_CHIP_SRCIP);
-        chipX += S(80);
-    }
-    if (hasInPortChip && chipX + S(74) <= clientW - pad) {
-        mkCtrl(L"BUTTON", Localization::TW("RuleDlg.ChipInPort").c_str(), BS_OWNERDRAW, 0, chipX, y, S(74), S(28), IDC_R_CHIP_INPORT);
-    }
-    if (hasChips) y += S(40);
+    HDC measDc = GetDC(dlg);
+    HGDIOBJ measOldF = measDc ? SelectObject(measDc, st.res.fontRegular) : nullptr;
+    auto measureBtnW = [&](const std::wstring& txt, int minW) {
+        SIZE sz{ minW, S(16) };
+        if (measDc) GetTextExtentPoint32W(measDc, txt.c_str(), static_cast<int>(txt.size()), &sz);
+        return std::max<int>(minW, static_cast<int>(sz.cx) + S(28));
+    };
 
-    int lblW = S(96), ctrlX = pad + lblW + S(8), ctrlW = clientW - ctrlX - pad, rowH = S(34);
-    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Kernel").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(24), 0);
+    int pad = S(22), y = S(18), chipX = pad, chipH = S(30), chipGap = S(8);
+    auto placeChip = [&](const char* key, int id, int minW) {
+        std::wstring lbl = Localization::TW(key);
+        int bw = measureBtnW(lbl, minW);
+        if (chipX + bw <= clientW - pad) {
+            mkCtrl(L"BUTTON", lbl.c_str(), BS_OWNERDRAW, 0, chipX, y, bw, chipH, id);
+            chipX += bw + chipGap;
+        }
+    };
+    if (hasRootChip) placeChip("RuleDlg.ChipRoot", IDC_R_CHIP_ROOT, S(84));
+    if (hasFullHostChip) placeChip("RuleDlg.ChipHost", IDC_R_CHIP_HOST, S(92));
+    if (ProxyRuleGenerator::IsUsableValue(ctx.process)) placeChip("RuleDlg.ChipProcess", IDC_R_CHIP_PROC, S(82));
+    if (ProxyRuleGenerator::IsUsableValue(ctx.destIp)) placeChip("RuleDlg.ChipIp", IDC_R_CHIP_IP, S(88));
+    if (ctx.destPort > 0) placeChip("RuleDlg.ChipPort", IDC_R_CHIP_PORT, S(72));
+    if (hasSrcIpChip) placeChip("RuleDlg.ChipSrcIp", IDC_R_CHIP_SRCIP, S(82));
+    if (hasInPortChip) placeChip("RuleDlg.ChipInPort", IDC_R_CHIP_INPORT, S(82));
+    if (measDc) {
+        if (measOldF) SelectObject(measDc, measOldF);
+        ReleaseDC(dlg, measDc);
+    }
+    if (hasChips) y += S(44);
+
+    int lblW = S(124), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, rowH = S(38);
+    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Kernel").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(26), 0);
     st.cmbKernel = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, ctrlX, y, ctrlW, S(160), IDC_R_KERNEL);
     SendMessageW(st.cmbKernel, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Clash / Mihomo (YAML)"));
     SendMessageW(st.cmbKernel, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"sing-box (JSON)"));
@@ -959,7 +959,7 @@ void ShowRuleBuilderDialog(
     SendMessageW(st.cmbKernel, CB_SETCURSEL, st.preferredKernel, 0);
     y += rowH;
 
-    mkCtrl(L"STATIC", Localization::TW("RuleDlg.MatchType").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(24), 0);
+    mkCtrl(L"STATIC", Localization::TW("RuleDlg.MatchType").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(26), 0);
     st.cmbMatch = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, ctrlX, y, ctrlW, S(220), IDC_R_MATCH);
     SendMessageW(st.cmbMatch, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"DOMAIN-SUFFIX"));
     SendMessageW(st.cmbMatch, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"DOMAIN"));
@@ -972,22 +972,22 @@ void ShowRuleBuilderDialog(
     SendMessageW(st.cmbMatch, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"IN-PORT"));
     y += rowH;
 
-    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Value").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(24), 0);
-    st.edtValue = mkCtrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 0, ctrlX, y, ctrlW, S(26), IDC_R_VALUE);
+    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Value").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(26), 0);
+    st.edtValue = mkCtrl(L"EDIT", L"", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, 0, ctrlX, y, ctrlW, S(28), IDC_R_VALUE);
     y += rowH;
 
-    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Target").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(24), 0);
+    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Target").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(26), 0);
     st.cmbTarget = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP, 0, ctrlX, y, ctrlW, S(180), IDC_R_TARGET);
-    y += rowH + S(4);
+    y += rowH + S(6);
 
-    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Preview").c_str(), SS_LEFT, 0, pad, y, ctrlW, S(20), 0, st.res.fontMedium);
-    y += S(22);
-    st.edtPreview = mkCtrl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, 0, pad, y, clientW - pad * 2, S(68), IDC_R_PREVIEW, st.res.fontMono);
-    y += S(80);
+    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Preview").c_str(), SS_LEFT, 0, pad, y, ctrlW, S(22), 0, st.res.fontMedium);
+    y += S(24);
+    st.edtPreview = mkCtrl(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, 0, pad, y, clientW - pad * 2, S(72), IDC_R_PREVIEW, st.res.fontMono);
+    y += S(84);
 
-    st.lblStatus = mkCtrl(L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 0, pad, y, S(250), S(32), 0);
-    mkCtrl(L"BUTTON", Localization::TW("RuleDlg.Copy").c_str(), BS_OWNERDRAW | WS_TABSTOP, 0, clientW - pad - S(190), y, S(98), S(32), IDC_R_COPY);
-    mkCtrl(L"BUTTON", Localization::TW("RuleDlg.Close").c_str(), BS_OWNERDRAW | WS_TABSTOP, 0, clientW - pad - S(82), y, S(82), S(32), IDC_R_CLOSE);
+    st.lblStatus = mkCtrl(L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 0, pad, y, S(260), S(34), 0);
+    mkCtrl(L"BUTTON", Localization::TW("RuleDlg.Copy").c_str(), BS_OWNERDRAW | WS_TABSTOP, 0, clientW - pad - S(206), y, S(108), S(34), IDC_R_COPY);
+    mkCtrl(L"BUTTON", Localization::TW("RuleDlg.Close").c_str(), BS_OWNERDRAW | WS_TABSTOP, 0, clientW - pad - S(88), y, S(88), S(34), IDC_R_CLOSE);
 
     auto [defKind, defVal] = ProxyRuleGenerator::InferDefaultRule(ctx, preferredDimension);
     if (defKind == RuleMatchKind::DomainSuffix && !st.rootDomain.empty()) defVal = st.rootDomain;
@@ -1022,8 +1022,8 @@ bool ShowWatchRuleDialog(HINSTANCE hInst, HWND owner, const WatchRule& initialRu
     st.res.Init(dpi, th.bgCanvas, th.bgSurface, th.bgSurfaceAlt, th.bgMuted);
     auto S = [&](int px) { return st.res.S(px); };
 
-    int clientW = S(500);
-    int clientH = S(464);
+    int clientW = S(520);
+    int clientH = S(492);
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
     SIZE wndSz = CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
@@ -1040,10 +1040,10 @@ bool ShowWatchRuleDialog(HINSTANCE hInst, HWND owner, const WatchRule& initialRu
         return c;
     };
 
-    int pad = S(20), lblW = S(118), ctrlX = pad + lblW + S(8), ctrlW = clientW - ctrlX - pad, y = S(16), rowH = S(34);
+    int pad = S(22), lblW = S(122), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, y = S(18), rowH = S(36);
     auto addEditRow = [&](const char* lblKey, const std::string& val, const wchar_t* cue, int id) {
-        mkCtrl(L"STATIC", Localization::TW(lblKey).c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(24), 0);
-        HWND e = mkCtrl(L"EDIT", Utf8ToWide(val).c_str(), ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, ctrlX, y, ctrlW, S(25), id);
+        mkCtrl(L"STATIC", Localization::TW(lblKey).c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
+        HWND e = mkCtrl(L"EDIT", Utf8ToWide(val).c_str(), ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, ctrlX, y, ctrlW, S(27), id);
         if (cue) SendMessageW(e, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
         y += rowH;
         return e;
@@ -1080,12 +1080,12 @@ bool ShowWatchRuleDialog(HINSTANCE hInst, HWND owner, const WatchRule& initialRu
     SendMessageW(st.edtRateMbps, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"MB/s (0 = Off)"));
     y += rowH;
 
-    st.chkEnabled = mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Enabled").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, S(180), S(24), IDC_W_ENABLED);
+    st.chkEnabled = mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Enabled").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, S(190), S(26), IDC_W_ENABLED);
     SendMessageW(st.chkEnabled, BM_SETCHECK, initialRule.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    y += S(34);
+    y += S(38);
 
-    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Cancel").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(180), y, S(84), S(32), IDC_W_CANCEL);
-    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Save").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(86), y, S(86), S(32), IDC_W_SAVE);
+    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Cancel").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(194), y, S(92), S(34), IDC_W_CANCEL);
+    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Save").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(92), y, S(92), S(34), IDC_W_SAVE);
 
     CenterDlgOnOwner(dlg, owner, wndSz.cx, wndSz.cy);
     RunModal(owner, dlg, st.done);

@@ -110,23 +110,54 @@ std::string ProxyRuleGenerator::NormalizeValue(RuleMatchKind kind, const std::st
 std::pair<RuleMatchKind, std::string> ProxyRuleGenerator::InferDefaultRule(
     const RuleCandidateContext& ctx,
     const std::string& preferredDimension) {
-    if (preferredDimension == "client" && IsUsableValue(ctx.sourceIp))
-        return { RuleMatchKind::SrcIpCidr, NormalizeValue(RuleMatchKind::SrcIpCidr, ctx.sourceIp) };
+    // 出站节点与命中规则名属于路由结果或审计标签，不作为代理分流规则的匹配条件
+    if (preferredDimension == "outbound" || preferredDimension == "rule") {
+        return { RuleMatchKind::DomainSuffix, {} };
+    }
 
-    if (preferredDimension == "process" && IsUsableValue(ctx.process)) {
+    if (preferredDimension == "client") {
+        if (IsUsableValue(ctx.sourceIp) && ctx.sourceIp != "127.0.0.1" && ctx.sourceIp != "::1" &&
+            CompiledWatchRule::IsValidIpAddress(ctx.sourceIp)) {
+            return { RuleMatchKind::SrcIpCidr, NormalizeValue(RuleMatchKind::SrcIpCidr, ctx.sourceIp) };
+        }
+        return { RuleMatchKind::SrcIpCidr, {} };
+    }
+
+    if (preferredDimension == "process") {
+        if (!IsUsableValue(ctx.process)) return { RuleMatchKind::ProcessName, {} };
         if (ctx.process.rfind("[Hotspot] ", 0) == 0 || ctx.process.rfind("[LAN] ", 0) == 0) {
             std::string ip = ctx.process.rfind("[Hotspot] ", 0) == 0 ? ctx.process.substr(10) : ctx.process.substr(6);
             if (CompiledWatchRule::IsValidIpAddress(ip))
                 return { RuleMatchKind::SrcIpCidr, NormalizeValue(RuleMatchKind::SrcIpCidr, ip) };
+            return { RuleMatchKind::SrcIpCidr, {} };
         }
         return { RuleMatchKind::ProcessName, TrimAscii(ctx.process) };
     }
 
-    if (preferredDimension == "dest_ip" && IsUsableValue(ctx.destIp))
-        return { RuleMatchKind::IpCidr, NormalizeValue(RuleMatchKind::IpCidr, ctx.destIp) };
+    if (preferredDimension == "host") {
+        if (IsUsableValue(ctx.host)) {
+            std::string h = TrimAscii(ctx.host);
+            if (CompiledWatchRule::IsValidIpAddress(h))
+                return { RuleMatchKind::IpCidr, NormalizeValue(RuleMatchKind::IpCidr, h) };
+            return { RuleMatchKind::DomainSuffix, h };
+        }
+        if (IsUsableValue(ctx.destIp)) {
+            return { RuleMatchKind::IpCidr, NormalizeValue(RuleMatchKind::IpCidr, ctx.destIp) };
+        }
+        return { RuleMatchKind::DomainSuffix, {} };
+    }
 
-    if (preferredDimension == "dest_port" && ctx.destPort > 0)
-        return { RuleMatchKind::DestPort, std::to_string(ctx.destPort) };
+    if (preferredDimension == "dest_ip") {
+        if (IsUsableValue(ctx.destIp))
+            return { RuleMatchKind::IpCidr, NormalizeValue(RuleMatchKind::IpCidr, ctx.destIp) };
+        return { RuleMatchKind::IpCidr, {} };
+    }
+
+    if (preferredDimension == "dest_port") {
+        if (ctx.destPort > 0)
+            return { RuleMatchKind::DestPort, std::to_string(ctx.destPort) };
+        return { RuleMatchKind::DestPort, {} };
+    }
 
     if (IsUsableValue(ctx.host)) {
         std::string h = TrimAscii(ctx.host);
@@ -151,6 +182,12 @@ std::pair<RuleMatchKind, std::string> ProxyRuleGenerator::InferDefaultRule(
         return { RuleMatchKind::InboundPort, std::to_string(ctx.inboundPort) };
 
     return { RuleMatchKind::DomainSuffix, {} };
+}
+
+bool ProxyRuleGenerator::CanBuildRule(
+    const RuleCandidateContext& ctx,
+    const std::string& preferredDimension) {
+    return !InferDefaultRule(ctx, preferredDimension).second.empty();
 }
 
 std::string ProxyRuleGenerator::Generate(

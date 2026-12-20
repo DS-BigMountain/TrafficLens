@@ -334,11 +334,25 @@ void HostnameWorkerLoop() {
         }
 
         if (ssLen > 0) {
+            static const std::string kLocalNetBios = []() {
+                wchar_t buf[MAX_COMPUTERNAME_LENGTH + 1]{};
+                DWORD len = MAX_COMPUTERNAME_LENGTH + 1;
+                return GetComputerNameW(buf, &len) ? TrimAscii(WideToUtf8(buf)) : std::string{};
+            }();
+            static const std::string kLocalDnsHost = []() {
+                wchar_t buf[256]{};
+                DWORD len = 256;
+                return GetComputerNameExW(ComputerNameDnsHostname, buf, &len) ? TrimAscii(WideToUtf8(buf)) : std::string{};
+            }();
+
             wchar_t hostBuf[NI_MAXHOST]{};
             if (GetNameInfoW(reinterpret_cast<const SOCKADDR*>(&ss), ssLen,
                     hostBuf, NI_MAXHOST, nullptr, 0, NI_NOFQDN) == 0) {
                 std::string candidate = TrimAscii(WideToUtf8(hostBuf));
-                if (!candidate.empty() && !EqualsIgnoreCase(candidate, ip)) {
+                while (!candidate.empty() && candidate.back() == '.') candidate.pop_back();
+                bool isLocalSelf = (!kLocalNetBios.empty() && EqualsIgnoreCase(candidate, kLocalNetBios)) ||
+                                   (!kLocalDnsHost.empty() && EqualsIgnoreCase(candidate, kLocalDnsHost));
+                if (!candidate.empty() && !EqualsIgnoreCase(candidate, ip) && !isLocalSelf) {
                     resolved = std::move(candidate);
                 }
             }

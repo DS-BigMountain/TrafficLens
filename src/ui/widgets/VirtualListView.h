@@ -47,6 +47,7 @@ public:
     static bool GetSubItemRectFixed(HWND lv, int row, int col, RECT& outRc);
     static void ApplySubItemColors(NMLVCUSTOMDRAW* cd, COLORREF bg, COLORREF fg);
     static void FillEmptyAreaPostPaint(HWND lv, NMLVCUSTOMDRAW* cd);
+    static void SetChildRect(HWND child, int x, int y, int w, int h);
 };
 
 } // namespace tl

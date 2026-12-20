@@ -187,34 +187,33 @@ void WatchlistView::Layout(const RECT& rc) {
 
     int gap = res.S(12);
     int pad = res.S(14);
-    int hdrH = res.S(46);
+    int hdrH = res.S(50);
 
     int topH = std::max(res.S(200), (H - gap) * 46 / 100);
     rcRulesCard_ = { rc.left, rc.top, rc.right, rc.top + topH };
     rcDetailCard_ = { rc.left, rc.top + topH + gap, rc.right, rc.bottom };
 
     // 顶部规则卡右侧按钮排布
-    int btnH = res.S(28);
+    int btnH = res.S(30);
     int btnY = rcRulesCard_.top + (hdrH - btnH) / 2;
     int rx = rcRulesCard_.right - pad;
     auto placeBtnRight = [&](HWND b, int w) {
         rx -= w;
-        if (b) MoveWindow(b, rx, btnY, w, btnH, TRUE);
+        if (b) VirtualListView::SetChildRect(b, rx, btnY, w, btnH);
         rx -= res.S(8);
     };
-    placeBtnRight(btnReset_, res.S(96));
-    placeBtnRight(btnDelete_, res.S(72));
-    placeBtnRight(btnEdit_, res.S(72));
-    placeBtnRight(btnAdd_, res.S(92));
+    placeBtnRight(btnReset_, res.S(106));
+    placeBtnRight(btnDelete_, res.S(80));
+    placeBtnRight(btnEdit_, res.S(80));
+    placeBtnRight(btnAdd_, res.S(104));
 
     if (lvRules_) {
         int lvW = std::max(10, W - res.S(2));
-        MoveWindow(lvRules_,
+        VirtualListView::SetChildRect(lvRules_,
             rcRulesCard_.left + res.S(1),
             rcRulesCard_.top + hdrH,
             lvW,
-            std::max(10, static_cast<int>(rcRulesCard_.bottom - rcRulesCard_.top - hdrH - res.S(2))),
-            TRUE);
+            std::max(10, static_cast<int>(rcRulesCard_.bottom - rcRulesCard_.top - hdrH - res.S(2))));
         VirtualListView::FitColumnsToWidth(lvRules_, {
             { 0.00, res.S(36),  res.S(38) },  // Checkbox
             { 0.17, res.S(136), 0 },          // Rule Name
@@ -232,34 +231,33 @@ void WatchlistView::Layout(const RECT& rc) {
 
     // 底部命中明细卡头部：[历史明细 | 实时活跃] + 搜索框
     int searchW = std::clamp(W / 4, res.S(170), res.S(260));
-    int ctlH = res.S(28);
+    int ctlH = res.S(30);
     int dy = rcDetailCard_.top + (hdrH - ctlH) / 2;
     rcDetailSearchBox_ = { rcDetailCard_.right - pad - searchW, dy, rcDetailCard_.right - pad, dy + ctlH };
     int clrSz = res.S(18);
     rcDetailSearchClear_ = { rcDetailSearchBox_.right - res.S(6) - clrSz, dy + (ctlH - clrSz) / 2, rcDetailSearchBox_.right - res.S(6), dy + (ctlH + clrSz) / 2 };
 
-    int modeW = res.S(82);
+    int modeW = res.S(92);
     rcModeLive_ = { rcDetailSearchBox_.left - res.S(10) - modeW, dy, rcDetailSearchBox_.left - res.S(10), dy + ctlH };
-    rcModeHist_ = { rcModeLive_.left - res.S(2) - modeW, dy, rcModeLive_.left - res.S(2), dy + ctlH };
+    rcModeHist_ = { rcModeLive_.left - res.S(3) - modeW, dy, rcModeLive_.left - res.S(3), dy + ctlH };
 
     if (editDetailSearch_) {
         int editH = res.S(18);
         int editRight = host_.state->watchDetailSearch.empty() ? (rcDetailSearchBox_.right - res.S(8)) : (rcDetailSearchClear_.left - res.S(4));
-        MoveWindow(editDetailSearch_,
+        VirtualListView::SetChildRect(editDetailSearch_,
             rcDetailSearchBox_.left + res.S(26),
             dy + (ctlH - editH) / 2 + res.S(1),
             std::max(30, static_cast<int>(editRight - (rcDetailSearchBox_.left + res.S(26)))),
-            editH, TRUE);
+            editH);
     }
 
     if (lvDetail_) {
         int lvW = std::max(10, W - res.S(2));
-        MoveWindow(lvDetail_,
+        VirtualListView::SetChildRect(lvDetail_,
             rcDetailCard_.left + res.S(1),
             rcDetailCard_.top + hdrH,
             lvW,
-            std::max(10, static_cast<int>(rcDetailCard_.bottom - rcDetailCard_.top - hdrH - res.S(2))),
-            TRUE);
+            std::max(10, static_cast<int>(rcDetailCard_.bottom - rcDetailCard_.top - hdrH - res.S(2))));
         VirtualListView::FitColumnsToWidth(lvDetail_, {
             { 0.00, res.S(64),  res.S(68) },  // Type
             { 0.14, res.S(120), res.S(200) }, // Process
@@ -632,13 +630,13 @@ void WatchlistView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     const auto& acc = ThemeManager::Accent();
     SetBkMode(hdc, TRANSPARENT);
     int pad = res.S(14);
-    int hdrH = res.S(46);
+    int hdrH = res.S(50);
 
     // 规则卡片头部
     DrawElevatedCard(g, rcRulesCard_, res.Sf(6.0f));
     HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
     SetTextColor(hdc, pal.textPrimary);
-    RECT rTitle = { rcRulesCard_.left + pad, rcRulesCard_.top, rcRulesCard_.right - res.S(360), rcRulesCard_.top + hdrH };
+    RECT rTitle = { rcRulesCard_.left + pad, rcRulesCard_.top, rcRulesCard_.right - res.S(410), rcRulesCard_.top + hdrH };
     DrawTextW(hdc, Localization::TW("Watch.RulesTitle").c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // 明细卡片头部

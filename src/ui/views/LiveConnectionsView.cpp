@@ -142,14 +142,14 @@ void LiveConnectionsView::Layout(const RECT& rc) {
     int pad = res.S(14);
 
     // 1. 顶部实时带宽监控带（左侧实时 ↓/↑ 读数、外接/热点提示与暂停按钮，右侧 60s 实时波形图）
-    int heroH = res.S(118);
+    int heroH = res.S(122);
     rcHeroCard_ = { rc.left, rc.top, rc.right, rc.top + heroH };
-    int leftPaneW = std::clamp<int>(W * 35 / 100, res.S(290), res.S(380));
-    rcPauseBtn_ = { rcHeroCard_.left + pad, rcHeroCard_.bottom - res.S(12) - res.S(28), rcHeroCard_.left + pad + res.S(84), rcHeroCard_.bottom - res.S(12) };
-    rcRemoteHint_ = { rcHeroCard_.left + pad, rcHeroCard_.top + res.S(58), rcHeroCard_.left + leftPaneW - res.S(10), rcHeroCard_.top + res.S(76) };
+    int leftPaneW = std::clamp<int>(W * 35 / 100, res.S(300), res.S(390));
+    rcPauseBtn_ = { rcHeroCard_.left + pad, rcHeroCard_.bottom - res.S(12) - res.S(30), rcHeroCard_.left + pad + res.S(92), rcHeroCard_.bottom - res.S(12) };
+    rcRemoteHint_ = { rcHeroCard_.left + pad, rcHeroCard_.top + res.S(60), rcHeroCard_.left + leftPaneW - res.S(10), rcHeroCard_.top + res.S(78) };
     rcSparkPlot_ = {
         rcHeroCard_.left + leftPaneW + res.S(14),
-        rcHeroCard_.top + res.S(26),
+        rcHeroCard_.top + res.S(28),
         rcHeroCard_.right - pad,
         rcHeroCard_.bottom - res.S(10)
     };
@@ -157,36 +157,37 @@ void LiveConnectionsView::Layout(const RECT& rc) {
     // 2. 下半区连接表卡片
     rcTableCard_ = { rc.left, rcHeroCard_.bottom + gap, rc.right, rc.bottom };
     int topY = rcTableCard_.top + res.S(12);
-    int ctlH = res.S(30);
+    int ctlH = res.S(34);
 
     int dockLeft = rcTableCard_.left + pad;
     int dockPad = res.S(3);
+    int segGap = res.S(3);
     int x = dockLeft + dockPad;
     HDC hdc = GetDC(host_.hwnd);
     HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontSmall) : nullptr;
     for (int i = 0; i < 6; ++i) {
         std::wstring lbl = Localization::TW(kFilterLocKeys[i]);
-        SIZE sz{ res.S(46), res.S(16) };
+        SIZE sz{ res.S(50), res.S(16) };
         if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
-        int bw = std::max<int>(res.S(44), static_cast<int>(sz.cx) + res.S(16));
+        int bw = std::max<int>(res.S(52), static_cast<int>(sz.cx) + res.S(22));
         rcFilterBtns_[i] = { x, topY + dockPad, x + bw, topY + ctlH - dockPad };
-        x += bw + res.S(2);
+        x += bw + segGap;
     }
-    rcFilterDock_ = { dockLeft, topY, x + dockPad - res.S(2), topY + ctlH };
+    rcFilterDock_ = { dockLeft, topY, x + dockPad - segGap, topY + ctlH };
     if (hdc) {
         if (oldF) SelectObject(hdc, oldF);
         ReleaseDC(host_.hwnd, hdc);
     }
 
     int searchAvail = static_cast<int>(rcTableCard_.right - pad - (rcFilterDock_.right + res.S(12)));
-    int listTop = topY + ctlH + res.S(10);
+    int listTop = topY + ctlH + res.S(12);
     if (searchAvail >= res.S(180)) {
         int searchW = std::min<int>(searchAvail, res.S(360));
         rcSearchBox_ = { rcTableCard_.right - pad - searchW, topY, rcTableCard_.right - pad, topY + ctlH };
     } else {
-        int sY = topY + ctlH + res.S(8);
+        int sY = topY + ctlH + res.S(10);
         rcSearchBox_ = { rcTableCard_.left + pad, sY, rcTableCard_.right - pad, sY + ctlH };
-        listTop = sY + ctlH + res.S(10);
+        listTop = sY + ctlH + res.S(12);
     }
     int clearSz = res.S(20);
     rcSearchClear_ = { rcSearchBox_.right - res.S(6) - clearSz, rcSearchBox_.top + (ctlH - clearSz) / 2, rcSearchBox_.right - res.S(6), rcSearchBox_.top + (ctlH + clearSz) / 2 };
@@ -194,21 +195,20 @@ void LiveConnectionsView::Layout(const RECT& rc) {
     if (editSearch_) {
         int editH = res.S(18);
         int editRight = host_.state->liveSearch.empty() ? (rcSearchBox_.right - res.S(8)) : (rcSearchClear_.left - res.S(4));
-        MoveWindow(editSearch_,
+        VirtualListView::SetChildRect(editSearch_,
             rcSearchBox_.left + res.S(28),
             rcSearchBox_.top + (ctlH - editH) / 2 + res.S(1),
             std::max<int>(30, static_cast<int>(editRight - (rcSearchBox_.left + res.S(28)))),
-            editH, TRUE);
+            editH);
     }
 
     if (lv_) {
         int lvW = std::max<int>(10, W - res.S(2));
-        MoveWindow(lv_,
+        VirtualListView::SetChildRect(lv_,
             rcTableCard_.left + res.S(1),
             listTop,
             lvW,
-            std::max<int>(10, static_cast<int>(rcTableCard_.bottom - listTop - res.S(2))),
-            TRUE);
+            std::max<int>(10, static_cast<int>(rcTableCard_.bottom - listTop - res.S(2))));
         VirtualListView::FitColumnsToWidth(lv_, {
             { 0.00, res.S(60),  res.S(64) },  // Type pill
             { 0.12, res.S(112), res.S(188) }, // Process

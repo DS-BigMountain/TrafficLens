@@ -23,6 +23,20 @@ bool PtIn(const RECT& r, POINT p) {
     return PtInRect(&r, p) != FALSE;
 }
 
+bool RectsIntersect(const RECT& a, const RECT& b) {
+    RECT dummy{};
+    return IntersectRect(&dummy, &a, &b) != FALSE;
+}
+
+bool CanTargetAddWatch(const RowActionTarget& target) {
+    if (target.preferredDimension == "rule") return false;
+    return ProxyRuleGenerator::IsUsableValue(target.process)
+        || ProxyRuleGenerator::IsUsableValue(target.host)
+        || ProxyRuleGenerator::IsUsableValue(target.destIp)
+        || target.destPort > 0
+        || ProxyRuleGenerator::IsUsableValue(target.outbound);
+}
+
 bool IsEditControlFocused() {
     HWND f = GetFocus();
     if (!f) return false;
@@ -101,10 +115,47 @@ MainWindow::~MainWindow() {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
+    ReleaseBackBuffer();
     if (rowHeightImgList_) {
         ImageList_Destroy(rowHeightImgList_);
         rowHeightImgList_ = nullptr;
     }
+}
+
+void MainWindow::EnsureBackBuffer(HDC refDc, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    if (backDc_ && backBmp_ && backW_ >= w && backH_ >= h) return;
+    ReleaseBackBuffer();
+    int allocW = ((w + 255) / 256) * 256;
+    int allocH = ((h + 255) / 256) * 256;
+    backDc_ = CreateCompatibleDC(refDc);
+    if (!backDc_) return;
+    backBmp_ = CreateCompatibleBitmap(refDc, allocW, allocH);
+    if (!backBmp_) {
+        DeleteDC(backDc_);
+        backDc_ = nullptr;
+        return;
+    }
+    backOldBmp_ = SelectObject(backDc_, backBmp_);
+    backW_ = allocW;
+    backH_ = allocH;
+}
+
+void MainWindow::ReleaseBackBuffer() {
+    if (backDc_) {
+        if (backOldBmp_) {
+            SelectObject(backDc_, backOldBmp_);
+            backOldBmp_ = nullptr;
+        }
+        if (backBmp_) {
+            DeleteObject(backBmp_);
+            backBmp_ = nullptr;
+        }
+        DeleteDC(backDc_);
+        backDc_ = nullptr;
+    }
+    backW_ = 0;
+    backH_ = 0;
 }
 
 void MainWindow::PostToUi(std::function<void()> fn) {
@@ -136,7 +187,7 @@ void MainWindow::RebuildRowHeightImageList() {
         ImageList_Destroy(rowHeightImgList_);
         rowHeightImgList_ = nullptr;
     }
-    rowHeightImgList_ = ImageList_Create(1, res_.S(34), ILC_COLOR32, 1, 1);
+    rowHeightImgList_ = ImageList_Create(1, res_.S(36), ILC_COLOR32, 1, 1);
 }
 
 bool MainWindow::CreateAndShow() {
@@ -144,7 +195,7 @@ bool MainWindow::CreateAndShow() {
     if (!registered) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
-        wc.style = CS_DBLCLKS;
+        wc.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = WndProc;
         wc.hInstance = hInst_;
         wc.hIcon = LoadIconW(hInst_, MAKEINTRESOURCEW(101));
@@ -156,6 +207,7 @@ bool MainWindow::CreateAndShow() {
     }
 
     auto cfg = coordinator_.GetConfig();
+    cachedProbeMode_ = cfg.probeMode;
     ThemeManager::SetMode(cfg.themeMode);
     const auto& pal = ThemeManager::Colors();
 
@@ -169,18 +221,49 @@ bool MainWindow::CreateAndShow() {
     RebuildRowHeightImageList();
     iconService_.SetIconSizePx(res_.S(16));
 
-    int x = CW_USEDEFAULT;
-    int y = CW_USEDEFAULT;
-    int w = res_.S(1280);
-    int h = res_.S(820);
+    POINT cursorPt{};
+    GetCursorPos(&cursorPt);
+    auto computeDefaultRect = [&](UINT dpiForSize) -> RECT {
+        HMONITOR hMon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        RECT wa{ 0, 0, 1920, 1040 };
+        if (hMon && GetMonitorInfoW(hMon, &mi)) {
+            wa = mi.rcWork;
+        } else {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        }
+        auto sc = [dpiForSize](int px) {
+            return MulDiv(px, static_cast<int>(dpiForSize ? dpiForSize : 96), 96);
+        };
+        int workW = std::max<int>(1, static_cast<int>(wa.right - wa.left));
+        int workH = std::max<int>(1, static_cast<int>(wa.bottom - wa.top));
+
+        int desiredW = std::clamp(std::max(sc(1520), workW * 80 / 100), sc(1520), sc(1840));
+        int desiredH = std::clamp(std::max(sc(940),  workH * 84 / 100), sc(940),  sc(1120));
+        int maxW = std::max(sc(980), workW - sc(28));
+        int maxH = std::max(sc(640), workH - sc(28));
+        int rw = std::min(desiredW, maxW);
+        int rh = std::min(desiredH, maxH);
+        int rx = wa.left + std::max(0, (workW - rw) / 2);
+        int ry = wa.top  + std::max(0, (workH - rh) / 2);
+        return { rx, ry, rx + rw, ry + rh };
+    };
+
+    RECT defRc = computeDefaultRect(res_.dpi);
+    int x = defRc.left;
+    int y = defRc.top;
+    int w = defRc.right - defRc.left;
+    int h = defRc.bottom - defRc.top;
     int showCmd = SW_SHOWNORMAL;
+    bool usedSavedPlacement = false;
 
     if (cfg.rememberWindowPlacement && cfg.windowPlacement.valid) {
         RECT savedRc = {
             cfg.windowPlacement.x,
             cfg.windowPlacement.y,
-            cfg.windowPlacement.x + std::max(980, cfg.windowPlacement.width),
-            cfg.windowPlacement.y + std::max(640, cfg.windowPlacement.height)
+            cfg.windowPlacement.x + std::max(res_.S(980), cfg.windowPlacement.width),
+            cfg.windowPlacement.y + std::max(res_.S(640), cfg.windowPlacement.height)
         };
         if (MonitorFromRect(&savedRc, MONITOR_DEFAULTTONULL) != nullptr) {
             x = savedRc.left;
@@ -188,6 +271,7 @@ bool MainWindow::CreateAndShow() {
             w = savedRc.right - savedRc.left;
             h = savedRc.bottom - savedRc.top;
             if (cfg.windowPlacement.maximized) showCmd = SW_SHOWMAXIMIZED;
+            usedSavedPlacement = true;
         }
     }
 
@@ -207,6 +291,12 @@ bool MainWindow::CreateAndShow() {
         res_.Init(actualDpi, pal.bgCanvas, pal.bgSurface, pal.bgSurfaceAlt, pal.bgMuted);
         RebuildRowHeightImageList();
         iconService_.SetIconSizePx(res_.S(16));
+        if (!usedSavedPlacement) {
+            RECT adjRc = computeDefaultRect(actualDpi);
+            SetWindowPos(hwnd_, nullptr, adjRc.left, adjRc.top,
+                adjRc.right - adjRc.left, adjRc.bottom - adjRc.top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
 
     InitViews();
@@ -251,9 +341,14 @@ void MainWindow::InitViews() {
     host_.onNavigate = [this](int nav) { SwitchNav(nav); };
     host_.onScopeChanged = [this](const std::string& scope) { SetGlobalScope(scope); };
     host_.onDrillIntoAnalytics = [this](int dim, const DrillFilter& drill) {
-        state_.analyticsDim = std::clamp(dim, 0, 6);
+        if (dim >= 0) {
+            state_.analyticsDim = std::clamp(dim, 0, 6);
+            if (dim != 0) state_.analyticsTreeMode = false;
+        }
         state_.drill = drill;
-        if (dim != 0) state_.analyticsTreeMode = false;
+        if (analyticsView_ && !drill.IsEmpty()) {
+            analyticsView_->InspectExternalDrill(drill);
+        }
         SwitchNav(2);
     };
     host_.onZoomTimeInterval = [this](int64_t startEp, int64_t endEp, const std::wstring& label) {
@@ -278,8 +373,11 @@ void MainWindow::InitViews() {
     host_.onElevateRestart = [this]() { RestartElevated(); };
     host_.onConfigUpdated = [this]() {
         auto cfg = coordinator_.GetConfig();
+        cachedProbeMode_ = cfg.probeMode;
         if (cfg.probeMode == ProbeMode::EtwOnly) state_.scope = "SYSTEM";
         else if (cfg.probeMode == ProbeMode::ProxyOnly && EqualsIgnoreCase(state_.scope, "SYSTEM")) state_.scope = "ALL";
+        if (overviewView_) overviewView_->OnConfigUpdated();
+        LayoutAll();
         InvalidateRect(hwnd_, nullptr, FALSE);
     };
     host_.onApplySavedColumnWidths = [this](const std::string& id, HWND lv) { ApplySavedColumnWidths(id, lv); };
@@ -369,31 +467,31 @@ void MainWindow::LayoutAll() {
     int H = cli.bottom - cli.top;
     if (W <= 0 || H <= 0) return;
 
-    int sideW = res_.S(184);
+    int sideW = res_.S(190);
     rcSidebar_ = { 0, 0, sideW, H };
 
     // 左侧导航项：顶部 4 项核心业务导航 + 底部固定系统设置与实时状态脚
     int navPad = res_.S(10);
-    int itemH = res_.S(36);
-    int ny = res_.S(56);
+    int itemH = res_.S(38);
+    int ny = res_.S(58);
     for (int i = 0; i < 4; ++i) {
         rcNavItems_[i] = { navPad, ny, sideW - navPad, ny + itemH };
         ny += itemH + res_.S(4);
     }
 
-    int probeH = res_.S(50);
-    int liveH = res_.S(50);
+    int probeH = res_.S(56);
+    int liveH = res_.S(56);
     int footPad = res_.S(10);
     rcProbeFooter_ = { footPad, H - footPad - probeH, sideW - footPad, H - footPad };
     rcLiveFooter_  = { footPad, rcProbeFooter_.top - res_.S(8) - liveH, sideW - footPad, rcProbeFooter_.top - res_.S(8) };
     rcNavItems_[4] = { navPad, rcLiveFooter_.top - res_.S(12) - itemH, sideW - navPad, rcLiveFooter_.top - res_.S(12) };
 
     // 右侧上下文页头（只承载本页所需的上下文控制）
-    int hdrH = res_.S(48);
-    int padX = res_.S(14);
+    int hdrH = res_.S(52);
+    int padX = res_.S(16);
     rcHeader_ = { sideW, 0, W, hdrH };
 
-    int toolSz = res_.S(30);
+    int toolSz = res_.S(32);
     int toolY = (hdrH - toolSz) / 2;
     int rx = W - padX;
 
@@ -405,7 +503,7 @@ void MainWindow::LayoutAll() {
 
     if (showExport) {
         rcBtnExport_ = { rx - toolSz, toolY, rx, toolY + toolSz };
-        rx = rcBtnExport_.left - res_.S(6);
+        rx = rcBtnExport_.left - res_.S(8);
     } else {
         rcBtnExport_ = {};
     }
@@ -421,9 +519,10 @@ void MainWindow::LayoutAll() {
     HGDIOBJ oldF = hdc ? SelectObject(hdc, res_.fontSmall) : nullptr;
 
     if (showRange) {
-        int dockH = res_.S(30);
+        int dockH = res_.S(32);
         int dockY = (hdrH - dockH) / 2;
         int dockPad = res_.S(3);
+        int segGap = res_.S(3);
         int widths[5]{};
         int totalW = dockPad * 2;
         for (int i = 0; i < 5; ++i) {
@@ -431,18 +530,18 @@ void MainWindow::LayoutAll() {
             if (i == 4 && state_.rangeIndex == 4) {
                 lbl = FormatShortDateW(state_.customStart) + L"-" + FormatShortDateW(state_.customEnd);
             }
-            SIZE sz{ res_.S(44), res_.S(16) };
+            SIZE sz{ res_.S(48), res_.S(16) };
             if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
-            widths[i] = std::max(res_.S(44), static_cast<int>(sz.cx) + res_.S(14));
-            totalW += widths[i] + (i > 0 ? res_.S(2) : 0);
+            widths[i] = std::max(res_.S(48), static_cast<int>(sz.cx) + res_.S(22));
+            totalW += widths[i] + (i > 0 ? segGap : 0);
         }
         rcRangeDock_ = { rx - totalW, dockY, rx, dockY + dockH };
         int bx = rcRangeDock_.left + dockPad;
         for (int i = 0; i < 5; ++i) {
             rcRangeBtns_[i] = { bx, dockY + dockPad, bx + widths[i], dockY + dockH - dockPad };
-            bx += widths[i] + res_.S(2);
+            bx += widths[i] + segGap;
         }
-        rx = rcRangeDock_.left - res_.S(8);
+        rx = rcRangeDock_.left - res_.S(10);
     } else {
         rcRangeDock_ = {};
         for (auto& r : rcRangeBtns_) r = {};
@@ -450,11 +549,10 @@ void MainWindow::LayoutAll() {
 
     scopeBtns_.clear();
     if (showScope) {
-        auto cfg = coordinator_.GetConfig();
         std::vector<std::pair<const char*, const char*>> defs;
-        if (cfg.probeMode == ProbeMode::EtwOnly) {
+        if (cachedProbeMode_ == ProbeMode::EtwOnly) {
             defs = { { "SYSTEM", "Toolbar.Scope.System" } };
-        } else if (cfg.probeMode == ProbeMode::ProxyOnly) {
+        } else if (cachedProbeMode_ == ProbeMode::ProxyOnly) {
             defs = {
                 { "ALL", "Toolbar.Scope.All" },
                 { "PROXY", "Toolbar.Scope.Proxy" },
@@ -471,20 +569,21 @@ void MainWindow::LayoutAll() {
             };
         }
 
-        int dockH = res_.S(30);
+        int dockH = res_.S(32);
         int dockY = (hdrH - dockH) / 2;
         int dockPad = res_.S(3);
-        std::vector<int> ws(defs.size(), res_.S(44));
+        int segGap = res_.S(3);
+        std::vector<int> ws(defs.size(), res_.S(48));
         int totalW = dockPad * 2;
         for (size_t i = 0; i < defs.size(); ++i) {
             std::wstring lbl = Localization::TW(defs[i].second);
-            SIZE ssz{ res_.S(42), res_.S(16) };
+            SIZE ssz{ res_.S(46), res_.S(16) };
             if (hdc) {
                 SelectObject(hdc, res_.fontSmall);
                 GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &ssz);
             }
-            ws[i] = std::max(res_.S(42), static_cast<int>(ssz.cx) + res_.S(14));
-            totalW += ws[i] + (i > 0 ? res_.S(2) : 0);
+            ws[i] = std::max(res_.S(48), static_cast<int>(ssz.cx) + res_.S(22));
+            totalW += ws[i] + (i > 0 ? segGap : 0);
         }
         rcScopeDock_ = { rx - totalW, dockY, rx, dockY + dockH };
         int bx = rcScopeDock_.left + dockPad;
@@ -494,7 +593,7 @@ void MainWindow::LayoutAll() {
             sb.scope = defs[i].first;
             sb.locKey = defs[i].second;
             scopeBtns_.push_back(std::move(sb));
-            bx += ws[i] + res_.S(2);
+            bx += ws[i] + segGap;
         }
     } else {
         rcScopeDock_ = {};
@@ -505,13 +604,24 @@ void MainWindow::LayoutAll() {
         ReleaseDC(hwnd_, hdc);
     }
 
-    // 主内容区
-    rcContent_ = { sideW + padX, hdrH + res_.S(4), W - padX, H - res_.S(12) };
-    if (overviewView_) overviewView_->Layout(rcContent_);
-    if (liveView_) liveView_->Layout(rcContent_);
-    if (analyticsView_) analyticsView_->Layout(rcContent_);
-    if (watchlistView_) watchlistView_->Layout(rcContent_);
-    if (settingsView_) settingsView_->Layout(rcContent_);
+    // 主内容区：仅即时排布当前可见视图，隐藏视图延后至切换时按需排布，大幅降低窗口拉伸开销
+    rcContent_ = { sideW + padX, hdrH + res_.S(4), W - padX, H - res_.S(14) };
+    for (bool& d : viewLayoutDirty_) d = true;
+    LayoutActiveViewOnly();
+}
+
+void MainWindow::LayoutActiveViewOnly() {
+    int nav = std::clamp(state_.activeNav, 0, 4);
+    if (!viewLayoutDirty_[nav]) return;
+    switch (nav) {
+        case 0: if (overviewView_) overviewView_->Layout(rcContent_); break;
+        case 1: if (liveView_) liveView_->Layout(rcContent_); break;
+        case 2: if (analyticsView_) analyticsView_->Layout(rcContent_); break;
+        case 3: if (watchlistView_) watchlistView_->Layout(rcContent_); break;
+        case 4: if (settingsView_) settingsView_->Layout(rcContent_); break;
+        default: break;
+    }
+    viewLayoutDirty_[nav] = false;
 }
 
 void MainWindow::SwitchNav(int nav) {
@@ -605,44 +715,52 @@ void MainWindow::RefreshAppearance(bool langChanged, bool themeChanged) {
     InvalidateRect(hwnd_, nullptr, TRUE);
 }
 
-void MainWindow::PaintAll(HDC hdc) {
+void MainWindow::PaintAll(HDC hdc, const RECT& paintRc) {
     RECT cli{};
     GetClientRect(hwnd_, &cli);
     int W = cli.right - cli.left;
     int H = cli.bottom - cli.top;
     if (W <= 0 || H <= 0) return;
 
-    HDC memDc = CreateCompatibleDC(hdc);
-    HBITMAP memBmp = CreateCompatibleBitmap(hdc, W, H);
-    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+    RECT dirty{};
+    if (!IntersectRect(&dirty, &cli, &paintRc)) dirty = cli;
+    int dw = dirty.right - dirty.left;
+    int dh = dirty.bottom - dirty.top;
+    if (dw <= 0 || dh <= 0) return;
 
-    const auto& pal = ThemeManager::Colors();
-    HBRUSH bgBr = CreateSolidBrush(pal.bgCanvas);
-    FillRect(memDc, &cli, bgBr);
-    DeleteObject(bgBr);
+    EnsureBackBuffer(hdc, W, H);
+    if (!backDc_) return;
 
-    Gdiplus::Graphics g(memDc);
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+    int savedDc = SaveDC(backDc_);
+    IntersectClipRect(backDc_, dirty.left, dirty.top, dirty.right, dirty.bottom);
 
-    PaintSidebar(memDc, g);
-    PaintContextHeader(memDc, g);
+    FillRect(backDc_, &dirty, res_.brCanvas);
 
-    switch (state_.activeNav) {
-        case 0: if (overviewView_) overviewView_->Paint(memDc, g); break;
-        case 1: if (liveView_) liveView_->Paint(memDc, g); break;
-        case 2: if (analyticsView_) analyticsView_->Paint(memDc, g); break;
-        case 3: if (watchlistView_) watchlistView_->Paint(memDc, g); break;
-        case 4: if (settingsView_) settingsView_->Paint(memDc, g); break;
-        default: break;
+    {
+        Gdiplus::Graphics g(backDc_);
+        g.SetClip(Gdiplus::Rect(dirty.left, dirty.top, dw, dh));
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        if (RectsIntersect(dirty, rcSidebar_)) PaintSidebar(backDc_, g);
+        if (RectsIntersect(dirty, rcHeader_)) PaintContextHeader(backDc_, g);
+
+        if (RectsIntersect(dirty, rcContent_)) {
+            switch (state_.activeNav) {
+                case 0: if (overviewView_) overviewView_->Paint(backDc_, g); break;
+                case 1: if (liveView_) liveView_->Paint(backDc_, g); break;
+                case 2: if (analyticsView_) analyticsView_->Paint(backDc_, g); break;
+                case 3: if (watchlistView_) watchlistView_->Paint(backDc_, g); break;
+                case 4: if (settingsView_) settingsView_->Paint(backDc_, g); break;
+                default: break;
+            }
+        }
+
+        toast_.Paint(backDc_, g, W, H, res_);
     }
 
-    toast_.Paint(memDc, g, W, H, res_);
-
-    BitBlt(hdc, 0, 0, W, H, memDc, 0, 0, SRCCOPY);
-    SelectObject(memDc, oldBmp);
-    DeleteObject(memBmp);
-    DeleteDC(memDc);
+    BitBlt(hdc, dirty.left, dirty.top, dw, dh, backDc_, dirty.left, dirty.top, SRCCOPY);
+    RestoreDC(backDc_, savedDc);
 }
 
 void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
@@ -650,9 +768,7 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
     const auto& acc = ThemeManager::Accent();
     SetBkMode(hdc, TRANSPARENT);
 
-    HBRUSH sbBr = CreateSolidBrush(pal.bgSurface);
-    FillRect(hdc, &rcSidebar_, sbBr);
-    DeleteObject(sbBr);
+    FillRect(hdc, &rcSidebar_, res_.brSurface);
 
     Gdiplus::Pen sepPen(ToGpColor(pal.borderSubtle), 1.0f);
     g.DrawLine(&sepPen,
@@ -718,13 +834,13 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
     SelectObject(hdc, res_.fontMedium);
     SetTextColor(hdc, liveSummary_.liveDownloadBps > 0 ? pal.seriesProxy : pal.textPrimary);
     std::wstring dn = L"↓  " + FormatRateW(liveSummary_.liveDownloadBps);
-    RECT drc = { rcLiveFooter_.left + res_.S(10), rcLiveFooter_.top + res_.S(5), rcLiveFooter_.right - res_.S(10), rcLiveFooter_.top + res_.S(25) };
+    RECT drc = { rcLiveFooter_.left + res_.S(12), rcLiveFooter_.top + res_.S(7), rcLiveFooter_.right - res_.S(12), rcLiveFooter_.top + res_.S(28) };
     DrawTextW(hdc, dn.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SelectObject(hdc, res_.fontSmall);
     SetTextColor(hdc, liveSummary_.liveUploadBps > 0 ? pal.seriesDirect : pal.textSecondary);
     std::wstring up = L"↑  " + FormatRateW(liveSummary_.liveUploadBps);
-    RECT urc = { rcLiveFooter_.left + res_.S(10), rcLiveFooter_.top + res_.S(25), rcLiveFooter_.right - res_.S(10), rcLiveFooter_.bottom - res_.S(5) };
+    RECT urc = { rcLiveFooter_.left + res_.S(12), rcLiveFooter_.top + res_.S(29), rcLiveFooter_.right - res_.S(12), rcLiveFooter_.bottom - res_.S(7) };
     DrawTextW(hdc, up.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // 底部可点击探针状态底座（无彩色圆点，纯克制文字层级）
@@ -751,11 +867,11 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
 
     SelectObject(hdc, res_.fontSmall);
     SetTextColor(hdc, line1Err ? pal.dangerFg : pal.textPrimary);
-    RECT p1 = { rcProbeFooter_.left + res_.S(10), rcProbeFooter_.top + res_.S(6), rcProbeFooter_.right - res_.S(20), rcProbeFooter_.top + res_.S(26) };
+    RECT p1 = { rcProbeFooter_.left + res_.S(12), rcProbeFooter_.top + res_.S(7), rcProbeFooter_.right - res_.S(22), rcProbeFooter_.top + res_.S(28) };
     DrawTextW(hdc, line1.c_str(), -1, &p1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SetTextColor(hdc, line2Err ? pal.dangerFg : pal.textSecondary);
-    RECT p2 = { rcProbeFooter_.left + res_.S(10), rcProbeFooter_.top + res_.S(26), rcProbeFooter_.right - res_.S(20), rcProbeFooter_.bottom - res_.S(6) };
+    RECT p2 = { rcProbeFooter_.left + res_.S(12), rcProbeFooter_.top + res_.S(29), rcProbeFooter_.right - res_.S(22), rcProbeFooter_.bottom - res_.S(7) };
     DrawTextW(hdc, line2.c_str(), -1, &p2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     DrawVectorIcon(g, VectorIconId::ChevronRight,
@@ -935,6 +1051,7 @@ void MainWindow::OpenRuleBuilderForTarget(const RowActionTarget& target) {
     rctx.destPort = target.destPort;
     rctx.sourceIp = target.sourceIp;
     rctx.inboundPort = target.inboundPort;
+    if (!ProxyRuleGenerator::CanBuildRule(rctx, target.preferredDimension)) return;
     if (!target.process.empty()) {
         std::wstring p = ProcessPathService::ResolveProcessPath(target.process);
         if (!p.empty()) rctx.processPath = WideToUtf8(p);
@@ -949,6 +1066,7 @@ void MainWindow::OpenRuleBuilderForTarget(const RowActionTarget& target) {
 }
 
 void MainWindow::OpenAddWatchForTarget(const RowActionTarget& target) {
+    if (!CanTargetAddWatch(target)) return;
     WatchRule pre;
     pre.protocol = target.protocol.empty() ? "ALL" : target.protocol;
     pre.processFilter = target.process;
@@ -990,7 +1108,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
 
-    if (target.canDrill && (!target.process.empty() || !target.host.empty() || !target.destIp.empty() || !target.outbound.empty() || !target.sourceIp.empty())) {
+    if (target.canDrill && (!target.process.empty() || !target.host.empty() || !target.destIp.empty() || target.destPort > 0 || !target.rule.empty() || !target.outbound.empty() || !target.sourceIp.empty())) {
         AppendMenuW(menu, MF_STRING, kCmdDrillDown,
             Localization::TW(target.isProxyLive ? "Ctx.InspectInAnalytics" : "Ctx.DrillDown").c_str());
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1004,18 +1122,21 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
     rctx.sourceIp = target.sourceIp;
     rctx.inboundPort = target.inboundPort;
     auto [inferKind, inferVal] = ProxyRuleGenerator::InferDefaultRule(rctx, target.preferredDimension);
-    std::string rootDomain = !target.host.empty() ? ProxyRuleGenerator::ExtractRootDomain(target.host) : std::string{};
+    bool canBuildRule = !inferVal.empty();
+    std::string rootDomain = (canBuildRule && !target.host.empty()) ? ProxyRuleGenerator::ExtractRootDomain(target.host) : std::string{};
 
-    if (!inferVal.empty()) {
+    if (canBuildRule) {
         AppendMenuW(menu, MF_STRING, kCmdCopyDirect, Localization::TW("Ctx.CopyClashDirect").c_str());
         AppendMenuW(menu, MF_STRING, kCmdCopyReject, Localization::TW("Ctx.CopyClashReject").c_str());
+        if (!rootDomain.empty() && !EqualsIgnoreCase(rootDomain, target.host)) {
+            AppendMenuW(menu, MF_STRING, kCmdCopyRootDirect,
+                Localization::F1W("Ctx.CopyRootDirect", Utf8ToWide(rootDomain)).c_str());
+        }
+        AppendMenuW(menu, MF_STRING, kCmdOpenRuleBuilder, Localization::TW("Ctx.OpenRuleBuilder").c_str());
     }
-    if (!rootDomain.empty() && !EqualsIgnoreCase(rootDomain, target.host)) {
-        AppendMenuW(menu, MF_STRING, kCmdCopyRootDirect,
-            Localization::F1W("Ctx.CopyRootDirect", Utf8ToWide(rootDomain)).c_str());
+    if (CanTargetAddWatch(target)) {
+        AppendMenuW(menu, MF_STRING, kCmdAddWatch, Localization::TW("Ctx.AddToWatchlist").c_str());
     }
-    AppendMenuW(menu, MF_STRING, kCmdOpenRuleBuilder, Localization::TW("Ctx.OpenRuleBuilder").c_str());
-    AppendMenuW(menu, MF_STRING, kCmdAddWatch, Localization::TW("Ctx.AddToWatchlist").c_str());
 
     if (!target.process.empty() && ProxyRuleGenerator::IsUsableValue(target.process) &&
         target.process.rfind("[Hotspot] ", 0) != 0 && target.process.rfind("[LAN] ", 0) != 0) {
@@ -1075,15 +1196,36 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
             break;
         }
         case kCmdDrillDown: {
-            DrillFilter df;
-            int nextDim = 1;
-            if (target.preferredDimension == "client" && !target.sourceIp.empty()) { df.sourceIp = target.sourceIp; nextDim = 1; }
-            else if (!target.sourceIp.empty() && target.sourceIp != "127.0.0.1" && target.sourceIp != "::1" && target.isProxyLive) { df.sourceIp = target.sourceIp; nextDim = 1; }
-            else if (!target.process.empty()) { df.process = target.process; nextDim = 1; }
-            else if (!target.host.empty()) { df.host = target.host; nextDim = 0; }
-            else if (!target.destIp.empty()) { df.destIp = target.destIp; nextDim = 0; }
-            else if (!target.outbound.empty()) { df.outbound = target.outbound; nextDim = 1; }
-            host_.onDrillIntoAnalytics(nextDim, df);
+            if (state_.activeNav == 2 && analyticsView_) {
+                // 在流量审计页内执行「按此项筛选流量」时，叠加至当前筛选条并停留在当前维度页，不强制跳转
+                DrillFilter df = state_.drill;
+                if (target.preferredDimension == "client" && !target.sourceIp.empty()) df.sourceIp = target.sourceIp;
+                else if (target.preferredDimension == "process" && !target.process.empty()) df.process = target.process;
+                else if (target.preferredDimension == "host" && !target.host.empty()) df.host = target.host;
+                else if (target.preferredDimension == "dest_ip" && !target.destIp.empty()) df.destIp = target.destIp;
+                else if (target.preferredDimension == "dest_port" && target.destPort > 0) {
+                    df.destPort = target.destPort;
+                    if (!target.protocol.empty()) df.protocol = target.protocol;
+                } else if (target.preferredDimension == "rule" && !target.rule.empty()) df.rule = target.rule;
+                else if (target.preferredDimension == "outbound" && !target.outbound.empty()) df.outbound = target.outbound;
+                else if (!target.process.empty()) df.process = target.process;
+                else if (!target.host.empty()) df.host = target.host;
+                else if (!target.destIp.empty()) df.destIp = target.destIp;
+                else if (!target.outbound.empty()) df.outbound = target.outbound;
+                state_.drill = df;
+                LayoutAll();
+                analyticsView_->RequestDbRefresh();
+            } else {
+                DrillFilter df;
+                int nextDim = 1;
+                if (target.preferredDimension == "client" && !target.sourceIp.empty()) { df.sourceIp = target.sourceIp; nextDim = 1; }
+                else if (!target.sourceIp.empty() && target.sourceIp != "127.0.0.1" && target.sourceIp != "::1" && target.isProxyLive) { df.sourceIp = target.sourceIp; nextDim = 1; }
+                else if (!target.process.empty()) { df.process = target.process; nextDim = 1; }
+                else if (!target.host.empty()) { df.host = target.host; nextDim = 0; }
+                else if (!target.destIp.empty()) { df.destIp = target.destIp; nextDim = 0; }
+                else if (!target.outbound.empty()) { df.outbound = target.outbound; nextDim = 1; }
+                host_.onDrillIntoAnalytics(nextDim, df);
+            }
             break;
         }
         case kCmdCopyDirect: {
@@ -1390,8 +1532,28 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_ENTERSIZEMOVE:
+            inSizeMove_ = true;
+            return 0;
+
+        case WM_EXITSIZEMOVE:
+            inSizeMove_ = false;
+            if (pendingLiveTick_) {
+                pendingLiveTick_ = false;
+                RefreshLiveTick();
+            }
+            if (pendingDbRefresh_) {
+                pendingDbRefresh_ = false;
+                RequestActiveViewDbRefresh();
+            }
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+
         case WM_SIZE:
-            if (wParam != SIZE_MINIMIZED) LayoutAll();
+            if (wParam != SIZE_MINIMIZED) {
+                LayoutAll();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
             return 0;
 
         case WM_ERASEBKGND:
@@ -1400,14 +1562,22 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd_, &ps);
-            PaintAll(hdc);
+            PaintAll(hdc, ps.rcPaint);
             EndPaint(hwnd_, &ps);
             return 0;
         }
 
         case WM_TIMER: {
-            if (wParam == kTimerLiveId) { RefreshLiveTick(); return 0; }
-            if (wParam == kTimerDbId) { RequestActiveViewDbRefresh(); return 0; }
+            if (wParam == kTimerLiveId) {
+                if (inSizeMove_) { pendingLiveTick_ = true; return 0; }
+                RefreshLiveTick();
+                return 0;
+            }
+            if (wParam == kTimerDbId) {
+                if (inSizeMove_) { pendingDbRefresh_ = true; return 0; }
+                RequestActiveViewDbRefresh();
+                return 0;
+            }
             if (wParam == kTimerToastId) {
                 if (toast_.TickAndNeedsRepaint()) InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
@@ -1533,6 +1703,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             KillTimer(hwnd_, kTimerLiveId);
             KillTimer(hwnd_, kTimerDbId);
             KillTimer(hwnd_, kTimerToastId);
+            ReleaseBackBuffer();
             lifecycle_.Invalidate();
             hwnd_ = nullptr;
             if (!forceClose_ && (!isExitingProvider_ || !isExitingProvider_())) {

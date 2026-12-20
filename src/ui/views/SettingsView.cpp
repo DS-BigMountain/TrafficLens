@@ -315,7 +315,7 @@ void SettingsView::Layout(const RECT& rc) {
         int c3H = res.S(124);
         rcCardPrivilege_ = { rcPanel_.left, y, rcPanel_.right, y + c3H };
         if (btnElevate_) {
-            MoveWindow(btnElevate_, ctlX + res.S(136), y + res.S(46), res.S(126), res.S(30), TRUE);
+            VirtualListView::SetChildRect(btnElevate_, ctlX + res.S(140), y + res.S(45), res.S(136), res.S(32));
         }
     }
 
@@ -344,12 +344,12 @@ void SettingsView::Layout(const RECT& rc) {
 
         int editH = res.S(18);
         int editOff = (pillH - editH) / 2 + res.S(1);
-        if (editHost_) MoveWindow(editHost_, rcHostBox_.left + res.S(8), y + editOff, hostW - res.S(16), editH, TRUE);
-        if (editPort_) MoveWindow(editPort_, rcPortBox_.left + res.S(8), y + editOff, portW - res.S(16), editH, TRUE);
-        if (editSecret_) MoveWindow(editSecret_, rcSecretBox_.left + res.S(8), y + editOff, std::max<int>(40, secW - res.S(36)), editH, TRUE);
+        if (editHost_) VirtualListView::SetChildRect(editHost_, rcHostBox_.left + res.S(8), y + editOff, hostW - res.S(16), editH);
+        if (editPort_) VirtualListView::SetChildRect(editPort_, rcPortBox_.left + res.S(8), y + editOff, portW - res.S(16), editH);
+        if (editSecret_) VirtualListView::SetChildRect(editSecret_, rcSecretBox_.left + res.S(8), y + editOff, std::max<int>(40, secW - res.S(36)), editH);
 
         y += res.S(42);
-        if (btnTestConn_) MoveWindow(btnTestConn_, ctlX, y, res.S(112), res.S(30), TRUE);
+        if (btnTestConn_) VirtualListView::SetChildRect(btnTestConn_, ctlX, y, res.S(120), res.S(32));
 
         y += res.S(44);
         int tglW = res.S(40);
@@ -358,14 +358,14 @@ void SettingsView::Layout(const RECT& rc) {
         rcTglDedup_     = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(36);
         rcTglIgnoreLan_ = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(40);
 
-        int ppW = res.S(88);
+        int ppW = res.S(92);
         for (int i = 0; i < 3; ++i) {
             rcPollBtns_[i] = { ctlX + i * (ppW + res.S(8)), y, ctlX + i * (ppW + res.S(8)) + ppW, y + pillH };
         }
 
         y += res.S(48);
-        if (btnSaveProbes_) MoveWindow(btnSaveProbes_, ctlX, y, res.S(112), res.S(32), TRUE);
-        if (btnReconnect_) MoveWindow(btnReconnect_, ctlX + res.S(122), y, res.S(126), res.S(32), TRUE);
+        if (btnSaveProbes_) VirtualListView::SetChildRect(btnSaveProbes_, ctlX, y, res.S(120), res.S(34));
+        if (btnReconnect_) VirtualListView::SetChildRect(btnReconnect_, ctlX + res.S(130), y, res.S(136), res.S(34));
     }
 
     // ===== Cat 2: Storage & Data =====
@@ -381,23 +381,23 @@ void SettingsView::Layout(const RECT& rc) {
         }
 
         y += res.S(50);
-        rcPruneDateBox_ = { ctlX, y, ctlX + res.S(145), y + pH };
-        if (btnPruneNow_) MoveWindow(btnPruneNow_, rcPruneDateBox_.right + res.S(10), y, res.S(104), pH, TRUE);
+        rcPruneDateBox_ = { ctlX, y, ctlX + res.S(148), y + pH };
+        if (btnPruneNow_) VirtualListView::SetChildRect(btnPruneNow_, rcPruneDateBox_.right + res.S(10), y, res.S(112), pH);
 
         y += res.S(54);
         int bx = px;
-        int bH = res.S(32);
+        int bH = res.S(34);
         auto place = [&](HWND b, int w) {
             if (bx + w > pr) { bx = px; y += bH + res.S(10); }
-            if (b) MoveWindow(b, bx, y, w, bH, TRUE);
+            if (b) VirtualListView::SetChildRect(b, bx, y, w, bH);
             bx += w + res.S(10);
         };
-        place(btnBackupDb_, res.S(114));
-        place(btnRestoreDb_, res.S(114));
-        place(btnExportCfg_, res.S(112));
-        place(btnImportCfg_, res.S(112));
-        place(btnOpenDir_, res.S(126));
-        place(btnClearDb_, res.S(114));
+        place(btnBackupDb_, res.S(122));
+        place(btnRestoreDb_, res.S(122));
+        place(btnExportCfg_, res.S(120));
+        place(btnImportCfg_, res.S(120));
+        place(btnOpenDir_, res.S(136));
+        place(btnClearDb_, res.S(122));
     }
 
     // ===== Cat 3: Diagnostics & Logs =====
@@ -405,18 +405,17 @@ void SettingsView::Layout(const RECT& rc) {
         int y = rcPanel_.top + res.S(52);
         rcDiagSummaryBox_ = { px, y, pr, y + res.S(96) };
         int btnY = rcDiagSummaryBox_.bottom + res.S(12);
-        if (btnDiagReconnect_) MoveWindow(btnDiagReconnect_, px, btnY, res.S(126), res.S(30), TRUE);
-        if (btnExportDiag_) MoveWindow(btnExportDiag_, px + res.S(136), btnY, res.S(134), res.S(30), TRUE);
+        if (btnDiagReconnect_) VirtualListView::SetChildRect(btnDiagReconnect_, px, btnY, res.S(136), res.S(32));
+        if (btnExportDiag_) VirtualListView::SetChildRect(btnExportDiag_, px + res.S(146), btnY, res.S(144), res.S(32));
 
-        int lvTop = btnY + res.S(40);
+        int lvTop = btnY + res.S(42);
         if (lvLogs_) {
             int lvW = std::max<int>(10, static_cast<int>(rcPanel_.right - rcPanel_.left - res.S(2)));
-            MoveWindow(lvLogs_,
+            VirtualListView::SetChildRect(lvLogs_,
                 rcPanel_.left + res.S(1),
                 lvTop,
                 lvW,
-                std::max<int>(10, static_cast<int>(rcPanel_.bottom - lvTop - res.S(2))),
-                TRUE);
+                std::max<int>(10, static_cast<int>(rcPanel_.bottom - lvTop - res.S(2))));
             VirtualListView::FitColumnsToWidth(lvLogs_, {
                 { 0.00, res.S(148), res.S(156) },
                 { 0.00, res.S(66),  res.S(72) },

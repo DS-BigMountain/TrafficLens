@@ -44,6 +44,9 @@ public:
     static std::pair<RuleMatchKind, std::string> InferDefaultRule(
         const RuleCandidateContext& ctx,
         const std::string& preferredDimension = {});
+    static bool CanBuildRule(
+        const RuleCandidateContext& ctx,
+        const std::string& preferredDimension = {});
     static std::string Generate(
         ProxyKernelType kernel,
         RuleMatchKind kind,
