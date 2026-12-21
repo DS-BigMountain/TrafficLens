@@ -160,7 +160,6 @@ struct UiResources {
     HFONT fontRegular = nullptr;
     HFONT fontMedium = nullptr;
     HFONT fontSection = nullptr;
-    HFONT fontBrand = nullptr;
     HFONT fontTitle = nullptr;
     HFONT fontKpi = nullptr;
     HFONT fontKpiSm = nullptr;
@@ -225,7 +224,6 @@ struct UiResources {
         fontRegular  = mkFontHalfPt(20, FW_NORMAL,   uiTextFace); // 10.0pt 正文与表格数据
         fontMedium   = mkFontHalfPt(20, FW_SEMIBOLD, uiTextFace); // 10.0pt 选中项与主实体的半粗强调
         fontSection  = mkFontHalfPt(21, FW_SEMIBOLD, uiTextFace); // 10.5pt 卡片区块标题
-        fontBrand    = mkFontHalfPt(24, FW_SEMIBOLD, uiDispFace); // 12.0pt 品牌标识
         fontTitle    = mkFontHalfPt(31, FW_SEMIBOLD, uiDispFace); // 15.5pt 页面主标题
         fontKpi      = mkFontHalfPt(36, FW_SEMIBOLD, uiDispFace); // 18.0pt 主指标数值
         fontKpiSm    = mkFontHalfPt(28, FW_SEMIBOLD, uiDispFace); // 14.0pt KPI 卡片主读数
@@ -249,7 +247,6 @@ struct UiResources {
         delObj(fontRegular);
         delObj(fontMedium);
         delObj(fontSection);
-        delObj(fontBrand);
         delObj(fontTitle);
         delObj(fontKpi);
         delObj(fontKpiSm);

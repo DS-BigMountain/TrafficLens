@@ -471,7 +471,7 @@ void MainWindow::LayoutAll() {
     // 左侧导航项：顶部 5 项核心业务导航 + 底部固定系统设置与实时状态脚
     int navPad = res_.S(10);
     int itemH = res_.S(38);
-    int ny = res_.S(58);
+    int ny = navPad;
     for (int i = 0; i < 5; ++i) {
         rcNavItems_[i] = { navPad, ny, sideW - navPad, ny + itemH };
         ny += itemH + res_.S(4);
@@ -778,13 +778,7 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
         static_cast<float>(rcSidebar_.right - 1), 0.0f,
         static_cast<float>(rcSidebar_.right - 1), static_cast<float>(rcSidebar_.bottom));
 
-    // 品牌标识区
-    float logoSz = res_.Sf(20.0f);
-    DrawVectorIcon(g, VectorIconId::Logo, static_cast<float>(res_.S(14)), static_cast<float>(res_.S(15)), logoSz, acc.base, 1.8f);
-    HGDIOBJ oldF = SelectObject(hdc, res_.fontBrand);
-    SetTextColor(hdc, pal.textPrimary);
-    RECT brandRc = { res_.S(42), res_.S(10), rcSidebar_.right - res_.S(10), res_.S(40) };
-    DrawTextW(hdc, L"TrafficLens", -1, &brandRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    HGDIOBJ oldF = SelectObject(hdc, res_.fontRegular);
 
     // 6 项垂直导航（5 业务 + 底部系统设置）
     for (int i = 0; i < 6; ++i) {
