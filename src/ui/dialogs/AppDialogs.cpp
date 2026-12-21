@@ -7,9 +7,13 @@
 #include "../../services/Localization.h"
 #include "../../../res/resource.h"
 #include <commctrl.h>
+#include <commdlg.h>
+#include <shobjidl.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <set>
 #include <vector>
 
@@ -1192,6 +1196,579 @@ HealthPopupAction ShowProbeHealthPopup(HINSTANCE hInst, HWND owner, const RECT& 
     }
     if (IsWindow(popup)) DestroyWindow(popup);
     return st.action;
+}
+
+// =========================================================================
+// 5. ProcessProxyGroupDialog & ProcessProxyRuleDialog（策略分组与进程白名单规则弹窗）
+// =========================================================================
+namespace {
+
+constexpr int IDC_PPG_NAME      = 2491;
+constexpr int IDC_PPG_PORT      = 2492;
+constexpr int IDC_PPG_ENABLED   = 2493;
+constexpr int IDC_PPG_NOTE      = 2494;
+constexpr int IDC_PPG_COPY_YAML = 2495;
+constexpr int IDC_PPG_SAVE      = 2496;
+constexpr int IDC_PPG_CANCEL    = 2497;
+
+std::string SanitizeClashListenerSlug(const std::string& rawName) {
+    std::string trimmed = TrimAscii(rawName);
+    if (trimmed.empty()) return "Default";
+    std::string out;
+    out.reserve(trimmed.size());
+    for (unsigned char ch : trimmed) {
+        if (ch < 0x20 || ch == ':' || ch == '#' || ch == ',' || ch == '"' || ch == '\'' ||
+            ch == '[' || ch == ']' || ch == '{' || ch == '}' || ch == '\\' || ch == '/') {
+            continue;
+        }
+        if (ch == ' ' || ch == '\t') {
+            if (!out.empty() && out.back() != '-') out.push_back('-');
+        } else {
+            out.push_back(static_cast<char>(ch));
+        }
+    }
+    while (!out.empty() && out.back() == '-') out.pop_back();
+    return out.empty() ? "Policy" : out;
+}
+
+std::wstring BuildClashListenerYamlSnippetW(const std::string& groupName, int port) {
+    std::string listenerName = "TrafficLens-" + SanitizeClashListenerSlug(groupName);
+    int usePort = (port >= 1 && port <= 65535) ? port : 7895;
+    std::string yaml =
+        "listeners:\r\n"
+        "  - name: " + listenerName + "\r\n"
+        "    type: socks\r\n"
+        "    port: " + std::to_string(usePort) + "\r\n"
+        "    listen: 127.0.0.1\r\n"
+        "    udp: true\r\n"
+        "    # proxy: Proxies   # 取消注释并保持 4 空格缩进可直接绑定目标策略组，或在下述 rules 中配合 IN-NAME 精细分流\r\n"
+        "\r\n"
+        "# rules:\r\n"
+        "#   - IN-NAME," + listenerName + ",Proxies\r\n";
+    return Utf8ToWide(yaml);
+}
+
+void CopyDlgTextToClipboard(HWND owner, const std::wstring& text) {
+    if (!OpenClipboard(owner)) return;
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem) {
+        void* p = GlobalLock(mem);
+        if (p) {
+            std::memcpy(p, text.c_str(), bytes);
+            GlobalUnlock(mem);
+            SetClipboardData(CF_UNICODETEXT, mem);
+        } else {
+            GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
+}
+
+struct PpGroupDlgState {
+    UiResources res;
+    ProcessProxyGroup result;
+    int suggestedPort = 7895;
+    std::vector<int> occupiedPorts;
+    bool done = false;
+    bool accepted = false;
+    HWND edtName = nullptr;
+    HWND edtPort = nullptr;
+    HWND lblHint = nullptr;
+    HWND chkEnabled = nullptr;
+    HWND edtNote = nullptr;
+    HWND btnCopyYaml = nullptr;
+};
+
+LRESULT CALLBACK PpGroupDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<PpGroupDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        st = static_cast<PpGroupDlgState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        return TRUE;
+    }
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    const auto& th = ThemeManager::Colors();
+
+    switch (msg) {
+        case WM_DRAWITEM: {
+            auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+            ModernButtonKind kind = (dis->CtlID == IDC_PPG_SAVE) ? ModernButtonKind::Primary : ModernButtonKind::Secondary;
+            DrawModernButtonGdiPlus(dis, kind, VectorIconId::None, st->res.fontRegular, th.bgCanvas, st->res.dpi);
+            return TRUE;
+        }
+        case WM_ERASEBKGND: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(hdc, &rc, st->res.brCanvas);
+            return 1;
+        }
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetBkColor(hdc, th.bgSurface);
+            SetTextColor(hdc, th.textPrimary);
+            return reinterpret_cast<LRESULT>(st->res.brSurface);
+        }
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN:
+        case WM_CTLCOLORDLG: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            HWND ctl = reinterpret_cast<HWND>(lParam);
+            SetBkColor(hdc, th.bgCanvas);
+            SetTextColor(hdc, (ctl && ctl == st->lblHint) ? th.textSecondary : th.textPrimary);
+            return reinterpret_cast<LRESULT>(st->res.brCanvas);
+        }
+        case WM_COMMAND: {
+            int id = LOWORD(wParam);
+            if (id == IDC_PPG_COPY_YAML) {
+                std::string name = TrimAscii(WideToUtf8(GetCtrlTextW(st->edtName)));
+                std::string portTxt = TrimAscii(WideToUtf8(GetCtrlTextW(st->edtPort)));
+                int port = 0;
+                if (!portTxt.empty()) {
+                    port = std::atoi(portTxt.c_str());
+                }
+                if (port < 1 || port > 65535) {
+                    port = (st->suggestedPort >= 1 && st->suggestedPort <= 65535) ? st->suggestedPort : 7895;
+                    SetWindowTextW(st->edtPort, std::to_wstring(port).c_str());
+                }
+                CopyDlgTextToClipboard(hwnd, BuildClashListenerYamlSnippetW(name, port));
+                if (st->btnCopyYaml) {
+                    SetWindowTextW(st->btnCopyYaml, Localization::TW("RedirectGroupDlg.CopiedYaml").c_str());
+                }
+                return 0;
+            }
+            if (id == IDC_PPG_SAVE || id == IDOK) {
+                std::string name = TrimAscii(WideToUtf8(GetCtrlTextW(st->edtName)));
+                if (name.empty()) {
+                    MessageBoxW(hwnd, Localization::TW("RedirectGroupDlg.EmptyName").c_str(),
+                        Localization::TW("Common.Prompt").c_str(), MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                std::string portTxt = TrimAscii(WideToUtf8(GetCtrlTextW(st->edtPort)));
+                int parsedPort = 0;
+                if (!portTxt.empty()) {
+                    bool allDigits = true;
+                    for (char c : portTxt) {
+                        if (c < '0' || c > '9') { allDigits = false; break; }
+                    }
+                    long long pv = allDigits ? std::atoll(portTxt.c_str()) : -1;
+                    if (!allDigits || pv < 0 || pv > 65535) {
+                        MessageBoxW(hwnd, Localization::TW("RedirectGroupDlg.InvalidPort").c_str(),
+                            Localization::TW("Common.Prompt").c_str(), MB_OK | MB_ICONWARNING);
+                        return 0;
+                    }
+                    parsedPort = static_cast<int>(pv);
+                }
+                if (parsedPort > 0 &&
+                    std::find(st->occupiedPorts.begin(), st->occupiedPorts.end(), parsedPort) != st->occupiedPorts.end()) {
+                    MessageBoxW(hwnd,
+                        Localization::F1W("RedirectGroupDlg.PortConflict", std::to_wstring(parsedPort)).c_str(),
+                        Localization::TW("Common.Prompt").c_str(), MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                if (st->result.id.empty()) st->result.id = GenerateShortId();
+                st->result.name = std::move(name);
+                st->result.socksPort = parsedPort;
+                st->result.enabled = (SendMessageW(st->chkEnabled, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                st->result.note = TrimAscii(WideToUtf8(GetCtrlTextW(st->edtNote)));
+                st->accepted = true;
+                st->done = true;
+                return 0;
+            }
+            if (id == IDC_PPG_CANCEL || id == IDCANCEL) {
+                st->done = true;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            st->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+constexpr int IDC_PP_GROUP      = 2500;
+constexpr int IDC_PP_MODE       = 2501;
+constexpr int IDC_PP_TARGET     = 2502;
+constexpr int IDC_PP_BROWSE_EXE = 2503;
+constexpr int IDC_PP_BROWSE_DIR = 2504;
+constexpr int IDC_PP_TCP        = 2505;
+constexpr int IDC_PP_UDP        = 2506;
+constexpr int IDC_PP_DNS        = 2507;
+constexpr int IDC_PP_CHILDREN   = 2508;
+constexpr int IDC_PP_ENABLED    = 2509;
+constexpr int IDC_PP_NOTE       = 2510;
+constexpr int IDC_PP_SAVE       = 2511;
+constexpr int IDC_PP_CANCEL     = 2512;
+
+struct PpRuleDlgState {
+    UiResources res;
+    ProcessProxyRule result;
+    std::vector<ProcessProxyGroup> groups;
+    bool done = false;
+    bool accepted = false;
+    HWND cmbGroup = nullptr;
+    HWND cmbMode = nullptr;
+    HWND edtTarget = nullptr;
+    HWND chkTcp = nullptr;
+    HWND chkUdp = nullptr;
+    HWND chkDns = nullptr;
+    HWND chkChildren = nullptr;
+    HWND chkEnabled = nullptr;
+    HWND edtNote = nullptr;
+};
+
+bool PickFolderPathModern(HWND owner, std::wstring& outPath) {
+    IFileOpenDialog* pDlg = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pDlg))) || !pDlg) {
+        return false;
+    }
+    DWORD opts = 0;
+    pDlg->GetOptions(&opts);
+    pDlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    bool ok = false;
+    if (SUCCEEDED(pDlg->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(pDlg->GetResult(&item)) && item) {
+            PWSTR psz = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &psz)) && psz) {
+                outPath = psz;
+                CoTaskMemFree(psz);
+                ok = true;
+            }
+            item->Release();
+        }
+    }
+    pDlg->Release();
+    return ok;
+}
+
+LRESULT CALLBACK PpRuleDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<PpRuleDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        st = static_cast<PpRuleDlgState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        return TRUE;
+    }
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    const auto& th = ThemeManager::Colors();
+
+    switch (msg) {
+        case WM_DRAWITEM: {
+            auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+            ModernButtonKind kind = (dis->CtlID == IDC_PP_SAVE) ? ModernButtonKind::Primary : ModernButtonKind::Secondary;
+            DrawModernButtonGdiPlus(dis, kind, VectorIconId::None, st->res.fontRegular, th.bgCanvas, st->res.dpi);
+            return TRUE;
+        }
+        case WM_ERASEBKGND: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(hdc, &rc, st->res.brCanvas);
+            return 1;
+        }
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetBkColor(hdc, th.bgSurface);
+            SetTextColor(hdc, th.textPrimary);
+            return reinterpret_cast<LRESULT>(st->res.brSurface);
+        }
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN:
+        case WM_CTLCOLORDLG: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetBkColor(hdc, th.bgCanvas);
+            SetTextColor(hdc, th.textPrimary);
+            return reinterpret_cast<LRESULT>(st->res.brCanvas);
+        }
+        case WM_COMMAND: {
+            int id = LOWORD(wParam);
+            if (id == IDC_PP_BROWSE_EXE) {
+                wchar_t fileBuf[MAX_PATH]{};
+                OPENFILENAMEW ofn{};
+                ofn.lStructSize = sizeof(ofn);
+                ofn.hwndOwner = hwnd;
+                ofn.lpstrFilter = L"Executable (*.exe)\0*.exe\0All Files (*.*)\0*.*\0";
+                ofn.lpstrFile = fileBuf;
+                ofn.nMaxFile = MAX_PATH;
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                if (GetOpenFileNameW(&ofn)) {
+                    int mode = static_cast<int>(SendMessageW(st->cmbMode, CB_GETCURSEL, 0, 0));
+                    if (mode == 0) {
+                        std::wstring full(fileBuf);
+                        size_t slash = full.find_last_of(L"\\/");
+                        SetWindowTextW(st->edtTarget, (slash == std::wstring::npos ? full : full.substr(slash + 1)).c_str());
+                    } else {
+                        SendMessageW(st->cmbMode, CB_SETCURSEL, 1, 0);
+                        SetWindowTextW(st->edtTarget, fileBuf);
+                    }
+                }
+                return 0;
+            }
+            if (id == IDC_PP_BROWSE_DIR) {
+                std::wstring folder;
+                if (PickFolderPathModern(hwnd, folder) && !folder.empty()) {
+                    SendMessageW(st->cmbMode, CB_SETCURSEL, 2, 0);
+                    SetWindowTextW(st->edtTarget, folder.c_str());
+                }
+                return 0;
+            }
+            if (id == IDC_PP_SAVE || id == IDOK) {
+                ProcessProxyRule r = st->result;
+                if (r.id.empty()) r.id = GenerateShortId();
+                if (st->cmbGroup && !st->groups.empty()) {
+                    int gIdx = static_cast<int>(SendMessageW(st->cmbGroup, CB_GETCURSEL, 0, 0));
+                    if (gIdx >= 0 && gIdx < static_cast<int>(st->groups.size())) {
+                        r.groupId = st->groups[static_cast<size_t>(gIdx)].id;
+                    }
+                }
+                int m = static_cast<int>(SendMessageW(st->cmbMode, CB_GETCURSEL, 0, 0));
+                r.matchMode = static_cast<ProcessProxyMatchMode>(std::clamp(m, 0, 2));
+                r.target = TrimAscii(WideToUtf8(GetCtrlTextW(st->edtTarget)));
+                if (r.target.empty()) {
+                    MessageBoxW(hwnd, Localization::TW("RedirectDlg.EmptyTarget").c_str(),
+                        Localization::TW("Common.Prompt").c_str(), MB_OK | MB_ICONWARNING);
+                    return 0;
+                }
+                r.proxyTcp = (SendMessageW(st->chkTcp, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                r.proxyUdp = (SendMessageW(st->chkUdp, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                r.proxyDns = (SendMessageW(st->chkDns, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                r.includeChildren = (SendMessageW(st->chkChildren, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                r.enabled = (SendMessageW(st->chkEnabled, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                r.note = TrimAscii(WideToUtf8(GetCtrlTextW(st->edtNote)));
+                st->result = std::move(r);
+                st->accepted = true;
+                st->done = true;
+                return 0;
+            }
+            if (id == IDC_PP_CANCEL || id == IDCANCEL) {
+                st->done = true;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            st->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+bool ShowProcessProxyGroupDialog(
+    HINSTANCE hInst,
+    HWND owner,
+    const ProcessProxyGroup& initialGroup,
+    ProcessProxyGroup& outGroup,
+    int suggestedPort,
+    const std::vector<int>& occupiedPorts) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &PpGroupDlgProc;
+        wc.hInstance = hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
+        wc.lpszClassName = L"TrafficLensProcessProxyGroupDlgV1";
+        RegisterClassExW(&wc);
+        reg = true;
+    }
+
+    PpGroupDlgState st;
+    st.result = initialGroup;
+    st.suggestedPort = (suggestedPort >= 1 && suggestedPort <= 65535) ? suggestedPort : 7895;
+    st.occupiedPorts = occupiedPorts;
+    UINT dpi = owner ? GetDpiForWindow(owner) : 96;
+    const auto& th = ThemeManager::Colors();
+    st.res.Init(dpi, th.bgCanvas, th.bgSurface, th.bgSurfaceAlt, th.bgMuted);
+    auto S = [&](int px) { return st.res.S(px); };
+
+    int clientW = S(496);
+    int clientH = S(282);
+    constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
+    SIZE wndSz = CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
+
+    HWND dlg = CreateWindowExW(exStyle, L"TrafficLensProcessProxyGroupDlgV1",
+        Localization::TW("RedirectGroupDlg.Title").c_str(), style, 0, 0, wndSz.cx, wndSz.cy, owner, nullptr, hInst, &st);
+    if (!dlg) return false;
+    ThemeManager::ApplyWindowFrame(dlg, false);
+
+    auto mkCtrl = [&](const wchar_t* cls, const wchar_t* txt, DWORD cStyle, int x, int y, int w, int h, int id, HFONT font = nullptr) {
+        HWND c = CreateWindowExW(0, cls, txt, cStyle | WS_CHILD | WS_VISIBLE, x, y, w, h, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst, nullptr);
+        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : st.res.fontRegular), TRUE);
+        if ((cStyle & BS_OWNERDRAW) != 0) InstallModernButtonSubclass(c);
+        return c;
+    };
+
+    int pad = S(22), lblW = S(86), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, y = S(22);
+
+    std::wstring initName = (initialGroup.name.empty() && initialGroup.id == ProcessProxyConfig::kDefaultGroupId)
+        ? Localization::TW("Redirect.DefaultGroup")
+        : Utf8ToWide(initialGroup.name);
+    mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.Name").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
+    st.edtName = mkCtrl(L"EDIT", initName.c_str(), ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, ctrlX, y, ctrlW, S(28), IDC_PPG_NAME);
+    SendMessageW(st.edtName, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("RedirectGroupDlg.NameCue").c_str()));
+    y += S(40);
+
+    std::wstring initPort = (initialGroup.socksPort >= 1 && initialGroup.socksPort <= 65535)
+        ? std::to_wstring(initialGroup.socksPort)
+        : std::wstring{};
+    mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.SocksPort").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
+    st.edtPort = mkCtrl(L"EDIT", initPort.c_str(), ES_AUTOHSCROLL | ES_NUMBER | WS_BORDER | WS_TABSTOP, ctrlX, y, ctrlW, S(28), IDC_PPG_PORT);
+    SendMessageW(st.edtPort, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("RedirectGroupDlg.SocksPortCue").c_str()));
+    y += S(30);
+
+    st.lblHint = mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.SocksPortHint").c_str(), SS_LEFT | SS_CENTERIMAGE, ctrlX, y, ctrlW, S(20), 0, st.res.fontSmall);
+    y += S(28);
+
+    st.chkEnabled = mkCtrl(L"BUTTON", Localization::TW("RedirectGroupDlg.Enabled").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, ctrlW, S(24), IDC_PPG_ENABLED);
+    SendMessageW(st.chkEnabled, BM_SETCHECK, initialGroup.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += S(34);
+
+    mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.Note").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
+    st.edtNote = mkCtrl(L"EDIT", Utf8ToWide(initialGroup.note).c_str(), ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, ctrlX, y, ctrlW, S(28), IDC_PPG_NOTE);
+    y += S(48);
+
+    st.btnCopyYaml = mkCtrl(L"BUTTON", Localization::TW("RedirectGroupDlg.CopyYaml").c_str(), BS_OWNERDRAW | WS_TABSTOP, pad, y, S(132), S(34), IDC_PPG_COPY_YAML);
+    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Cancel").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(194), y, S(92), S(34), IDC_PPG_CANCEL);
+    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Save").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(92), y, S(92), S(34), IDC_PPG_SAVE);
+
+    SetFocus(st.edtName);
+    SendMessageW(st.edtName, EM_SETSEL, 0, -1);
+
+    CenterDlgOnOwner(dlg, owner, wndSz.cx, wndSz.cy);
+    RunModal(owner, dlg, st.done);
+    if (st.accepted) {
+        outGroup = std::move(st.result);
+        return true;
+    }
+    return false;
+}
+
+bool ShowProcessProxyRuleDialog(
+    HINSTANCE hInst,
+    HWND owner,
+    const ProcessProxyRule& initialRule,
+    const std::vector<ProcessProxyGroup>& groups,
+    ProcessProxyRule& outRule) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &PpRuleDlgProc;
+        wc.hInstance = hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON));
+        wc.lpszClassName = L"TrafficLensProcessProxyRuleDlgV1";
+        RegisterClassExW(&wc);
+        reg = true;
+    }
+
+    PpRuleDlgState st;
+    st.result = initialRule;
+    st.groups = groups;
+    UINT dpi = owner ? GetDpiForWindow(owner) : 96;
+    const auto& th = ThemeManager::Colors();
+    st.res.Init(dpi, th.bgCanvas, th.bgSurface, th.bgSurfaceAlt, th.bgMuted);
+    auto S = [&](int px) { return st.res.S(px); };
+
+    bool showGroupRow = !st.groups.empty();
+    int clientW = S(560);
+    int clientH = S(showGroupRow ? 404 : 366);
+    constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
+    SIZE wndSz = CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
+
+    HWND dlg = CreateWindowExW(exStyle, L"TrafficLensProcessProxyRuleDlgV1",
+        Localization::TW("RedirectDlg.Title").c_str(), style, 0, 0, wndSz.cx, wndSz.cy, owner, nullptr, hInst, &st);
+    if (!dlg) return false;
+    ThemeManager::ApplyWindowFrame(dlg, false);
+
+    auto mkCtrl = [&](const wchar_t* cls, const wchar_t* txt, DWORD cStyle, int x, int y, int w, int h, int id) {
+        HWND c = CreateWindowExW(0, cls, txt, cStyle | WS_CHILD | WS_VISIBLE, x, y, w, h, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst, nullptr);
+        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(st.res.fontRegular), TRUE);
+        if ((cStyle & BS_OWNERDRAW) != 0) InstallModernButtonSubclass(c);
+        return c;
+    };
+
+    int pad = S(22), lblW = S(96), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, y = S(20);
+
+    if (showGroupRow) {
+        mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Group").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
+        st.cmbGroup = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ctrlX, y, S(240), S(180), IDC_PP_GROUP);
+        int selGrpIdx = 0;
+        for (size_t i = 0; i < st.groups.size(); ++i) {
+            const auto& g = st.groups[i];
+            std::wstring label = (g.name.empty() && g.id == ProcessProxyConfig::kDefaultGroupId)
+                ? Localization::TW("Redirect.DefaultGroup")
+                : Utf8ToWide(g.name);
+            SendMessageW(st.cmbGroup, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            if (g.id == initialRule.groupId) selGrpIdx = static_cast<int>(i);
+        }
+        SendMessageW(st.cmbGroup, CB_SETCURSEL, selGrpIdx, 0);
+        y += S(38);
+    }
+
+    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Mode").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
+    st.cmbMode = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ctrlX, y, S(210), S(140), IDC_PP_MODE);
+    SendMessageW(st.cmbMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Localization::TW("Redirect.Mode.ProcessName").c_str()));
+    SendMessageW(st.cmbMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Localization::TW("Redirect.Mode.FullPath").c_str()));
+    SendMessageW(st.cmbMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Localization::TW("Redirect.Mode.Directory").c_str()));
+    SendMessageW(st.cmbMode, CB_SETCURSEL, std::clamp(static_cast<int>(initialRule.matchMode), 0, 2), 0);
+    y += S(38);
+
+    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Target").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
+    st.edtTarget = mkCtrl(L"EDIT", Utf8ToWide(initialRule.target).c_str(), ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, ctrlX, y, ctrlW, S(28), IDC_PP_TARGET);
+    SendMessageW(st.edtTarget, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"discord.exe  /  C:\\Games\\MyGame"));
+    y += S(34);
+
+    mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.BrowseExe").c_str(), BS_OWNERDRAW | WS_TABSTOP, ctrlX, y, S(108), S(28), IDC_PP_BROWSE_EXE);
+    mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.BrowseDir").c_str(), BS_OWNERDRAW | WS_TABSTOP, ctrlX + S(116), y, S(116), S(28), IDC_PP_BROWSE_DIR);
+    y += S(40);
+
+    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Protocols").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(24), 0);
+    st.chkTcp = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Tcp").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, ctrlW, S(24), IDC_PP_TCP);
+    SendMessageW(st.chkTcp, BM_SETCHECK, initialRule.proxyTcp ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += S(28);
+
+    st.chkUdp = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Udp").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, ctrlW, S(24), IDC_PP_UDP);
+    SendMessageW(st.chkUdp, BM_SETCHECK, initialRule.proxyUdp ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += S(28);
+
+    st.chkDns = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Dns").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, ctrlW, S(24), IDC_PP_DNS);
+    SendMessageW(st.chkDns, BM_SETCHECK, initialRule.proxyDns ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += S(28);
+
+    int halfW = (ctrlW - S(10)) / 2;
+    st.chkChildren = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Children").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, halfW, S(24), IDC_PP_CHILDREN);
+    SendMessageW(st.chkChildren, BM_SETCHECK, initialRule.includeChildren ? BST_CHECKED : BST_UNCHECKED, 0);
+    st.chkEnabled = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Enabled").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX + halfW + S(10), y, ctrlW - halfW - S(10), S(24), IDC_PP_ENABLED);
+    SendMessageW(st.chkEnabled, BM_SETCHECK, initialRule.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += S(34);
+
+    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Note").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
+    st.edtNote = mkCtrl(L"EDIT", Utf8ToWide(initialRule.note).c_str(), ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP, ctrlX, y, ctrlW, S(27), IDC_PP_NOTE);
+    y += S(44);
+
+    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Cancel").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(194), y, S(92), S(34), IDC_PP_CANCEL);
+    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Save").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(92), y, S(92), S(34), IDC_PP_SAVE);
+
+    CenterDlgOnOwner(dlg, owner, wndSz.cx, wndSz.cy);
+    RunModal(owner, dlg, st.done);
+    if (st.accepted) {
+        outRule = std::move(st.result);
+        return true;
+    }
+    return false;
 }
 
 } // namespace tl

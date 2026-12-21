@@ -46,7 +46,8 @@ enum class VectorIconId {
     Reset,
     Download,
     Upload,
-    Terminal
+    Terminal,
+    Redirect
 };
 
 void AddRoundRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r);
@@ -73,6 +74,7 @@ void DrawVectorIcon(
     COLORREF color,
     float strokeWidth = 1.6f);
 
+void DrawFluentToggleProgressAA(Gdiplus::Graphics& g, const RECT& rc, float progress01, bool hovered, bool disabled, UINT dpi);
 void DrawFluentToggleAA(Gdiplus::Graphics& g, const RECT& rc, bool checked, bool hovered, UINT dpi);
 void DrawFluentCheckboxAA(Gdiplus::Graphics& g, float x, float y, float size, bool checked);
 void DrawModernInputBoxAA(Gdiplus::Graphics& g, const RECT& rc, bool focused, bool disabled, UINT dpi);

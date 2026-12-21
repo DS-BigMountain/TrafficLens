@@ -1194,7 +1194,12 @@ bool SettingsView::HandleLButtonDown(POINT pt) {
         if (PtIn(rcTglRemWin_, pt))  { draft_.rememberWindowPlacement = !draft_.rememberWindowPlacement; SaveGeneralInstant(false, false); return true; }
         if (PtIn(rcTglAuto_, pt))    {
             draft_.autostartEnabled = !draft_.autostartEnabled;
-            if (!draft_.autostartEnabled) draft_.elevatedAutostart = false;
+            if (!draft_.autostartEnabled) {
+                draft_.elevatedAutostart = false;
+            } else if (host_.isAdmin) {
+                // 当前为管理员权限时，开启自启默认绑定最高权限任务计划（登录静默提权，免每次 UAC 弹窗）
+                draft_.elevatedAutostart = true;
+            }
             SaveGeneralInstant(false, false);
             return true;
         }

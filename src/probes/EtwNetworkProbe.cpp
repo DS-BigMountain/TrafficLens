@@ -428,6 +428,11 @@ void EtwNetworkProbe::EmitLoop() {
         uint64_t w = ringWrite_.load(std::memory_order_acquire);
         while (r < w) {
             const RawNetEvent& ev = ring_[static_cast<size_t>(r & kRingMask)];
+            bool isUdpEv = ((ev.flags >> 1) & 1u) != 0;
+            if (deduplicator_.ShouldExcludeRedirectedLocalPort(isUdpEv, ev.localPort)) {
+                ++r;
+                continue;
+            }
             BinaryFlowKey k{};
             k.pid = ev.pid;
             k.destIp = ev.destIp;
@@ -436,7 +441,7 @@ void EtwNetworkProbe::EmitLoop() {
             bool looksInboundPort = (ev.localPort > 0 && ev.localPort < 49152 && (ev.destPort >= 49152 || ev.localPort <= 10000));
             k.localPort = looksInboundPort ? ev.localPort : 0;
             k.isIpv6 = ev.flags & 1u;
-            k.isUdp = (ev.flags >> 1) & 1u;
+            k.isUdp = isUdpEv ? 1u : 0u;
             bool isSend = (ev.flags & 4u) != 0;
             auto& pair = window[k];
             if (isSend) pair.up += static_cast<int64_t>(ev.size);

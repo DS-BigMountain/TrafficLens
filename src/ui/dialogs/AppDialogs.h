@@ -44,6 +44,21 @@ bool ShowWatchRuleDialog(
     const WatchRule& initialRule,
     WatchRule& outRule);
 
+bool ShowProcessProxyGroupDialog(
+    HINSTANCE hInst,
+    HWND owner,
+    const ProcessProxyGroup& initialGroup,
+    ProcessProxyGroup& outGroup,
+    int suggestedPort = 7895,
+    const std::vector<int>& occupiedPorts = {});
+
+bool ShowProcessProxyRuleDialog(
+    HINSTANCE hInst,
+    HWND owner,
+    const ProcessProxyRule& initialRule,
+    const std::vector<ProcessProxyGroup>& groups,
+    ProcessProxyRule& outRule);
+
 HealthPopupAction ShowProbeHealthPopup(
     HINSTANCE hInst,
     HWND owner,

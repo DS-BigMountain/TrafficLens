@@ -28,8 +28,18 @@ TelemetryCoordinator::TelemetryCoordinator(ConfigStore& configStore, TrafficData
           [this]() { return IsUiActive() || HasActiveRateAlertRules(); },
           deduplicator_,
           [this](ProbeSnapshot s) { OnSnapshotAvailable(std::move(s)); }),
-      etwProbe_(deduplicator_, [this](ProbeSnapshot s) { OnSnapshotAvailable(std::move(s)); }) {
+      etwProbe_(deduplicator_, [this](ProbeSnapshot s) { OnSnapshotAvailable(std::move(s)); }),
+      processProxy_(deduplicator_) {
     ApplyDeduplicatorConfig(config_);
+    proxyProbe_.SetAttributionResolver([this](uint16_t srcPort, std::string& outProc, std::string& outPath) {
+        return processProxy_.ResolveRelaySourcePort(srcPort, outProc, outPath);
+    });
+    proxyProbe_.SetRuntimeInfoCallback([this](const ProxyRuntimeInfo& info) {
+        processProxy_.UpdateProxyRuntimeInfo(info);
+    });
+    deduplicator_.SetRedirectedPortPredicate([this](bool isUdp, uint16_t localPort) {
+        return processProxy_.IsRedirectedLocalPort(isUdp, localPort);
+    });
 }
 
 TelemetryCoordinator::~TelemetryCoordinator() {
@@ -71,6 +81,16 @@ void TelemetryCoordinator::Start() {
     stopRequested_.store(false);
     LanDeviceService::Start();
     ApplyProbeMode();
+    {
+        AppConfig cfg = GetConfig();
+        deduplicator_.SetSelfRelayPid(cfg.processProxy.enabled ? static_cast<uint32_t>(GetCurrentProcessId()) : 0);
+        if (cfg.processProxy.enabled) {
+            ProxyRuntimeInfo rt = ProxyApiProbe::FetchRuntimeInfo(cfg);
+            if (rt.valid) processProxy_.UpdateProxyRuntimeInfo(rt);
+            processProxy_.ApplyConfig(cfg.processProxy, cfg.dualExcludeProcesses.empty()
+                ? AppConfig::DefaultDualExcludeProcesses() : cfg.dualExcludeProcesses);
+        }
+    }
     if (!flushThread_.joinable()) {
         flushThread_ = std::thread([this]() { FlushLoop(); });
     }
@@ -83,6 +103,8 @@ void TelemetryCoordinator::Stop() {
     stopRequested_.store(true);
     flushSleepCv_.notify_all();
     synthSleepCv_.notify_all();
+    processProxy_.Stop();
+    deduplicator_.SetSelfRelayPid(0);
     proxyProbe_.Stop();
     etwProbe_.Stop();
     if (synthThread_.joinable()) synthThread_.join();
@@ -91,7 +113,9 @@ void TelemetryCoordinator::Stop() {
     LanDeviceService::Shutdown();
 }
 
-void TelemetryCoordinator::UpdateConfig(const AppConfig& updated) {
+void TelemetryCoordinator::UpdateConfig(const AppConfig& rawUpdated) {
+    AppConfig updated = rawUpdated;
+    updated.processProxy.EnsureValidGroups();
     AppConfig prev;
     {
         std::lock_guard<std::mutex> lock(configMutex_);
@@ -125,6 +149,16 @@ void TelemetryCoordinator::UpdateConfig(const AppConfig& updated) {
         autoPruneRequested_.store(true);
         flushSleepCv_.notify_all();
     }
+
+    // 同步应用进程透明代理引擎配置（规则变更热生效，网关或开关变更平滑启停）
+    deduplicator_.SetSelfRelayPid(updated.processProxy.enabled ? static_cast<uint32_t>(GetCurrentProcessId()) : 0);
+    if (updated.processProxy.enabled && !prev.processProxy.enabled) {
+        ProxyRuntimeInfo rt = proxyProbe_.RuntimeInfo();
+        if (!rt.valid) rt = ProxyApiProbe::FetchRuntimeInfo(updated);
+        if (rt.valid) processProxy_.UpdateProxyRuntimeInfo(rt);
+    }
+    processProxy_.ApplyConfig(updated.processProxy, updated.dualExcludeProcesses.empty()
+        ? AppConfig::DefaultDualExcludeProcesses() : updated.dualExcludeProcesses);
 }
 
 void TelemetryCoordinator::ReconnectProbes() {
@@ -369,6 +403,7 @@ void TelemetryCoordinator::FlushNow() {
 }
 
 void TelemetryCoordinator::EmergencyFlushOnShutdown() {
+    processProxy_.EmergencyStop();
     FlushNow();
     database_.CheckpointWal(true);
 }
@@ -383,6 +418,12 @@ void TelemetryCoordinator::OnPowerEvent(bool resuming) {
             rateHistory_.clear();
         }
         ApplyProbeMode(true, true);
+        AppConfig cfg = GetConfig();
+        if (cfg.processProxy.enabled) {
+            processProxy_.Stop();
+            processProxy_.ApplyConfig(cfg.processProxy, cfg.dualExcludeProcesses.empty()
+                ? AppConfig::DefaultDualExcludeProcesses() : cfg.dualExcludeProcesses);
+        }
     }
 }
 
@@ -970,7 +1011,135 @@ std::string TelemetryCoordinator::BuildDiagnosticsSummary() const {
        << " | DailyRows: " << db.dailyRowCount
        << " | LastFlushMs: " << live.lastFlushDurationMs
        << " | FlushFailures: " << live.flushFailureCount << "\r\n";
+    ProcessProxyStats pp = processProxy_.GetStats();
+    ss << "ProcessProxy: State=" << static_cast<int>(pp.state)
+       << " | Driver=" << (pp.driverPresent ? "Present" : "Missing")
+       << " | Gateway=" << pp.activeSocksHost << ":" << pp.activeSocksPort
+       << (pp.gatewayAutoDetected ? " (Auto)" : " (Manual)")
+       << " | ClashTUN=" << (pp.clashTunEnabled ? "On" : "Off")
+       << " | ActiveTCP=" << pp.activeTcpFlows
+       << " | ActiveUDP=" << pp.activeUdpSessions
+       << " | TotalTCP=" << pp.totalRedirectedTcp
+       << " | TotalUDP=" << pp.totalRedirectedUdp << "\r\n";
     return ss.str();
+}
+
+ProcessProxyStats TelemetryCoordinator::GetProcessProxyStats() const {
+    return processProxy_.GetStats();
+}
+
+ProxyRuntimeInfo TelemetryCoordinator::GetProxyRuntimeInfo() const {
+    return proxyProbe_.RuntimeInfo();
+}
+
+ProxyRuntimeInfo TelemetryCoordinator::RefreshProxyRuntimeInfoNow() {
+    ProxyRuntimeInfo info = ProxyApiProbe::FetchRuntimeInfo(GetConfig());
+    if (info.valid) {
+        processProxy_.UpdateProxyRuntimeInfo(info);
+    }
+    return info;
+}
+
+bool TelemetryCoordinator::IsProcessInProxyWhitelistGroup(const std::string& processName, const std::string& groupId) const {
+    std::string key = ProcessPathService::NormalizeProcessKey(processName);
+    if (key.empty()) return false;
+    AppConfig cfg = GetConfig();
+    cfg.processProxy.EnsureValidGroups();
+    std::string gid = TrimAscii(groupId);
+    if (gid.empty() && !cfg.processProxy.groups.empty()) gid = cfg.processProxy.groups.front().id;
+    for (const auto& r : cfg.processProxy.rules) {
+        if (r.groupId != gid) continue;
+        if (r.matchMode == ProcessProxyMatchMode::ProcessName) {
+            if (ProcessPathService::NormalizeProcessKey(r.target) == key) return true;
+        } else if (r.matchMode == ProcessProxyMatchMode::FullPath) {
+            size_t slash = r.target.find_last_of("\\/");
+            std::string base = slash == std::string::npos ? r.target : r.target.substr(slash + 1);
+            if (ProcessPathService::NormalizeProcessKey(base) == key) return true;
+        }
+    }
+    return false;
+}
+
+bool TelemetryCoordinator::IsProcessInProxyWhitelist(const std::string& processName) const {
+    std::string key = ProcessPathService::NormalizeProcessKey(processName);
+    if (key.empty()) return false;
+    AppConfig cfg = GetConfig();
+    for (const auto& r : cfg.processProxy.rules) {
+        if (r.matchMode == ProcessProxyMatchMode::ProcessName) {
+            if (ProcessPathService::NormalizeProcessKey(r.target) == key) return true;
+        } else if (r.matchMode == ProcessProxyMatchMode::FullPath) {
+            size_t slash = r.target.find_last_of("\\/");
+            std::string base = slash == std::string::npos ? r.target : r.target.substr(slash + 1);
+            if (ProcessPathService::NormalizeProcessKey(base) == key) return true;
+        }
+    }
+    return false;
+}
+
+std::string TelemetryCoordinator::CreateProcessProxyGroup(
+    const std::string& name,
+    const std::string& note,
+    bool enabled,
+    int socksPort) {
+    std::string trimmedName = TrimAscii(name);
+    if (trimmedName.empty()) return {};
+    AppConfig cfg = GetConfig();
+    cfg.processProxy.EnsureValidGroups();
+    ProcessProxyGroup g;
+    g.id = GenerateShortId();
+    g.name = trimmedName;
+    g.note = TrimAscii(note);
+    g.enabled = enabled;
+    g.socksPort = (socksPort >= 1 && socksPort <= 65535) ? socksPort : 0;
+    std::string newId = g.id;
+    cfg.processProxy.groups.push_back(std::move(g));
+    UpdateConfig(cfg);
+    return newId;
+}
+
+bool TelemetryCoordinator::AddProcessToProxyWhitelist(const std::string& processName, const std::string& fullPath, const std::string& groupId) {
+    std::string trimmedProc = TrimAscii(processName);
+    if (trimmedProc.empty()) return false;
+
+    AppConfig cfg = GetConfig();
+    cfg.processProxy.EnsureValidGroups();
+    std::string targetGroupId = TrimAscii(groupId);
+    bool groupExists = false;
+    for (const auto& g : cfg.processProxy.groups) {
+        if (g.id == targetGroupId) { groupExists = true; break; }
+    }
+    if (!groupExists) {
+        targetGroupId = cfg.processProxy.groups.front().id;
+    }
+
+    if (IsProcessInProxyWhitelistGroup(trimmedProc, targetGroupId)) return false;
+
+    bool hadEnabledInGroup = cfg.processProxy.CountEnabledRulesInGroup(targetGroupId) > 0;
+
+    ProcessProxyRule rule;
+    rule.id = GenerateShortId();
+    rule.groupId = targetGroupId;
+    if (!TrimAscii(fullPath).empty()) {
+        rule.target = TrimAscii(fullPath);
+        rule.matchMode = ProcessProxyMatchMode::FullPath;
+    } else {
+        rule.target = trimmedProc;
+        rule.matchMode = ProcessProxyMatchMode::ProcessName;
+    }
+    rule.proxyTcp = true;
+    rule.proxyUdp = true;
+    rule.proxyDns = true;
+    rule.includeChildren = true;
+    rule.enabled = true;
+    cfg.processProxy.rules.push_back(std::move(rule));
+    // 若目标分组此前无任何已启用子项，加入首条启用规则时同步激活该策略分组
+    if (!hadEnabledInGroup) {
+        for (auto& g : cfg.processProxy.groups) {
+            if (g.id == targetGroupId) { g.enabled = true; break; }
+        }
+    }
+    UpdateConfig(cfg);
+    return true;
 }
 
 } // namespace tl

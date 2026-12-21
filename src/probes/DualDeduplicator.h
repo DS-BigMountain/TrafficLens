@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -22,13 +23,18 @@ public:
 
     void UpdateExcludedProcesses(const std::vector<std::string>& names);
     void SetActiveProxyPid(uint32_t pid);
+    void SetSelfRelayPid(uint32_t pid);
     void SetProxyConnected(bool connected);
     void SetOptions(bool enableDedup, bool ignoreLan);
+    void SetRedirectedPortPredicate(std::function<bool(bool isUdp, uint16_t localPort)> predicate);
 
     uint32_t ActiveProxyPid() const { return activeProxyPid_.load(std::memory_order_relaxed); }
     bool IsProxyConnected() const { return proxyConnected_.load(std::memory_order_relaxed); }
 
     void RefreshTunAdaptersIfStale();
+
+    // 在 ETW 环形队列消费阶段调用：排除已被进程透明代理接管的原始套接字，避免与代理平面重复计费
+    bool ShouldExcludeRedirectedLocalPort(bool isUdp, uint16_t localPort) const;
 
     // 在 ETW 聚合线程调用：返回 true 表示该流量应在 SYSTEM 口径中剔除（已由代理平面记账或属需过滤私网流量）
     bool ShouldExcludeEtwFlow(
@@ -49,6 +55,7 @@ private:
     };
 
     std::atomic<uint32_t> activeProxyPid_{ 0 };
+    std::atomic<uint32_t> selfRelayPid_{ 0 };
     std::atomic<bool> proxyConnected_{ false };
     std::atomic<bool> dedupEnabled_{ true };
     std::atomic<bool> ignoreLan_{ false };
@@ -56,6 +63,7 @@ private:
     mutable std::mutex mutex_;
     std::unordered_set<std::string> excludedProcessNames_;
     std::vector<TunSubnetV4> tunSubnetsV4_;
+    std::function<bool(bool, uint16_t)> redirectedPortPred_;
     std::chrono::steady_clock::time_point lastTunRefresh_{};
 };
 

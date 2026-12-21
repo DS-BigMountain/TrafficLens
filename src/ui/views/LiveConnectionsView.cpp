@@ -421,21 +421,16 @@ void LiveConnectionsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     RECT rrc = rcRemoteHint_;
     DrawTextW(hdc, remTxt.c_str(), -1, &rrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    // 暂停/继续按钮 + 活跃数
+    // 暂停/继续按钮 + 活跃数（纯文字居中胶囊按钮）
     bool paused = host_.state->livePaused;
     COLORREF pBg = paused ? acc.base : (hoveredPause_ ? pal.bgHover : pal.bgSurface);
     COLORREF pBd = paused ? acc.base : (hoveredPause_ ? pal.borderStrong : pal.borderSubtle);
     COLORREF pFg = paused ? RGB(255, 255, 255) : pal.textPrimary;
     DrawRoundRectAA(g, rcPauseBtn_, res.Sf(5.0f), ToGpColor(pBg), ToGpColor(pBd), 1.0f);
-    DrawVectorIcon(g, paused ? VectorIconId::Play : VectorIconId::Pause,
-        static_cast<float>(rcPauseBtn_.left + res.S(10)),
-        static_cast<float>(rcPauseBtn_.top + (rcPauseBtn_.bottom - rcPauseBtn_.top - res.S(12)) / 2),
-        res.Sf(12.0f), pFg, 1.55f);
     SelectObject(hdc, res.fontSmall);
     SetTextColor(hdc, pFg);
     RECT pTr = rcPauseBtn_;
-    pTr.left += res.S(26);
-    DrawTextW(hdc, Localization::TW(paused ? "Live.Resume" : "Live.Pause").c_str(), -1, &pTr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, Localization::TW(paused ? "Live.Resume" : "Live.Pause").c_str(), -1, &pTr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     std::wstring cntTxt = Localization::F2W("Audit.LiveCount", std::to_wstring(filteredRows_.size()), std::to_wstring(rawSnapshot_.size()));
     if (paused) cntTxt = Localization::TW("Live.PausedTag") + L" · " + cntTxt;

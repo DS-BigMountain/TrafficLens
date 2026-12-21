@@ -4,6 +4,7 @@
 #include "../probes/DualDeduplicator.h"
 #include "../probes/EtwNetworkProbe.h"
 #include "../probes/ProxyApiProbe.h"
+#include "../redirect/ProcessProxyEngine.h"
 #include "../storage/ConfigStore.h"
 #include "../storage/TrafficDatabase.h"
 #include <atomic>
@@ -143,6 +144,22 @@ public:
     int CloseProxyConnectionsByProcess(const std::string& processName) const;
     std::string BuildDiagnosticsSummary() const;
 
+    // 进程级透明 SOCKS5 转发引擎控制与观测
+    ProcessProxyStats GetProcessProxyStats() const;
+    ProxyRuntimeInfo GetProxyRuntimeInfo() const;
+    ProxyRuntimeInfo RefreshProxyRuntimeInfoNow();
+    bool AddProcessToProxyWhitelist(
+        const std::string& processName,
+        const std::string& fullPath = {},
+        const std::string& groupId = {});
+    bool IsProcessInProxyWhitelist(const std::string& processName) const;
+    bool IsProcessInProxyWhitelistGroup(const std::string& processName, const std::string& groupId) const;
+    std::string CreateProcessProxyGroup(
+        const std::string& name,
+        const std::string& note = {},
+        bool enabled = true,
+        int socksPort = 0);
+
     void FlushNow();
     void EmergencyFlushOnShutdown();
     void OnPowerEvent(bool resuming);
@@ -160,6 +177,7 @@ private:
 
     ProxyApiProbe proxyProbe_;
     EtwNetworkProbe etwProbe_;
+    ProcessProxyEngine processProxy_;
 
     mutable std::mutex bufferMutex_;
     std::unordered_map<TrafficBucketKey, BytePair, TrafficBucketKeyHash> pending_;

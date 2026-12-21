@@ -186,6 +186,40 @@ std::string ExtractCoreVersionFromJson(const std::string& body) {
     return "unknown";
 }
 
+ProxyRuntimeInfo ParseRuntimeInfoFromConfigsJson(const std::string& body) {
+    ProxyRuntimeInfo info;
+    JsonValue doc;
+    if (!JsonValue::Parse(body, doc) || !doc.IsObject()) return info;
+    info.valid = true;
+    if (auto* v = doc.Find("mixed-port")) info.mixedPort = std::clamp(static_cast<int>(v->AsInt64(0)), 0, 65535);
+    if (auto* v = doc.Find("socks-port")) info.socksPort = std::clamp(static_cast<int>(v->AsInt64(0)), 0, 65535);
+    if (auto* v = doc.Find("port")) info.httpPort = std::clamp(static_cast<int>(v->AsInt64(0)), 0, 65535);
+    if (auto* tun = doc.Find("tun"); tun && tun->IsObject()) {
+        if (auto* en = tun->Find("enable")) info.tunEnabled = en->AsBool(false);
+        if (auto* st = tun->Find("stack")) info.tunStack = TrimAscii(st->AsString());
+    }
+    if (auto* sn = doc.Find("sniffer"); sn && sn->IsObject()) {
+        if (auto* en = sn->Find("enable")) info.snifferEnabled = en->AsBool(false);
+    }
+    if (!info.snifferEnabled) {
+        if (auto* snBool = doc.Find("sniffing")) info.snifferEnabled = snBool->AsBool(false);
+    }
+    return info;
+}
+
+std::string CurrentExecutableBasenameLower() {
+    static std::string cached = []() {
+        wchar_t buf[MAX_PATH]{};
+        DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+        if (len == 0) return std::string("trafficlens.exe");
+        std::wstring full(buf, len);
+        size_t pos = full.find_last_of(L"\\/");
+        std::wstring base = (pos == std::wstring::npos) ? full : full.substr(pos + 1);
+        return ToLowerAscii(WideToUtf8(base));
+    }();
+    return cached;
+}
+
 } // namespace
 
 ProxyApiProbe::ProxyApiProbe(
@@ -220,6 +254,55 @@ std::string ProxyApiProbe::StatusText() const {
 ProbeHealth ProxyApiProbe::Health() const {
     std::lock_guard<std::mutex> lock(statusMutex_);
     return health_;
+}
+
+ProxyRuntimeInfo ProxyApiProbe::RuntimeInfo() const {
+    std::lock_guard<std::mutex> lock(statusMutex_);
+    return runtimeInfo_;
+}
+
+void ProxyApiProbe::SetAttributionResolver(SourcePortAttributionResolver resolver) {
+    std::lock_guard<std::mutex> lock(hookMutex_);
+    attributionResolver_ = std::move(resolver);
+}
+
+void ProxyApiProbe::SetRuntimeInfoCallback(RuntimeInfoCallback cb) {
+    std::lock_guard<std::mutex> lock(hookMutex_);
+    runtimeInfoCallback_ = std::move(cb);
+}
+
+void ProxyApiProbe::UpdateRuntimeInfo(const ProxyRuntimeInfo& info) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(statusMutex_);
+        changed = (runtimeInfo_.valid != info.valid ||
+                   runtimeInfo_.mixedPort != info.mixedPort ||
+                   runtimeInfo_.socksPort != info.socksPort ||
+                   runtimeInfo_.tunEnabled != info.tunEnabled ||
+                   runtimeInfo_.snifferEnabled != info.snifferEnabled);
+        runtimeInfo_ = info;
+    }
+    if (changed) {
+        RuntimeInfoCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(hookMutex_);
+            cb = runtimeInfoCallback_;
+        }
+        if (cb) cb(info);
+    }
+}
+
+void ProxyApiProbe::RefreshRuntimeInfoIfStale(const AppConfig& cfg, bool force) {
+    auto now = std::chrono::steady_clock::now();
+    if (!force && lastRuntimePoll_.time_since_epoch().count() != 0 &&
+        (now - lastRuntimePoll_) < std::chrono::seconds(10)) {
+        return;
+    }
+    lastRuntimePoll_ = now;
+    ProxyRuntimeInfo info = FetchRuntimeInfo(cfg);
+    if (info.valid) {
+        UpdateRuntimeInfo(info);
+    }
 }
 
 void ProxyApiProbe::SetHealth(ProbeHealth h) {
@@ -675,6 +758,21 @@ std::pair<bool, std::string> ProxyApiProbe::TestConnection(const AppConfig& conf
     }
 }
 
+ProxyRuntimeInfo ProxyApiProbe::FetchRuntimeInfo(const AppConfig& config) {
+    std::string body, err;
+    bool ok = false;
+    if (config.proxyEndpointMode == ProxyEndpointMode::AutoNamedPipe) {
+        std::string pipe = DiscoverPipeName(config.preferredPipeName);
+        if (!pipe.empty()) {
+            ok = QueryNamedPipe(pipe, "GET", "/configs", config.manualSecret, body, err);
+        }
+    } else {
+        ok = QueryTcpHttp(config.manualHost, config.manualPort, config.manualSecret, "GET", "/configs", body, err);
+    }
+    if (!ok) return {};
+    return ParseRuntimeInfoFromConfigsJson(body);
+}
+
 std::vector<std::string> ProxyApiProbe::FetchProxyGroups(const AppConfig& config) {
     std::string body, err;
     bool ok = false;
@@ -885,6 +983,7 @@ bool ProxyApiProbe::RunNamedPipeWebSocket(const std::string& pipeName, const std
             if (opcode == 0x1) msgBuf.clear();
             msgBuf.append(frame);
             if (fin && !msgBuf.empty()) {
+                RefreshRuntimeInfoIfStale(liveCfg, false);
                 ProcessConnectionsPayload(msgBuf, endpointLabel, isUiActiveProvider_(), true);
                 msgBuf.clear();
             }
@@ -980,6 +1079,7 @@ bool ProxyApiProbe::RunTcpWebSocket(const AppConfig& cfg, const std::string& end
         }
         if (bufType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {
             if (!msgBuf.empty()) {
+                RefreshRuntimeInfoIfStale(liveCfg, false);
                 ProcessConnectionsPayload(msgBuf, endpointLabel, isUiActiveProvider_(), true);
                 msgBuf.clear();
             }
@@ -1014,7 +1114,7 @@ void ProxyApiProbe::PollLoop() {
             }
             endpointLabel = ShortPipeName(activePipeName_);
 
-            // 查询一次版本信息
+            // 查询一次版本与运行时配置（混合端口 / TUN / Sniffer 状态）
             if (kernelVersion_.empty()) {
                 std::string verBody, verErr;
                 uint32_t spid = 0;
@@ -1022,6 +1122,9 @@ void ProxyApiProbe::PollLoop() {
                     kernelVersion_ = ExtractCoreVersionFromJson(verBody);
                     if (spid > 4) deduplicator_.SetActiveProxyPid(spid);
                 }
+                RefreshRuntimeInfoIfStale(cfg, true);
+            } else {
+                RefreshRuntimeInfoIfStale(cfg, false);
             }
 
             // 优先使用 WebSocket 长连接流，捕获后台短连接
@@ -1052,6 +1155,9 @@ void ProxyApiProbe::PollLoop() {
                 if (QueryTcpHttp(cfg.manualHost, cfg.manualPort, cfg.manualSecret, "GET", "/version", verBody, verErr)) {
                     kernelVersion_ = ExtractCoreVersionFromJson(verBody);
                 }
+                RefreshRuntimeInfoIfStale(cfg, true);
+            } else {
+                RefreshRuntimeInfoIfStale(cfg, false);
             }
 
             if (cfg.useWebSocketProxy && wsSupported) {
@@ -1146,6 +1252,27 @@ void ProxyApiProbe::ProcessConnectionsPayload(
         if (!hasDelta && !buildLiveRows) continue;
 
         ConnMeta m = ExtractMeta(item);
+
+        // 若该连接来自 TrafficLens 进程透明代理转发器，按本机出站源端口精准还原原始业务进程归属
+        if (m.clientKind == static_cast<int>(ClientKind::Local) && m.srcPort > 0 && m.srcPort <= 65535) {
+            std::string procLow = ToLowerAscii(m.process);
+            if (procLow == CurrentExecutableBasenameLower() || m.process == "<system/unknown>") {
+                SourcePortAttributionResolver resolver;
+                {
+                    std::lock_guard<std::mutex> lock(hookMutex_);
+                    resolver = attributionResolver_;
+                }
+                if (resolver) {
+                    std::string origProc, origPath;
+                    if (resolver(static_cast<uint16_t>(m.srcPort), origProc, origPath) && !origProc.empty()) {
+                        m.process = std::move(origProc);
+                        if (!origPath.empty()) {
+                            ProcessPathService::RememberProcessPath(m.process, Utf8ToWide(origPath));
+                        }
+                    }
+                }
+            }
+        }
 
         if (hasDelta) {
             TrafficDelta td;

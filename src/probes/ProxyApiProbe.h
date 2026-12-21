@@ -18,6 +18,9 @@ namespace tl {
 class ProxyApiProbe {
 public:
     using SnapshotCallback = std::function<void(ProbeSnapshot)>;
+    // 进程透明代理归属还原回调：给定 TrafficLens 本地出站端口，还原原始业务进程名与路径
+    using SourcePortAttributionResolver = std::function<bool(uint16_t srcPort, std::string& outProcess, std::string& outProcessPath)>;
+    using RuntimeInfoCallback = std::function<void(const ProxyRuntimeInfo&)>;
 
     ProxyApiProbe(
         std::function<AppConfig()> configProvider,
@@ -26,6 +29,9 @@ public:
         SnapshotCallback callback);
     ~ProxyApiProbe();
 
+    void SetAttributionResolver(SourcePortAttributionResolver resolver);
+    void SetRuntimeInfoCallback(RuntimeInfoCallback cb);
+
     void Start();
     void Stop();
     void WakeUp();
@@ -33,8 +39,10 @@ public:
     bool IsRunning() const { return running_.load(); }
     std::string StatusText() const;
     ProbeHealth Health() const;
+    ProxyRuntimeInfo RuntimeInfo() const;
 
     static std::pair<bool, std::string> TestConnection(const AppConfig& config);
+    static ProxyRuntimeInfo FetchRuntimeInfo(const AppConfig& config);
     static std::vector<std::string> DiscoverPipeNames();
     static std::string DiscoverPipeName(const std::string& preferredPipe = {});
 
@@ -62,14 +70,22 @@ private:
     mutable std::mutex statusMutex_;
     std::string statusText_;
     ProbeHealth health_;
+    ProxyRuntimeInfo runtimeInfo_;
+
+    mutable std::mutex hookMutex_;
+    SourcePortAttributionResolver attributionResolver_;
+    RuntimeInfoCallback runtimeInfoCallback_;
 
     std::string activePipeName_;
     std::string kernelVersion_;
+    std::chrono::steady_clock::time_point lastRuntimePoll_{};
     bool bootstrapped_ = false;
     std::unordered_map<std::string, BytePair> prevState_;
     std::chrono::steady_clock::time_point lastPollTime_;
 
     void SetHealth(ProbeHealth h);
+    void UpdateRuntimeInfo(const ProxyRuntimeInfo& info);
+    void RefreshRuntimeInfoIfStale(const AppConfig& cfg, bool force);
     void PollLoop();
     void ResetState(ProbeHealthState state, const std::string& statusKey, const std::string& detail = {});
     void PublishHealthSnapshot();

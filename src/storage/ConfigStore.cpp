@@ -206,6 +206,64 @@ bool ConfigStore::ParseConfigJson(const std::string& text, AppConfig& cfg, bool&
         modified = true;
     }
 
+    if (auto* pp = root.Find("ProcessProxy", true); pp && pp->IsObject()) {
+        auto& ppc = cfg.processProxy;
+        if (auto* f = pp->Find("Enabled", true)) ppc.enabled = f->AsBool(false);
+        if (auto* f = pp->Find("AutoDetectGateway", true)) ppc.autoDetectGateway = f->AsBool(true);
+        if (auto* f = pp->Find("SocksHost", true)) {
+            std::string h = TrimAscii(f->AsString("127.0.0.1"));
+            ppc.socksHost = h.empty() ? "127.0.0.1" : std::move(h);
+        }
+        if (auto* f = pp->Find("SocksPort", true)) ppc.socksPort = std::clamp(static_cast<int>(f->AsInt64(7897)), 1, 65535);
+        if (auto* f = pp->Find("SocksUser", true)) ppc.socksUser = TrimAscii(f->AsString(""));
+        if (auto* f = pp->Find("SocksPassEnc", true); f && !f->AsString().empty()) {
+            ppc.socksPass = UnprotectSecretDpapi(f->AsString());
+        } else if (auto* fPlain = pp->Find("SocksPass", true); fPlain && !fPlain->AsString().empty()) {
+            ppc.socksPass = fPlain->AsString();
+            modified = true;
+        }
+        if (auto* f = pp->Find("BypassLan", true)) ppc.bypassLan = f->AsBool(true);
+        if (auto* gArr = pp->Find("Groups", true); gArr && gArr->IsArray()) {
+            for (const auto& item : gArr->AsArray()) {
+                if (!item.IsObject()) continue;
+                ProcessProxyGroup g;
+                if (auto* f = item.Find("Id", true)) g.id = TrimAscii(f->AsString());
+                if (g.id.empty()) g.id = GenerateShortId();
+                if (auto* f = item.Find("Name", true)) g.name = TrimAscii(f->AsString());
+                if (auto* f = item.Find("Enabled", true)) g.enabled = f->AsBool(true);
+                if (auto* f = item.Find("SocksPort", true)) {
+                    int sp = static_cast<int>(f->AsInt64(0));
+                    g.socksPort = (sp >= 1 && sp <= 65535) ? sp : 0;
+                }
+                if (auto* f = item.Find("Note", true)) g.note = TrimAscii(f->AsString());
+                ppc.groups.push_back(std::move(g));
+            }
+        }
+        if (auto* rArr = pp->Find("Rules", true); rArr && rArr->IsArray()) {
+            for (const auto& item : rArr->AsArray()) {
+                if (!item.IsObject()) continue;
+                ProcessProxyRule r;
+                if (auto* f = item.Find("Id", true)) r.id = f->AsString();
+                if (r.id.empty()) r.id = GenerateShortId();
+                if (auto* f = item.Find("GroupId", true)) r.groupId = TrimAscii(f->AsString());
+                if (auto* f = item.Find("Target", true)) r.target = TrimAscii(f->AsString());
+                if (r.target.empty()) continue;
+                if (auto* f = item.Find("MatchMode", true)) {
+                    int m = static_cast<int>(f->AsInt64(0));
+                    if (m >= 0 && m <= 2) r.matchMode = static_cast<ProcessProxyMatchMode>(m);
+                }
+                if (auto* f = item.Find("ProxyTcp", true)) r.proxyTcp = f->AsBool(true);
+                if (auto* f = item.Find("ProxyUdp", true)) r.proxyUdp = f->AsBool(true);
+                if (auto* f = item.Find("ProxyDns", true)) r.proxyDns = f->AsBool(true);
+                if (auto* f = item.Find("IncludeChildren", true)) r.includeChildren = f->AsBool(true);
+                if (auto* f = item.Find("Enabled", true)) r.enabled = f->AsBool(true);
+                if (auto* f = item.Find("Note", true)) r.note = f->AsString();
+                ppc.rules.push_back(std::move(r));
+            }
+        }
+    }
+    cfg.processProxy.EnsureValidGroups();
+
     if (cfg.schemaVersion < 2) {
         cfg.schemaVersion = 2;
         modified = true;
@@ -286,6 +344,55 @@ std::string ConfigStore::SerializeConfigJson(const AppConfig& config, bool inclu
         rules.PushBack(std::move(item));
     }
     root.Set("WatchRules", std::move(rules));
+
+    {
+        ProcessProxyConfig ppc = config.processProxy;
+        ppc.EnsureValidGroups();
+        JsonValue pp = JsonValue::MakeObject();
+        pp.Set("Enabled", ppc.enabled);
+        pp.Set("AutoDetectGateway", ppc.autoDetectGateway);
+        pp.Set("SocksHost", ppc.socksHost.empty() ? std::string("127.0.0.1") : ppc.socksHost);
+        pp.Set("SocksPort", std::clamp(ppc.socksPort, 1, 65535));
+        if (!ppc.socksUser.empty()) pp.Set("SocksUser", ppc.socksUser);
+        if (includeEncryptedSecret && !ppc.socksPass.empty()) {
+            std::string enc = ProtectSecretDpapi(ppc.socksPass);
+            if (!enc.empty()) pp.Set("SocksPassEnc", enc);
+            else pp.Set("SocksPass", ppc.socksPass);
+        }
+        pp.Set("BypassLan", ppc.bypassLan);
+        JsonValue ppGroups = JsonValue::MakeArray();
+        for (const auto& g : ppc.groups) {
+            JsonValue gObj = JsonValue::MakeObject();
+            gObj.Set("Id", g.id);
+            gObj.Set("Name", g.name);
+            gObj.Set("Enabled", g.enabled);
+            if (g.socksPort >= 1 && g.socksPort <= 65535) {
+                gObj.Set("SocksPort", g.socksPort);
+            }
+            gObj.Set("Note", g.note);
+            ppGroups.PushBack(std::move(gObj));
+        }
+        pp.Set("Groups", std::move(ppGroups));
+        JsonValue ppRules = JsonValue::MakeArray();
+        for (const auto& r : ppc.rules) {
+            if (TrimAscii(r.target).empty()) continue;
+            JsonValue item = JsonValue::MakeObject();
+            item.Set("Id", r.id.empty() ? GenerateShortId() : r.id);
+            item.Set("GroupId", r.groupId);
+            item.Set("Target", r.target);
+            item.Set("MatchMode", static_cast<int>(r.matchMode));
+            item.Set("ProxyTcp", r.proxyTcp);
+            item.Set("ProxyUdp", r.proxyUdp);
+            item.Set("ProxyDns", r.proxyDns);
+            item.Set("IncludeChildren", r.includeChildren);
+            item.Set("Enabled", r.enabled);
+            item.Set("Note", r.note);
+            ppRules.PushBack(std::move(item));
+        }
+        pp.Set("Rules", std::move(ppRules));
+        root.Set("ProcessProxy", std::move(pp));
+    }
+
     return root.Dump(2);
 }
 

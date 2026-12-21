@@ -8,6 +8,7 @@
 #include "views/AnalyticsView.h"
 #include "views/LiveConnectionsView.h"
 #include "views/OverviewView.h"
+#include "views/ProcessProxyView.h"
 #include "views/SettingsView.h"
 #include "views/ViewContext.h"
 #include "views/WatchlistView.h"
@@ -74,7 +75,7 @@ private:
     bool inSizeMove_ = false;
     bool pendingLiveTick_ = false;
     bool pendingDbRefresh_ = false;
-    bool viewLayoutDirty_[5] = { true, true, true, true, true };
+    bool viewLayoutDirty_[6] = { true, true, true, true, true, true };
     ProbeMode cachedProbeMode_ = ProbeMode::ProxyOnly;
     HDC backDc_ = nullptr;
     HBITMAP backBmp_ = nullptr;
@@ -92,15 +93,17 @@ private:
     std::unique_ptr<LiveConnectionsView> liveView_;
     std::unique_ptr<AnalyticsView> analyticsView_;
     std::unique_ptr<WatchlistView> watchlistView_;
+    std::unique_ptr<ProcessProxyView> processProxyView_;
     std::unique_ptr<SettingsView> settingsView_;
     ToastBanner toast_;
 
     LiveSummary liveSummary_{};
+    ProcessProxyStats processProxyStats_{};
     std::vector<std::string> cachedProxyGroups_;
 
     // 左侧导航轨 + 右侧上下文页头几何缓存
     RECT rcSidebar_{};
-    RECT rcNavItems_[5]{}; // 0=总览, 1=实时流量, 2=流量审计, 3=监控规则, 4=系统设置
+    RECT rcNavItems_[6]{}; // 0=总览, 1=实时流量, 2=流量审计, 3=监控规则, 4=进程代理, 5=系统设置
     RECT rcLiveFooter_{};
     RECT rcProbeFooter_{};
 

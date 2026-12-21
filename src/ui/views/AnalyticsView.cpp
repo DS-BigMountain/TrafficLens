@@ -1657,7 +1657,6 @@ void AnalyticsView::PaintActionBar(HDC hdc, Gdiplus::Graphics& g) {
 
     // 4 个主操作按钮：按此筛选 / 生成规则 / 监控 / 目录
     const char* btnKeys[4] = { "Inspector.BtnDrill", "Inspector.BtnRule", "Inspector.BtnWatch", "Inspector.BtnFolder" };
-    const VectorIconId btnIcons[4] = { VectorIconId::Filter, VectorIconId::Edit, VectorIconId::Watchlist, VectorIconId::Folder };
     SelectObject(hdc, res.fontSmall);
     for (int i = 0; i < 4; ++i) {
         const RECT& br = rcRowActions_[i];
@@ -1669,20 +1668,9 @@ void AnalyticsView::PaintActionBar(HDC hdc, Gdiplus::Graphics& g) {
         DrawRoundRectAA(g, br, res.Sf(5.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
 
         std::wstring lbl = Localization::TW(btnKeys[i]);
-        SIZE tsz{};
-        GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &tsz);
-        float icSz = res.Sf(13.0f);
-        float icGap = res.Sf(6.0f);
-        float contentW = icSz + icGap + static_cast<float>(tsz.cx);
-        float startX = std::max(static_cast<float>(br.left + res.S(10)),
-            static_cast<float>(br.left) + (static_cast<float>(br.right - br.left) - contentW) * 0.5f);
-        DrawVectorIcon(g, btnIcons[i],
-            startX,
-            static_cast<float>(br.top) + (static_cast<float>(br.bottom - br.top) - icSz) * 0.5f,
-            icSz, fg, 1.45f);
         SetTextColor(hdc, fg);
-        RECT tr = { static_cast<LONG>(std::round(startX + icSz + icGap)), br.top, br.right - res.S(8), br.bottom };
-        DrawTextW(hdc, lbl.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        RECT tr = { br.left + res.S(8), br.top, br.right - res.S(8), br.bottom };
+        DrawTextW(hdc, lbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     SelectObject(hdc, oldF);
@@ -1897,31 +1885,23 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
         inspContentH_ = calcH;
         ClampInspectorScroll();
 
-        // 预计算右侧细分条目内联「按此筛选」胶囊宽度
+        // 预计算右侧细分条目内联「按此筛选」胶囊宽度（纯文字居中）
         std::wstring filterLbl = Localization::TW("Inspector.BtnDrill");
         SelectObject(hdc, res.fontBadge);
         SIZE flSz{};
         GetTextExtentPoint32W(hdc, filterLbl.c_str(), static_cast<int>(filterLbl.size()), &flSz);
-        int inlineBtnW = std::max<int>(res.S(68), res.S(24) + static_cast<int>(flSz.cx) + res.S(10));
+        int inlineBtnW = std::max<int>(res.S(60), static_cast<int>(flSz.cx) + res.S(16));
         int inlineBtnH = res.S(22);
 
         auto drawInlineFilterBtn = [&](const RECT& brc, bool btnHov) {
             COLORREF bg = btnHov ? acc.base : pal.bgSurface;
-            COLORREF bd = btnHov ? acc.base : acc.base;
+            COLORREF bd = acc.base;
             COLORREF fg = btnHov ? RGB(255, 255, 255) : acc.base;
             DrawRoundRectAA(g, brc, res.Sf(4.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
-            float isz = res.Sf(10.5f);
-            float igap = res.Sf(4.0f);
-            float cw = isz + igap + static_cast<float>(flSz.cx);
-            float sx = std::max(static_cast<float>(brc.left + res.S(6)),
-                static_cast<float>(brc.left) + (static_cast<float>(brc.right - brc.left) - cw) * 0.5f);
-            DrawVectorIcon(g, VectorIconId::Filter, sx,
-                static_cast<float>(brc.top) + (static_cast<float>(brc.bottom - brc.top) - isz) * 0.5f,
-                isz, fg, 1.4f);
             SelectObject(hdc, res.fontBadge);
             SetTextColor(hdc, fg);
-            RECT tr = { static_cast<LONG>(std::round(sx + isz + igap)), brc.top, brc.right - res.S(4), brc.bottom };
-            DrawTextW(hdc, filterLbl.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            RECT tr = { brc.left + res.S(4), brc.top, brc.right - res.S(4), brc.bottom };
+            DrawTextW(hdc, filterLbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         };
 
         int savedDc = SaveDC(hdc);

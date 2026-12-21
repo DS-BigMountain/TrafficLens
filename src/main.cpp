@@ -1,6 +1,7 @@
 #include "common/Types.h"
 #include "core/AsyncTaskRunner.h"
 #include "core/Logger.h"
+#include "probes/EtwNetworkProbe.h"
 #include "services/AutostartService.h"
 #include "services/Localization.h"
 #include "services/ProcessIconService.h"
@@ -44,6 +45,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     bool startMinimized = false;
     bool waitMutex = false;
+    bool noAutoElevate = false;
     bool selfTestSmoke = false;
     int smokeNav = 0;
     std::wstring dataDirOverride;
@@ -56,10 +58,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 startMinimized = true;
             } else if (_wcsicmp(argv[i], L"--wait-mutex") == 0) {
                 waitMutex = true;
+            } else if (_wcsicmp(argv[i], L"--no-auto-elevate") == 0) {
+                noAutoElevate = true;
             } else if (_wcsicmp(argv[i], L"--smoke-exit") == 0) {
                 selfTestSmoke = true;
             } else if (_wcsicmp(argv[i], L"--smoke-nav") == 0 && i + 1 < argc) {
-                smokeNav = std::clamp(_wtoi(argv[++i]), 0, 4);
+                smokeNav = std::clamp(_wtoi(argv[++i]), 0, 5);
             } else if (_wcsicmp(argv[i], L"--data-dir") == 0 && i + 1 < argc) {
                 dataDirOverride = argv[++i];
             }
@@ -106,6 +110,39 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     Logger::Info("App", "TrafficLens starting up.");
 
     AppConfig initialConfig = configStore.Load();
+
+    // 若已启用进程透明代理但手动以标准用户启动，自动请求管理员提权重启（登录自启则由最高权限计划任务静默完成，无 UAC 弹窗）
+    if (!selfTestSmoke && !noAutoElevate && initialConfig.processProxy.enabled && !EtwNetworkProbe::IsAdministrator()) {
+        wchar_t exePath[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+            std::wstring params = L"--wait-mutex --no-auto-elevate";
+            if (startMinimized) params += L" --minimized";
+            if (!dataDirOverride.empty()) params += L" --data-dir \"" + dataDirOverride + L"\"";
+            SHELLEXECUTEINFOW sei{};
+            sei.cbSize = sizeof(sei);
+            sei.lpVerb = L"runas";
+            sei.lpFile = exePath;
+            sei.lpParameters = params.c_str();
+            sei.nShow = SW_SHOWNORMAL;
+            if (ShellExecuteExW(&sei)) {
+                if (hMutex) {
+                    ReleaseMutex(hMutex);
+                    CloseHandle(hMutex);
+                }
+                WSACleanup();
+                CoUninitialize();
+                return 0;
+            }
+        }
+    }
+
+    // 若当前已具备管理员权限且配置启用了提权自启，确保任务计划条目存在且路径最新
+    if (dataDirOverride.empty() && EtwNetworkProbe::IsAdministrator() &&
+        initialConfig.autostartEnabled && initialConfig.elevatedAutostart &&
+        !AutostartService::IsElevatedTaskEnabled()) {
+        AutostartService::SetEnabled(true, true);
+    }
+
     Localization::SetLanguage(initialConfig.language);
     ThemeManager::SetMode(initialConfig.themeMode);
 
@@ -181,7 +218,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             }
             PostQuitMessage(0);
         },
-        [&]() { ensureAndShowMainWindow(4); },
+        [&]() { ensureAndShowMainWindow(5); },
         [&]() { coordinator.EmergencyFlushOnShutdown(); },
         [&](bool resuming) { coordinator.OnPowerEvent(resuming); },
         [&]() {

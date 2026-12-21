@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -471,6 +472,164 @@ struct WatchRule {
     bool enabled = true;
 };
 
+enum class ProcessProxyMatchMode : int {
+    ProcessName = 0, // 进程名匹配（如 discord.exe，支持通配符）
+    FullPath = 1,    // 可执行文件完整路径匹配
+    Directory = 2    // 目录前缀匹配（覆盖目录及子目录下全部进程）
+};
+
+struct ProcessProxyGroup {
+    std::string id;
+    std::string name;
+    bool enabled = true;
+    int socksPort = 0; // 0 = 沿用全局网关端口；1..65535 = 该策略分组专属目标 SOCKS5 端口（配合 Clash listeners / IN-NAME）
+    std::string note;
+};
+
+struct ProcessProxyRule {
+    std::string id;
+    std::string groupId; // 所属策略分组 ID（空值自动归入默认策略）
+    std::string target;
+    ProcessProxyMatchMode matchMode = ProcessProxyMatchMode::ProcessName;
+    bool proxyTcp = true;
+    bool proxyUdp = true;
+    bool proxyDns = true;        // 转发白名单进程直发的 DNS 53 查询
+    bool includeChildren = true; // 自动继承子进程
+    bool enabled = true;
+    std::string note;
+};
+
+struct ProcessProxyConfig {
+    static constexpr const char* kDefaultGroupId = "default";
+
+    bool enabled = false;
+    bool autoDetectGateway = true;
+    std::string socksHost = "127.0.0.1";
+    int socksPort = 7897;
+    std::string socksUser;
+    std::string socksPass;
+    bool bypassLan = true;
+    std::vector<ProcessProxyGroup> groups;
+    std::vector<ProcessProxyRule> rules;
+
+    void EnsureValidGroups() {
+        std::vector<ProcessProxyGroup> clean;
+        clean.reserve(groups.size() + 1);
+        std::unordered_set<std::string> seen;
+        for (auto& g : groups) {
+            std::string gid = TrimAscii(g.id);
+            if (gid.empty()) gid = GenerateShortId();
+            if (!seen.insert(gid).second) continue;
+            g.id = gid;
+            g.name = TrimAscii(g.name);
+            if (g.socksPort < 0 || g.socksPort > 65535) g.socksPort = 0;
+            clean.push_back(std::move(g));
+        }
+        if (clean.empty()) {
+            ProcessProxyGroup def;
+            def.id = kDefaultGroupId;
+            def.name = ""; // 空名称由界面按当前语言渲染为「默认策略」
+            def.enabled = false;
+            clean.push_back(std::move(def));
+            seen.insert(kDefaultGroupId);
+        }
+        groups = std::move(clean);
+        const std::string& fallbackId = groups.front().id;
+        for (auto& r : rules) {
+            std::string gid = TrimAscii(r.groupId);
+            if (gid.empty() || seen.count(gid) == 0) {
+                r.groupId = fallbackId;
+            } else {
+                r.groupId = gid;
+            }
+        }
+        // 不变式约束：策略分组内若无任何已启用子项，自动取消该策略分组的启用状态
+        for (auto& g : groups) {
+            bool hasEnabledRule = false;
+            for (const auto& r : rules) {
+                if (r.groupId == g.id && r.enabled) {
+                    hasEnabledRule = true;
+                    break;
+                }
+            }
+            if (!hasEnabledRule) {
+                g.enabled = false;
+            }
+        }
+    }
+
+    size_t CountEnabledRulesInGroup(const std::string& gid) const {
+        size_t n = 0;
+        for (const auto& r : rules) {
+            if (r.groupId == gid && r.enabled) ++n;
+        }
+        return n;
+    }
+
+    bool IsGroupEnabled(const std::string& gid) const {
+        if (groups.empty()) return true;
+        for (const auto& g : groups) {
+            if (g.id == gid) return g.enabled;
+        }
+        return groups.front().enabled;
+    }
+
+    int ResolveGroupSocksPort(const std::string& gid) const {
+        for (const auto& g : groups) {
+            if (g.id == gid) return (g.socksPort >= 1 && g.socksPort <= 65535) ? g.socksPort : 0;
+        }
+        if (!groups.empty()) {
+            int p = groups.front().socksPort;
+            return (p >= 1 && p <= 65535) ? p : 0;
+        }
+        return 0;
+    }
+};
+
+struct ProxyRuntimeInfo {
+    bool valid = false;
+    int mixedPort = 0;
+    int socksPort = 0;
+    int httpPort = 0;
+    bool tunEnabled = false;
+    bool snifferEnabled = false;
+    std::string tunStack;
+
+    int EffectiveSocksPort() const {
+        if (mixedPort > 0) return mixedPort;
+        if (socksPort > 0) return socksPort;
+        return 0;
+    }
+};
+
+enum class ProcessProxyState : int {
+    Stopped = 0,
+    Running = 1,
+    DriverMissing = 2,
+    NeedAdmin = 3,
+    GatewayUnavailable = 4,
+    Error = 5
+};
+
+struct ProcessProxyStats {
+    ProcessProxyState state = ProcessProxyState::Stopped;
+    std::string statusKey = "Redirect.State.Stopped";
+    std::string statusDetail;
+    bool driverPresent = false;
+    std::string activeSocksHost = "127.0.0.1";
+    int activeSocksPort = 0;
+    bool gatewayAutoDetected = false;
+    bool clashTunEnabled = false;
+    bool clashSnifferEnabled = false;
+    int activeTcpFlows = 0;
+    int activeUdpSessions = 0;
+    uint64_t totalRedirectedTcp = 0;
+    uint64_t totalRedirectedUdp = 0;
+    int64_t redirectedUpBytes = 0;
+    int64_t redirectedDownBytes = 0;
+    int enabledRuleCount = 0;
+};
+
 struct WindowPlacementConfig {
     bool valid = false;
     int x = 0;
@@ -506,6 +665,7 @@ struct AppConfig {
     WindowPlacementConfig windowPlacement;
     std::unordered_map<std::string, std::vector<int>> columnWidths;
     std::vector<WatchRule> watchRules;
+    ProcessProxyConfig processProxy;
 
     static std::vector<std::string> DefaultDualExcludeProcesses() {
         return {

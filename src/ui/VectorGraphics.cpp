@@ -128,6 +128,17 @@ void DrawVectorIcon(
             g.FillEllipse(&br, cx - size * 0.09f, cy - size * 0.09f, size * 0.18f, size * 0.18f);
             break;
         }
+        case VectorIconId::Redirect: {
+            // 分流转发图标：主干分叉指向两条出站箭头
+            g.DrawLine(&pen, x + size * 0.12f, cy, x + size * 0.44f, cy);
+            g.DrawLine(&pen, x + size * 0.44f, cy, x + size * 0.84f, y + size * 0.24f);
+            g.DrawLine(&pen, x + size * 0.44f, cy, x + size * 0.84f, y + size * 0.76f);
+            g.DrawLine(&pen, x + size * 0.64f, y + size * 0.22f, x + size * 0.86f, y + size * 0.23f);
+            g.DrawLine(&pen, x + size * 0.86f, y + size * 0.23f, x + size * 0.80f, y + size * 0.43f);
+            g.DrawLine(&pen, x + size * 0.64f, y + size * 0.78f, x + size * 0.86f, y + size * 0.77f);
+            g.DrawLine(&pen, x + size * 0.86f, y + size * 0.77f, x + size * 0.80f, y + size * 0.57f);
+            break;
+        }
         case VectorIconId::Settings: {
             g.DrawEllipse(&pen, x + size * 0.31f, y + size * 0.31f, size * 0.38f, size * 0.38f);
             for (int i = 0; i < 6; ++i) {
@@ -438,24 +449,40 @@ void DrawVectorIcon(
     }
 }
 
-void DrawFluentToggleAA(Gdiplus::Graphics& g, const RECT& rc, bool checked, bool hovered, UINT dpi) {
+void DrawFluentToggleProgressAA(Gdiplus::Graphics& g, const RECT& rc, float progress01, bool hovered, bool disabled, UINT dpi) {
     const auto& th = ThemeManager::Colors();
     const auto& acc = ThemeManager::Accent();
+    float p = std::clamp(progress01, 0.0f, 1.0f);
+    float w = static_cast<float>(rc.right - rc.left);
     float h = static_cast<float>(rc.bottom - rc.top);
+    if (w <= 2.0f || h <= 2.0f) return;
     float r = h * 0.5f;
-    COLORREF trackFill = checked
-        ? (hovered ? acc.hover : acc.base)
-        : (hovered ? th.bgHover : th.bgSurfaceAlt);
-    COLORREF trackBorder = checked ? trackFill : th.borderStrong;
-    DrawRoundRectAA(g, rc, r, ToGpColor(trackFill), ToGpColor(trackBorder), checked ? 0.0f : 1.0f);
 
-    float pad = static_cast<float>(MulDiv(4, static_cast<int>(dpi), 96));
+    COLORREF offFill = disabled ? th.bgMuted : (hovered ? th.bgHover : th.bgSurfaceAlt);
+    COLORREF onFill  = disabled ? acc.disabled : (hovered ? acc.hover : acc.base);
+    // BlendRgb(a, b, tB) 按 a*(1-t) + b*t 插值：p=0（左/关）为浅灰底，p=1（右/开）为系统蓝底
+    COLORREF trackFill = BlendRgb(offFill, onFill, static_cast<double>(p));
+    COLORREF offBorder = disabled ? th.borderSubtle : th.borderStrong;
+    COLORREF trackBorder = BlendRgb(offBorder, onFill, static_cast<double>(p));
+    float borderW = (p > 0.85f) ? 0.0f : 1.0f;
+    DrawRoundRectAA(g, rc, r, ToGpColor(trackFill), ToGpColor(trackBorder), borderW);
+
+    float pad = std::clamp(h * 0.19f, 2.2f, static_cast<float>(MulDiv(4, static_cast<int>(dpi), 96)));
     float knobD = std::max(6.0f, h - pad * 2.0f);
-    float kx = checked ? (static_cast<float>(rc.right) - pad - knobD) : (static_cast<float>(rc.left) + pad);
-    float ky = static_cast<float>(rc.top) + pad;
-    COLORREF knobCol = checked ? RGB(255, 255, 255) : th.textSecondary;
+    float leftX  = static_cast<float>(rc.left) + pad;
+    float rightX = std::max(leftX, static_cast<float>(rc.right) - pad - knobD);
+    float kx = leftX + (rightX - leftX) * p;
+    float ky = static_cast<float>(rc.top) + (h - knobD) * 0.5f;
+
+    COLORREF offKnob = disabled ? th.textMuted : th.textSecondary;
+    COLORREF onKnob  = RGB(255, 255, 255);
+    COLORREF knobCol = BlendRgb(offKnob, onKnob, static_cast<double>(p));
     Gdiplus::SolidBrush kb(ToGpColor(knobCol));
     g.FillEllipse(&kb, kx, ky, knobD, knobD);
+}
+
+void DrawFluentToggleAA(Gdiplus::Graphics& g, const RECT& rc, bool checked, bool hovered, UINT dpi) {
+    DrawFluentToggleProgressAA(g, rc, checked ? 1.0f : 0.0f, hovered, false, dpi);
 }
 
 void DrawFluentCheckboxAA(Gdiplus::Graphics& g, float x, float y, float size, bool checked) {
@@ -985,15 +1012,10 @@ void DrawModernButtonGdiPlus(
     wchar_t buf[128]{};
     int len = GetWindowTextW(dis->hwndItem, buf, 128);
 
-    HGDIOBJ oldFont = SelectObject(hdc, font);
-    SIZE txtSz{};
-    if (len > 0) GetTextExtentPoint32W(hdc, buf, len, &txtSz);
-    SelectObject(hdc, oldFont);
-
-    float iconSz = (len > 0 ? 13.0f : 14.5f) * sf;
-    float gap = 6.0f * sf;
-    float totalW = (icon != VectorIconId::None ? iconSz : 0.0f) + ((icon != VectorIconId::None && len > 0) ? gap : 0.0f) + static_cast<float>(txtSz.cx);
-    float startX = (static_cast<float>(w) - totalW) * 0.5f;
+    // 含文字的胶囊按钮统一采用纯文字居中排版，不绘制文字前置图标；仅纯图标按钮绘制居中矢量图标
+    bool drawIconOnly = (len == 0 && icon != VectorIconId::None);
+    float iconSz = 14.5f * sf;
+    float iconX  = (static_cast<float>(w) - iconSz) * 0.5f;
     float iconY  = (static_cast<float>(h) - iconSz) * 0.5f;
 
     {
@@ -1004,23 +1026,18 @@ void DrawModernButtonGdiPlus(
         RECT btnRc{ 0, 0, w, h };
         DrawRoundRectAA(g, btnRc, 5.0f * sf, ToGpColor(fill), ToGpColor(border), kind == ModernButtonKind::Primary ? 0.0f : 1.0f);
 
-        if (icon != VectorIconId::None) {
-            DrawVectorIcon(g, icon, startX, iconY, iconSz, fg, (len > 0 ? 1.55f : 1.65f) * sf);
+        if (drawIconOnly) {
+            DrawVectorIcon(g, icon, iconX, iconY, iconSz, fg, 1.65f * sf);
         }
     }
 
     if (len > 0) {
-        oldFont = SelectObject(hdc, font);
+        HGDIOBJ oldFont = SelectObject(hdc, font);
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, fg);
         int textPadX = MulDiv(8, static_cast<int>(dpi), 96);
-        if (icon != VectorIconId::None) {
-            RECT txtRc{ static_cast<LONG>(std::round(startX + iconSz + gap)), 0, std::max<LONG>(0, w - textPadX), h };
-            DrawTextW(hdc, buf, len, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        } else {
-            RECT txtRc{ textPadX, 0, std::max<LONG>(textPadX, w - textPadX), h };
-            DrawTextW(hdc, buf, len, &txtRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        }
+        RECT txtRc{ textPadX, 0, std::max<LONG>(textPadX, w - textPadX), h };
+        DrawTextW(hdc, buf, len, &txtRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(hdc, oldFont);
     }
 
