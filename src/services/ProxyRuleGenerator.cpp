@@ -190,43 +190,70 @@ bool ProxyRuleGenerator::CanBuildRule(
     return !InferDefaultRule(ctx, preferredDimension).second.empty();
 }
 
+std::string ProxyRuleGenerator::BuildProcessProxyCaveat(
+    ProxyKernelType kernel,
+    RuleMatchKind kind,
+    bool processProxyActive) {
+    if (!processProxyActive) return {};
+    if (kind != RuleMatchKind::ProcessName && kind != RuleMatchKind::ProcessPath) return {};
+
+    switch (kernel) {
+        case ProxyKernelType::ClashMihomo:
+        case ProxyKernelType::SurgeLoon:
+            return "# 提示：进程透明代理激活期间，代理内核入站侧观测到的宿主进程为 TrafficLens.exe，"
+                   "按原应用生成的 PROCESS-NAME / PROCESS-PATH 规则将无法匹配。"
+                   "建议在 TrafficLens 中为策略分组配置专属端口并配合 IN-NAME / IN-PORT 规则，或采用域名/IP 规则分流。";
+        case ProxyKernelType::SingBox:
+            return "// 提示：进程透明代理激活期间，代理内核入站侧观测到的宿主进程为 TrafficLens.exe，"
+                   "按原应用生成的 process_name / process_path 规则将无法匹配。"
+                   "建议在 TrafficLens 中为策略分组配置专属端口并改用 inbound 入站分流，或采用域名/IP 规则分流。";
+        case ProxyKernelType::V2RayXray:
+            return "// 提示：进程透明代理激活期间，代理内核入站侧观测到的宿主进程为 TrafficLens.exe，"
+                   "且 V2Ray / Xray 路由不支持进程名/路径匹配；请改用域名、IP 或专属入站端口（inboundTag）规则分流。";
+        default:
+            return {};
+    }
+}
+
 std::string ProxyRuleGenerator::Generate(
     ProxyKernelType kernel,
     RuleMatchKind kind,
     const std::string& rawValue,
-    const std::string& target) {
+    const std::string& target,
+    bool processProxyActive) {
     std::string value = NormalizeValue(kind, rawValue);
     if (value.empty()) return {};
 
     std::string outbound = TrimAscii(target);
     if (outbound.empty()) outbound = GetPresetTargets(kernel)[0];
 
+    std::string ruleBody;
     switch (kernel) {
         case ProxyKernelType::ClashMihomo:
             switch (kind) {
-                case RuleMatchKind::DomainSuffix: return "- DOMAIN-SUFFIX," + value + "," + outbound;
-                case RuleMatchKind::DomainExact: return "- DOMAIN," + value + "," + outbound;
-                case RuleMatchKind::DomainKeyword: return "- DOMAIN-KEYWORD," + value + "," + outbound;
-                case RuleMatchKind::ProcessName: return "- PROCESS-NAME," + value + "," + outbound;
-                case RuleMatchKind::ProcessPath: return "- PROCESS-PATH," + value + "," + outbound;
-                case RuleMatchKind::IpCidr: return std::string(value.find(':') != std::string::npos ? "- IP-CIDR6," : "- IP-CIDR,") + value + "," + outbound + ",no-resolve";
-                case RuleMatchKind::DestPort: return "- DST-PORT," + value + "," + outbound;
-                case RuleMatchKind::SrcIpCidr: return "- SRC-IP-CIDR," + value + "," + outbound;
-                case RuleMatchKind::InboundPort: return "- IN-PORT," + value + "," + outbound;
+                case RuleMatchKind::DomainSuffix: ruleBody = "- DOMAIN-SUFFIX," + value + "," + outbound; break;
+                case RuleMatchKind::DomainExact: ruleBody = "- DOMAIN," + value + "," + outbound; break;
+                case RuleMatchKind::DomainKeyword: ruleBody = "- DOMAIN-KEYWORD," + value + "," + outbound; break;
+                case RuleMatchKind::ProcessName: ruleBody = "- PROCESS-NAME," + value + "," + outbound; break;
+                case RuleMatchKind::ProcessPath: ruleBody = "- PROCESS-PATH," + value + "," + outbound; break;
+                case RuleMatchKind::IpCidr: ruleBody = std::string(value.find(':') != std::string::npos ? "- IP-CIDR6," : "- IP-CIDR,") + value + "," + outbound + ",no-resolve"; break;
+                case RuleMatchKind::DestPort: ruleBody = "- DST-PORT," + value + "," + outbound; break;
+                case RuleMatchKind::SrcIpCidr: ruleBody = "- SRC-IP-CIDR," + value + "," + outbound; break;
+                case RuleMatchKind::InboundPort: ruleBody = "- IN-PORT," + value + "," + outbound; break;
             }
             break;
 
         case ProxyKernelType::SurgeLoon:
             switch (kind) {
-                case RuleMatchKind::DomainSuffix: return "DOMAIN-SUFFIX," + value + "," + outbound;
-                case RuleMatchKind::DomainExact: return "DOMAIN," + value + "," + outbound;
-                case RuleMatchKind::DomainKeyword: return "DOMAIN-KEYWORD," + value + "," + outbound;
-                case RuleMatchKind::ProcessName: return "PROCESS-NAME," + value + "," + outbound;
-                case RuleMatchKind::ProcessPath: return "PROCESS-NAME," + value + "," + outbound;
-                case RuleMatchKind::IpCidr: return std::string(value.find(':') != std::string::npos ? "IP-CIDR6," : "IP-CIDR,") + value + "," + outbound + ",no-resolve";
-                case RuleMatchKind::DestPort: return "DEST-PORT," + value + "," + outbound;
-                case RuleMatchKind::SrcIpCidr: return "SRC-IP," + value + "," + outbound;
-                case RuleMatchKind::InboundPort: return "IN-PORT," + value + "," + outbound;
+                case RuleMatchKind::DomainSuffix: ruleBody = "DOMAIN-SUFFIX," + value + "," + outbound; break;
+                case RuleMatchKind::DomainExact: ruleBody = "DOMAIN," + value + "," + outbound; break;
+                case RuleMatchKind::DomainKeyword: ruleBody = "DOMAIN-KEYWORD," + value + "," + outbound; break;
+                case RuleMatchKind::ProcessName: ruleBody = "PROCESS-NAME," + value + "," + outbound; break;
+                case RuleMatchKind::ProcessPath: ruleBody = "PROCESS-NAME," + value + "," + outbound; break;
+                case RuleMatchKind::IpCidr: ruleBody = std::string(value.find(':') != std::string::npos ? "IP-CIDR6," : "IP-CIDR,") + value + "," + outbound + ",no-resolve"; break;
+                case RuleMatchKind::DestPort: ruleBody = "DEST-PORT," + value + "," + outbound; break;
+                case RuleMatchKind::SrcIpCidr: ruleBody = "SRC-IP," + value + "," + outbound; break;
+                case RuleMatchKind::InboundPort: ruleBody = "IN-PORT," + value + "," + outbound; break;
             }
             break;
 
@@ -234,21 +261,23 @@ std::string ProxyRuleGenerator::Generate(
             std::string ev = EscapeJsonStr(value);
             std::string eo = EscapeJsonStr(outbound);
             switch (kind) {
-                case RuleMatchKind::DomainSuffix: return "{\"domain_suffix\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
-                case RuleMatchKind::DomainExact: return "{\"domain\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
-                case RuleMatchKind::DomainKeyword: return "{\"domain_keyword\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
-                case RuleMatchKind::ProcessName: return "{\"process_name\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
-                case RuleMatchKind::ProcessPath: return "{\"process_path\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
-                case RuleMatchKind::IpCidr: return "{\"ip_cidr\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
+                case RuleMatchKind::DomainSuffix: ruleBody = "{\"domain_suffix\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}"; break;
+                case RuleMatchKind::DomainExact: ruleBody = "{\"domain\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}"; break;
+                case RuleMatchKind::DomainKeyword: ruleBody = "{\"domain_keyword\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}"; break;
+                case RuleMatchKind::ProcessName: ruleBody = "{\"process_name\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}"; break;
+                case RuleMatchKind::ProcessPath: ruleBody = "{\"process_path\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}"; break;
+                case RuleMatchKind::IpCidr: ruleBody = "{\"ip_cidr\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}"; break;
                 case RuleMatchKind::DestPort: {
                     char* ep = nullptr;
                     long p = std::strtol(value.c_str(), &ep, 10);
                     if (ep && *ep == '\0' && p > 0)
-                        return "{\"port\": [" + std::to_string(p) + "], \"outbound\": \"" + eo + "\"}";
-                    return "{\"port_range\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
+                        ruleBody = "{\"port\": [" + std::to_string(p) + "], \"outbound\": \"" + eo + "\"}";
+                    else
+                        ruleBody = "{\"port_range\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
+                    break;
                 }
-                case RuleMatchKind::SrcIpCidr: return "{\"source_ip_cidr\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
-                case RuleMatchKind::InboundPort: return "{\"inbound\": [\"in-" + ev + "\"], \"outbound\": \"" + eo + "\"}";
+                case RuleMatchKind::SrcIpCidr: ruleBody = "{\"source_ip_cidr\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}"; break;
+                case RuleMatchKind::InboundPort: ruleBody = "{\"inbound\": [\"in-" + ev + "\"], \"outbound\": \"" + eo + "\"}"; break;
             }
             break;
         }
@@ -257,21 +286,32 @@ std::string ProxyRuleGenerator::Generate(
             std::string ev = EscapeJsonStr(value);
             std::string eo = EscapeJsonStr(outbound);
             switch (kind) {
-                case RuleMatchKind::DomainSuffix: return "{\"type\": \"field\", \"domain\": [\"domain:" + ev + "\"], \"outboundTag\": \"" + eo + "\"}";
-                case RuleMatchKind::DomainExact: return "{\"type\": \"field\", \"domain\": [\"full:" + ev + "\"], \"outboundTag\": \"" + eo + "\"}";
-                case RuleMatchKind::DomainKeyword: return "{\"type\": \"field\", \"domain\": [\"" + ev + "\"], \"outboundTag\": \"" + eo + "\"}";
-                case RuleMatchKind::IpCidr: return "{\"type\": \"field\", \"ip\": [\"" + ev + "\"], \"outboundTag\": \"" + eo + "\"}";
-                case RuleMatchKind::DestPort: return "{\"type\": \"field\", \"port\": \"" + ev + "\", \"outboundTag\": \"" + eo + "\"}";
-                case RuleMatchKind::SrcIpCidr: return "{\"type\": \"field\", \"source\": [\"" + ev + "\"], \"outboundTag\": \"" + eo + "\"}";
-                case RuleMatchKind::InboundPort: return "{\"type\": \"field\", \"inboundTag\": [\"in-" + ev + "\"], \"outboundTag\": \"" + eo + "\"}";
+                case RuleMatchKind::DomainSuffix: ruleBody = "{\"type\": \"field\", \"domain\": [\"domain:" + ev + "\"], \"outboundTag\": \"" + eo + "\"}"; break;
+                case RuleMatchKind::DomainExact: ruleBody = "{\"type\": \"field\", \"domain\": [\"full:" + ev + "\"], \"outboundTag\": \"" + eo + "\"}"; break;
+                case RuleMatchKind::DomainKeyword: ruleBody = "{\"type\": \"field\", \"domain\": [\"" + ev + "\"], \"outboundTag\": \"" + eo + "\"}"; break;
+                case RuleMatchKind::IpCidr: ruleBody = "{\"type\": \"field\", \"ip\": [\"" + ev + "\"], \"outboundTag\": \"" + eo + "\"}"; break;
+                case RuleMatchKind::DestPort: ruleBody = "{\"type\": \"field\", \"port\": \"" + ev + "\", \"outboundTag\": \"" + eo + "\"}"; break;
+                case RuleMatchKind::SrcIpCidr: ruleBody = "{\"type\": \"field\", \"source\": [\"" + ev + "\"], \"outboundTag\": \"" + eo + "\"}"; break;
+                case RuleMatchKind::InboundPort: ruleBody = "{\"type\": \"field\", \"inboundTag\": [\"in-" + ev + "\"], \"outboundTag\": \"" + eo + "\"}"; break;
                 case RuleMatchKind::ProcessName:
                 case RuleMatchKind::ProcessPath:
-                    return "// V2Ray / Xray routing does not match process names/paths (" + ev + "); use domain or IP rules.";
+                    ruleBody = "// V2Ray / Xray routing does not match process names/paths (" + ev + "); use domain or IP rules.";
+                    break;
             }
             break;
         }
     }
-    return {};
+
+    if (ruleBody.empty()) return {};
+    std::string caveat = BuildProcessProxyCaveat(kernel, kind, processProxyActive);
+    if (!caveat.empty()) {
+        if (kernel == ProxyKernelType::V2RayXray &&
+            (kind == RuleMatchKind::ProcessName || kind == RuleMatchKind::ProcessPath)) {
+            return caveat;
+        }
+        return caveat + "\n" + ruleBody;
+    }
+    return ruleBody;
 }
 
 } // namespace tl

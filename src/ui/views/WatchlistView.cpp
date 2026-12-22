@@ -237,16 +237,31 @@ void WatchlistView::Layout(const RECT& rc) {
     int clrSz = res.S(18);
     rcDetailSearchClear_ = { rcDetailSearchBox_.right - res.S(6) - clrSz, dy + (ctlH - clrSz) / 2, rcDetailSearchBox_.right - res.S(6), dy + (ctlH + clrSz) / 2 };
 
-    int modeW = res.S(92);
+    int modeW = res.S(96);
+    {
+        HDC hdc = GetDC(host_.hwnd);
+        HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontSmallBold ? res.fontSmallBold : res.fontSmall) : nullptr;
+        auto measureModeW = [&](const char* key) {
+            std::wstring txt = Localization::TW(key);
+            SIZE sz{ res.S(72), res.S(16) };
+            if (hdc) GetTextExtentPoint32W(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
+            return static_cast<int>(sz.cx) + res.S(24);
+        };
+        modeW = std::max<int>(res.S(86), std::max(measureModeW("Watch.DetailHistory"), measureModeW("Watch.DetailLive")));
+        if (hdc) {
+            if (oldF) SelectObject(hdc, oldF);
+            ReleaseDC(host_.hwnd, hdc);
+        }
+    }
     rcModeLive_ = { rcDetailSearchBox_.left - res.S(10) - modeW, dy, rcDetailSearchBox_.left - res.S(10), dy + ctlH };
     rcModeHist_ = { rcModeLive_.left - res.S(3) - modeW, dy, rcModeLive_.left - res.S(3), dy + ctlH };
 
     if (editDetailSearch_) {
-        int editH = res.S(18);
-        int editRight = host_.state->watchDetailSearch.empty() ? (rcDetailSearchBox_.right - res.S(8)) : (rcDetailSearchClear_.left - res.S(4));
+        int editH = res.S(20);
+        int editRight = host_.state->watchDetailSearch.empty() ? (rcDetailSearchBox_.right - res.S(10)) : (rcDetailSearchClear_.left - res.S(4));
         VirtualListView::SetChildRect(editDetailSearch_,
             rcDetailSearchBox_.left + res.S(26),
-            dy + (ctlH - editH) / 2 + res.S(1),
+            dy + (ctlH - editH) / 2,
             std::max(30, static_cast<int>(editRight - (rcDetailSearchBox_.left + res.S(26)))),
             editH);
     }
@@ -685,6 +700,10 @@ void WatchlistView::Paint(HDC hdc, Gdiplus::Graphics& g) {
 }
 
 bool WatchlistView::HandleCommand(WORD id, WORD code, HWND) {
+    if (id == kIdDetailSearch && (code == EN_SETFOCUS || code == EN_KILLFOCUS)) {
+        if (visible_) InvalidateRect(host_.hwnd, &rcDetailSearchBox_, FALSE);
+        return true;
+    }
     if (id == kIdDetailSearch && code == EN_CHANGE && !suppressSearchChange_) {
         wchar_t buf[256]{};
         GetWindowTextW(editDetailSearch_, buf, 256);
@@ -1117,6 +1136,10 @@ bool WatchlistView::HandleLButtonDown(POINT pt) {
             SyncDetailList();
         }
         InvalidateRect(host_.hwnd, &rcDetailCard_, FALSE);
+        return true;
+    }
+    if (editDetailSearch_ && PtIn(rcDetailSearchBox_, pt)) {
+        SetFocus(editDetailSearch_);
         return true;
     }
     return false;

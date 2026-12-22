@@ -478,6 +478,16 @@ enum class ProcessProxyMatchMode : int {
     Directory = 2    // 目录前缀匹配（覆盖目录及子目录下全部进程）
 };
 
+enum class ProcessProxyRuleAction : int {
+    Proxy = 0,  // 经 Clash SOCKS5 网关转发
+    Direct = 1  // 显式排除（强制直连，优先于宽泛代理规则）
+};
+
+enum class ProcessProxyFailPolicy : int {
+    FailClosed = 0, // 严格防泄漏：上游网关不可用时阻断白名单进程出站
+    FailOpen = 1    // 熔断直连：上游网关不可用时自动回退物理网卡直连
+};
+
 struct ProcessProxyGroup {
     std::string id;
     std::string name;
@@ -491,6 +501,7 @@ struct ProcessProxyRule {
     std::string groupId; // 所属策略分组 ID（空值自动归入默认策略）
     std::string target;
     ProcessProxyMatchMode matchMode = ProcessProxyMatchMode::ProcessName;
+    ProcessProxyRuleAction action = ProcessProxyRuleAction::Proxy;
     bool proxyTcp = true;
     bool proxyUdp = true;
     bool proxyDns = true;        // 转发白名单进程直发的 DNS 53 查询
@@ -509,6 +520,10 @@ struct ProcessProxyConfig {
     std::string socksUser;
     std::string socksPass;
     bool bypassLan = true;
+    ProcessProxyFailPolicy failPolicy = ProcessProxyFailPolicy::FailClosed;
+    bool enableLocalSniff = true;
+    std::string dnsUpstream = "1.1.1.1";
+    std::vector<std::string> customBypassCidrs;
     std::vector<ProcessProxyGroup> groups;
     std::vector<ProcessProxyRule> rules;
 
@@ -602,13 +617,136 @@ struct ProxyRuntimeInfo {
     }
 };
 
+struct ClashListenerInfo {
+    std::string name;
+    std::string type;
+    int port = 0;
+    std::string listen;
+    bool udp = true;
+
+    bool operator==(const ClashListenerInfo& o) const = default;
+};
+
+struct ClashCoreInfo {
+    bool apiConnected = false;
+    bool snifferKnown = false;
+    bool snifferEnabled = false;
+    bool snifferOverrideDestination = false;
+    bool tunEnabled = false;
+    std::string tunStack;
+    std::string dnsListen;
+    std::string bindAddress;
+    int mixedPort = 0;
+    int socksPort = 0;
+    int httpPort = 0;
+    std::vector<ClashListenerInfo> listeners;
+
+    bool operator==(const ClashCoreInfo& o) const = default;
+
+    int EffectiveSocksPort() const {
+        if (mixedPort > 0) return mixedPort;
+        if (socksPort > 0) return socksPort;
+        for (const auto& l : listeners) {
+            if (l.port >= 1 && l.port <= 65535 &&
+                (EqualsIgnoreCase(l.type, "mixed") || EqualsIgnoreCase(l.type, "socks"))) {
+                return l.port;
+            }
+        }
+        return 0;
+    }
+
+    bool HasListenerOnPort(int port) const {
+        if (port <= 0 || port > 65535) return false;
+        if (mixedPort == port || socksPort == port) return true;
+        for (const auto& l : listeners) {
+            if (l.port == port) return true;
+        }
+        return false;
+    }
+
+    ProxyRuntimeInfo ToRuntimeInfo() const {
+        ProxyRuntimeInfo rt;
+        rt.valid = apiConnected;
+        rt.mixedPort = mixedPort;
+        rt.socksPort = socksPort;
+        rt.httpPort = httpPort;
+        rt.tunEnabled = tunEnabled;
+        rt.snifferEnabled = snifferEnabled;
+        rt.tunStack = tunStack;
+        return rt;
+    }
+
+    static ClashCoreInfo FromRuntimeInfo(const ProxyRuntimeInfo& rt) {
+        ClashCoreInfo info;
+        info.apiConnected = rt.valid;
+        info.mixedPort = rt.mixedPort;
+        info.socksPort = rt.socksPort;
+        info.httpPort = rt.httpPort;
+        info.tunEnabled = rt.tunEnabled;
+        info.tunStack = rt.tunStack;
+        info.snifferKnown = rt.valid;
+        info.snifferEnabled = rt.snifferEnabled;
+        return info;
+    }
+};
+
+struct ProcessProxyRuleTelemetry {
+    uint64_t hitCount = 0;
+    int activeFlows = 0;
+    uint64_t failCount = 0;
+    int64_t lastHitEpochSec = 0;
+    std::string lastProcess;
+    std::string lastError;
+};
+
+struct ProcessProxyTelemetrySnapshot {
+    std::unordered_map<std::string, ProcessProxyRuleTelemetry> byRuleId;
+    std::unordered_map<std::string, ProcessProxyRuleTelemetry> byGroupId;
+};
+
+struct ProcessProxyPortProbeResult {
+    std::string host;
+    int port = 0;
+    bool reachable = false;
+    bool udpSupported = false;
+    int latencyMs = -1;
+    std::string detail;
+};
+
+struct RunningProcessEntry {
+    uint32_t pid = 0;
+    std::string name;
+    std::string fullPath;
+    std::string directory;
+};
+
+struct WindowsSystemProxyInfo {
+    bool enabled = false;
+    std::string server;
+    std::string pacUrl;
+    std::string bypassList;
+    bool winHttpEnabled = false;
+    std::string winHttpServer;
+};
+
+struct ProcessProxyDriverStatus {
+    bool installed = false;
+    bool running = false;
+    bool accessDenied = false;
+    uint32_t versionRaw = 0;
+    std::string versionText;
+    std::string detail;
+};
+
 enum class ProcessProxyState : int {
     Stopped = 0,
     Running = 1,
     DriverMissing = 2,
     NeedAdmin = 3,
     GatewayUnavailable = 4,
-    Error = 5
+    Error = 5,
+    WaitingForAdapter = 6,
+    Degraded = 7
 };
 
 struct ProcessProxyStats {
@@ -628,7 +766,26 @@ struct ProcessProxyStats {
     int64_t redirectedUpBytes = 0;
     int64_t redirectedDownBytes = 0;
     int enabledRuleCount = 0;
+
+    // 扩展诊断与可观测性字段（均具备向后兼容安全默认值）
+    bool systemProxyEnabled = false;
+    std::string systemProxyServer;
+    std::string systemProxyPacUrl;
+    bool clashSnifferKnown = false;
+    bool clashSnifferOverrideDestination = false;
+    bool driverInstalled = false;
+    bool driverRunning = false;
+    std::string driverVersion;
+    std::string driverDetail;
+    bool gatewayHealthy = false;
+    bool failOpenActive = false;
+    uint64_t relayFailCount = 0;
+    std::string lastRelayError;
+    bool ipv6RelayActive = false;
+    std::vector<std::string> unhealthyGroupIds;
 };
+
+using ProcessProxyStatus = ProcessProxyStats;
 
 struct WindowPlacementConfig {
     bool valid = false;

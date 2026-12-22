@@ -95,9 +95,11 @@ MainWindow::MainWindow(
       onLiveSpeed_(std::move(onLiveSpeed)) {
     isAdmin_ = IsProcessElevated();
     state_.EnsureValidCustomDates();
+    SetAppDialogsCoordinator(&coordinator_);
 }
 
 MainWindow::~MainWindow() {
+    SetAppDialogsCoordinator(nullptr);
     lifecycle_.Invalidate();
     iconService_.SetReadyCallback({});
     {
@@ -292,6 +294,7 @@ bool MainWindow::CreateAndShow() {
         }
     }
 
+    SetAppDialogsCoordinator(&coordinator_);
     InitViews();
     LayoutAll();
     SwitchNav(state_.activeNav);
@@ -810,13 +813,42 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
             std::wstring cnt = std::to_wstring(liveSummary_.activeConnections);
             RECT cr = { r.right - res_.S(36), r.top, r.right - res_.S(10), r.bottom };
             DrawTextW(hdc, cnt.c_str(), -1, &cr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        } else if (i == 4 && processProxyStats_.state == ProcessProxyState::Running) {
+        } else if (i == 4 && processProxyStats_.state != ProcessProxyState::Stopped) {
             SelectObject(hdc, res_.fontBadge);
-            SetTextColor(hdc, pal.successFg);
             int totalAct = processProxyStats_.activeTcpFlows + processProxyStats_.activeUdpSessions;
-            std::wstring badge = totalAct > 0 ? std::to_wstring(totalAct) : L"ON";
-            RECT cr = { r.right - res_.S(38), r.top, r.right - res_.S(10), r.bottom };
-            DrawTextW(hdc, badge.c_str(), -1, &cr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            COLORREF badgeCol = pal.successFg;
+            std::wstring badge;
+            switch (processProxyStats_.state) {
+                case ProcessProxyState::Running:
+                    if (processProxyStats_.failOpenActive) {
+                        badgeCol = pal.warnFg;
+                        badge = L"OPEN";
+                    } else {
+                        badgeCol = pal.successFg;
+                        badge = totalAct > 0 ? std::to_wstring(totalAct) : L"ON";
+                    }
+                    break;
+                case ProcessProxyState::WaitingForAdapter:
+                    badgeCol = pal.warnFg;
+                    badge = L"WAIT";
+                    break;
+                case ProcessProxyState::Degraded:
+                    badgeCol = pal.warnFg;
+                    badge = totalAct > 0 ? std::to_wstring(totalAct) : L"!";
+                    break;
+                case ProcessProxyState::GatewayUnavailable:
+                case ProcessProxyState::Error:
+                    badgeCol = pal.dangerFg;
+                    badge = L"!";
+                    break;
+                default:
+                    break;
+            }
+            if (!badge.empty()) {
+                SetTextColor(hdc, badgeCol);
+                RECT cr = { r.right - res_.S(44), r.top, r.right - res_.S(10), r.bottom };
+                DrawTextW(hdc, badge.c_str(), -1, &cr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            }
         }
     }
 
@@ -940,9 +972,9 @@ void MainWindow::PaintContextHeader(HDC hdc, Gdiplus::Graphics& g) {
 
     auto drawToolBtn = [&](const RECT& r, VectorIconId icon, bool hov) {
         if (r.right <= r.left) return;
-        DrawRoundRectAA(g, r, res_.Sf(5.0f),
+        DrawRoundRectAA(g, r, res_.Sf(6.0f),
             ToGpColor(hov ? pal.bgHover : pal.bgSurface),
-            ToGpColor(hov ? pal.borderStrong : pal.borderSubtle), 1.0f);
+            ToGpColor(pal.borderStrong), 1.0f);
         float isz = res_.Sf(14.5f);
         DrawVectorIcon(g, icon,
             static_cast<float>(r.left) + (r.right - r.left - isz) * 0.5f,
@@ -1055,7 +1087,7 @@ void MainWindow::OpenRuleBuilderForTarget(const RowActionTarget& target) {
     }
     auto cfg = coordinator_.GetConfig();
     int kernel = cfg.preferredRuleKernel;
-    ShowRuleBuilderDialog(hInst_, hwnd_, rctx, target.preferredDimension, cachedProxyGroups_, kernel);
+    ShowRuleBuilderDialog(hInst_, hwnd_, rctx, target.preferredDimension, cachedProxyGroups_, kernel, coordinator_.IsProcessProxyActive());
     if (kernel != cfg.preferredRuleKernel) {
         cfg.preferredRuleKernel = kernel;
         coordinator_.UpdateConfig(cfg);
@@ -1145,8 +1177,11 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
         return Utf8ToWide(g.name);
     };
 
+    std::string resolvedProcPathUtf8;
     if (!target.process.empty() && ProxyRuleGenerator::IsUsableValue(target.process) &&
         target.process.rfind("[Hotspot] ", 0) != 0 && target.process.rfind("[LAN] ", 0) != 0) {
+        std::wstring resolvedPathW = ProcessPathService::ResolveProcessPath(target.process);
+        if (!resolvedPathW.empty()) resolvedProcPathUtf8 = WideToUtf8(resolvedPathW);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         HMENU ppSub = CreatePopupMenu();
         if (ppSub) {
@@ -1155,7 +1190,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
             ppGroups = cfg.processProxy.groups;
             for (size_t gi = 0; gi < ppGroups.size() && gi < 200; ++gi) {
                 const auto& g = ppGroups[gi];
-                bool inGrp = coordinator_.IsProcessInProxyWhitelistGroup(target.process, g.id);
+                bool inGrp = coordinator_.IsProcessInProxyWhitelistGroup(target.process, g.id, resolvedProcPathUtf8);
                 std::wstring lbl = groupDisplayNameW(g);
                 if (inGrp) lbl += L"  (" + Localization::TW("Ctx.InGroupTag") + L")";
                 AppendMenuW(ppSub, MF_STRING | (inGrp ? MF_CHECKED : 0),
@@ -1257,7 +1292,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
         case kCmdCopyDirect: {
             auto cfg = coordinator_.GetConfig();
             auto k = static_cast<ProxyKernelType>(std::clamp(cfg.preferredRuleKernel, 0, 3));
-            std::string rule = ProxyRuleGenerator::Generate(k, inferKind, inferVal, "DIRECT");
+            std::string rule = ProxyRuleGenerator::Generate(k, inferKind, inferVal, "DIRECT", coordinator_.IsProcessProxyActive());
             CopyTextToClipboard(hwnd_, Utf8ToWide(rule));
             ShowToast(Localization::TW("Ctx.RuleCopied"), false);
             break;
@@ -1265,7 +1300,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
         case kCmdCopyReject: {
             auto cfg = coordinator_.GetConfig();
             auto k = static_cast<ProxyKernelType>(std::clamp(cfg.preferredRuleKernel, 0, 3));
-            std::string rule = ProxyRuleGenerator::Generate(k, inferKind, inferVal, "REJECT");
+            std::string rule = ProxyRuleGenerator::Generate(k, inferKind, inferVal, "REJECT", coordinator_.IsProcessProxyActive());
             CopyTextToClipboard(hwnd_, Utf8ToWide(rule));
             ShowToast(Localization::TW("Ctx.RuleCopied"), false);
             break;
@@ -1303,11 +1338,14 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
             while (std::find(occPorts.begin(), occPorts.end(), sugPort) != occPorts.end() && sugPort < 8200) {
                 ++sugPort;
             }
-            if (ShowProcessProxyGroupDialog(hInst_, hwnd_, initG, outG, sugPort, occPorts)) {
+            ClashCoreInfo coreInfo = coordinator_.GetClashCoreInfo();
+            if (ShowProcessProxyGroupDialog(hInst_, hwnd_, initG, outG, sugPort, occPorts, cachedProxyGroups_, {}, coreInfo.listeners)) {
                 std::string newId = coordinator_.CreateProcessProxyGroup(outG.name, outG.note, outG.enabled, outG.socksPort);
                 if (!newId.empty()) {
-                    std::wstring resolvedPath = ProcessPathService::ResolveProcessPath(target.process);
-                    coordinator_.AddProcessToProxyWhitelist(target.process, WideToUtf8(resolvedPath), newId);
+                    std::string fullPathUtf8 = !resolvedProcPathUtf8.empty()
+                        ? resolvedProcPathUtf8
+                        : WideToUtf8(ProcessPathService::ResolveProcessPath(target.process));
+                    coordinator_.AddProcessToProxyWhitelist(target.process, fullPathUtf8, newId);
                     if (processProxyView_) {
                         processProxyView_->LoadFromConfig();
                         processProxyView_->SelectGroup(newId);
@@ -1346,12 +1384,14 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
             if (cmd >= kCmdAddProcessProxyGroupBase &&
                 cmd < kCmdAddProcessProxyGroupBase + static_cast<UINT>(ppGroups.size())) {
                 const auto& chosen = ppGroups[cmd - kCmdAddProcessProxyGroupBase];
-                if (coordinator_.IsProcessInProxyWhitelistGroup(target.process, chosen.id)) {
+                if (coordinator_.IsProcessInProxyWhitelistGroup(target.process, chosen.id, resolvedProcPathUtf8)) {
                     if (processProxyView_) processProxyView_->SelectGroup(chosen.id);
                     SwitchNav(4);
                 } else {
-                    std::wstring resolvedPath = ProcessPathService::ResolveProcessPath(target.process);
-                    if (coordinator_.AddProcessToProxyWhitelist(target.process, WideToUtf8(resolvedPath), chosen.id)) {
+                    std::string fullPathUtf8 = !resolvedProcPathUtf8.empty()
+                        ? resolvedProcPathUtf8
+                        : WideToUtf8(ProcessPathService::ResolveProcessPath(target.process));
+                    if (coordinator_.AddProcessToProxyWhitelist(target.process, fullPathUtf8, chosen.id)) {
                         if (processProxyView_) {
                             processProxyView_->LoadFromConfig();
                             processProxyView_->SelectGroup(chosen.id);
@@ -1736,6 +1776,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
         }
 
+        case WM_CTLCOLORSTATIC:
         case WM_CTLCOLOREDIT: {
             HDC hdc = reinterpret_cast<HDC>(wParam);
             HWND ctl = reinterpret_cast<HWND>(lParam);
@@ -1796,6 +1837,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_DESTROY: {
+            SetAppDialogsCoordinator(nullptr);
             KillTimer(hwnd_, kTimerLiveId);
             KillTimer(hwnd_, kTimerDbId);
             KillTimer(hwnd_, kTimerToastId);

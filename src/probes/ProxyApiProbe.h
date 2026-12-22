@@ -18,9 +18,10 @@ namespace tl {
 class ProxyApiProbe {
 public:
     using SnapshotCallback = std::function<void(ProbeSnapshot)>;
-    // 进程透明代理归属还原回调：给定 TrafficLens 本地出站端口，还原原始业务进程名与路径
-    using SourcePortAttributionResolver = std::function<bool(uint16_t srcPort, std::string& outProcess, std::string& outProcessPath)>;
+    // 进程透明代理归属还原回调：给定协议类型与 TrafficLens 本地出站端口，还原原始业务进程名与路径
+    using SourcePortAttributionResolver = std::function<bool(bool isUdp, uint16_t srcPort, std::string& outProcess, std::string& outProcessPath)>;
     using RuntimeInfoCallback = std::function<void(const ProxyRuntimeInfo&)>;
+    using ClashCoreInfoCallback = std::function<void(const ClashCoreInfo&)>;
 
     ProxyApiProbe(
         std::function<AppConfig()> configProvider,
@@ -31,6 +32,7 @@ public:
 
     void SetAttributionResolver(SourcePortAttributionResolver resolver);
     void SetRuntimeInfoCallback(RuntimeInfoCallback cb);
+    void SetClashCoreInfoCallback(ClashCoreInfoCallback cb);
 
     void Start();
     void Stop();
@@ -40,9 +42,11 @@ public:
     std::string StatusText() const;
     ProbeHealth Health() const;
     ProxyRuntimeInfo RuntimeInfo() const;
+    ClashCoreInfo CoreInfo() const;
 
     static std::pair<bool, std::string> TestConnection(const AppConfig& config);
     static ProxyRuntimeInfo FetchRuntimeInfo(const AppConfig& config);
+    static ClashCoreInfo FetchClashCoreInfo(const AppConfig& config);
     static std::vector<std::string> DiscoverPipeNames();
     static std::string DiscoverPipeName(const std::string& preferredPipe = {});
 
@@ -71,10 +75,13 @@ private:
     std::string statusText_;
     ProbeHealth health_;
     ProxyRuntimeInfo runtimeInfo_;
+    ClashCoreInfo coreInfo_;
+    bool hasPublishedCoreInfo_ = false;
 
     mutable std::mutex hookMutex_;
     SourcePortAttributionResolver attributionResolver_;
     RuntimeInfoCallback runtimeInfoCallback_;
+    ClashCoreInfoCallback clashCoreInfoCallback_;
 
     std::string activePipeName_;
     std::string kernelVersion_;
@@ -84,7 +91,7 @@ private:
     std::chrono::steady_clock::time_point lastPollTime_;
 
     void SetHealth(ProbeHealth h);
-    void UpdateRuntimeInfo(const ProxyRuntimeInfo& info);
+    void UpdateCoreInfo(const ClashCoreInfo& info, bool forceNotify = false);
     void RefreshRuntimeInfoIfStale(const AppConfig& cfg, bool force);
     void PollLoop();
     void ResetState(ProbeHealthState state, const std::string& statusKey, const std::string& detail = {});

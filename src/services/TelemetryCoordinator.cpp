@@ -4,6 +4,8 @@
 #include "ProcessPathService.h"
 #include "../core/Logger.h"
 #include "../probes/WatchRuleMatcher.h"
+#include <tlhelp32.h>
+#include <winhttp.h>
 #include <algorithm>
 #include <sstream>
 
@@ -15,6 +17,159 @@ std::optional<int64_t> BucketOptToEpochLocal(const std::optional<std::string>& b
     if (!b.has_value() || b->empty()) return std::nullopt;
     int64_t ep = EpochFromLocalHourBucket(*b);
     return ep > 0 ? std::optional<int64_t>(ep) : std::nullopt;
+}
+
+std::string NormalizeWinPathLower(std::string_view raw) {
+    std::string out = ToLowerAscii(TrimAscii(raw));
+    for (char& c : out) {
+        if (c == '/') c = '\\';
+    }
+    if (out.rfind("\\\\?\\", 0) == 0) {
+        out.erase(0, 4);
+    }
+    return out;
+}
+
+std::string NormalizeDirPrefixLower(std::string_view raw) {
+    std::string out = NormalizeWinPathLower(raw);
+    while (!out.empty() && (out.back() == '*' || out.back() == '\\')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+bool WildcardMatchLower(std::string_view pattern, std::string_view text) {
+    size_t p = 0, t = 0, starIdx = std::string_view::npos, matchIdx = 0;
+    while (t < text.size()) {
+        if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == text[t])) {
+            ++p;
+            ++t;
+        } else if (p < pattern.size() && pattern[p] == '*') {
+            starIdx = p++;
+            matchIdx = t;
+        } else if (starIdx != std::string_view::npos) {
+            p = starIdx + 1;
+            t = ++matchIdx;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == '*') ++p;
+    return p == pattern.size();
+}
+
+std::string QueryRegStringValue(HKEY hKey, const wchar_t* valueName) {
+    DWORD type = 0;
+    DWORD bytes = 0;
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS || bytes == 0) {
+        return {};
+    }
+    if (type != REG_SZ && type != REG_EXPAND_SZ) return {};
+    std::vector<wchar_t> buf((bytes / sizeof(wchar_t)) + 2, L'\0');
+    DWORD outBytes = bytes;
+    if (RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buf.data()), &outBytes) != ERROR_SUCCESS) {
+        return {};
+    }
+    return TrimAscii(WideToUtf8(buf.data()));
+}
+
+struct NtUnicodeString {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+};
+
+struct NtSystemProcessIdInformation {
+    PVOID ProcessId;
+    NtUnicodeString ImageName;
+};
+
+using FnNtQuerySysInfo = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
+constexpr ULONG kSysProcessIdInformation = 88;
+
+std::vector<std::pair<std::wstring, std::wstring>> SnapshotDosDeviceMap() {
+    std::vector<std::pair<std::wstring, std::wstring>> map;
+    wchar_t drv[3] = { L'A', L':', L'\0' };
+    wchar_t target[512]{};
+    for (wchar_t c = L'A'; c <= L'Z'; ++c) {
+        drv[0] = c;
+        if (QueryDosDeviceW(drv, target, 512) > 0) {
+            map.emplace_back(std::wstring(target), std::wstring(drv));
+        }
+    }
+    return map;
+}
+
+std::wstring QueryPidDosPathFast(
+    DWORD pid,
+    FnNtQuerySysInfo fnNt,
+    const std::vector<std::pair<std::wstring, std::wstring>>& dosMap) {
+    if (pid <= 4) return {};
+    if (fnNt) {
+        wchar_t buf[1024]{};
+        NtSystemProcessIdInformation info{};
+        info.ProcessId = reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(pid));
+        info.ImageName.Length = 0;
+        info.ImageName.MaximumLength = sizeof(buf);
+        info.ImageName.Buffer = buf;
+        ULONG retLen = 0;
+        if (fnNt(kSysProcessIdInformation, &info, sizeof(info), &retLen) == 0 && info.ImageName.Length > 0) {
+            std::wstring ntPath(buf, info.ImageName.Length / sizeof(wchar_t));
+            for (const auto& [dev, drv] : dosMap) {
+                if (ntPath.size() > dev.size() &&
+                    _wcsnicmp(ntPath.c_str(), dev.c_str(), dev.size()) == 0 &&
+                    ntPath[dev.size()] == L'\\') {
+                    return drv + ntPath.substr(dev.size());
+                }
+            }
+        }
+    }
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hProc) {
+        wchar_t pathBuf[MAX_PATH * 2]{};
+        DWORD sz = MAX_PATH * 2;
+        std::wstring found;
+        if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &sz) && sz > 0) {
+            found.assign(pathBuf, sz);
+        }
+        CloseHandle(hProc);
+        if (!found.empty()) return found;
+    }
+    return {};
+}
+
+bool RuleMatchesTargetProcess(
+    const ProcessProxyRule& r,
+    const std::string& procKey,
+    const std::string& procNameLower,
+    const std::string& procStemLower,
+    const std::string& normFullPathLower) {
+    if (r.action == ProcessProxyRuleAction::Direct) return false;
+    std::string targetTrim = TrimAscii(r.target);
+    if (targetTrim.empty()) return false;
+
+    if (r.matchMode == ProcessProxyMatchMode::ProcessName) {
+        std::string patLower = ToLowerAscii(targetTrim);
+        if (patLower.find('*') != std::string::npos || patLower.find('?') != std::string::npos) {
+            return WildcardMatchLower(patLower, procNameLower);
+        }
+        return ProcessPathService::NormalizeProcessKey(targetTrim) == procKey ||
+               patLower == procNameLower ||
+               patLower == procStemLower;
+    }
+
+    if (r.matchMode == ProcessProxyMatchMode::FullPath) {
+        if (normFullPathLower.empty()) return false;
+        return NormalizeWinPathLower(targetTrim) == normFullPathLower;
+    }
+
+    // Directory 前缀匹配（目录边界严格校验，避免 C:\App 误命中 C:\App2）
+    if (normFullPathLower.empty()) return false;
+    std::string dirPrefix = NormalizeDirPrefixLower(targetTrim);
+    if (dirPrefix.empty()) return false;
+    return normFullPathLower.size() > dirPrefix.size() &&
+           normFullPathLower.compare(0, dirPrefix.size(), dirPrefix) == 0 &&
+           normFullPathLower[dirPrefix.size()] == '\\';
 }
 
 } // namespace
@@ -31,15 +186,51 @@ TelemetryCoordinator::TelemetryCoordinator(ConfigStore& configStore, TrafficData
       etwProbe_(deduplicator_, [this](ProbeSnapshot s) { OnSnapshotAvailable(std::move(s)); }),
       processProxy_(deduplicator_) {
     ApplyDeduplicatorConfig(config_);
-    proxyProbe_.SetAttributionResolver([this](uint16_t srcPort, std::string& outProc, std::string& outPath) {
-        return processProxy_.ResolveRelaySourcePort(srcPort, outProc, outPath);
+    BindEngineCallbacks();
+}
+
+void TelemetryCoordinator::BindEngineCallbacks() {
+    proxyProbe_.SetAttributionResolver([this](bool isUdp, uint16_t srcPort, std::string& outProc, std::string& outPath) {
+        if (stopRequested_.load(std::memory_order_acquire)) return false;
+        return processProxy_.ResolveRelaySourcePort(isUdp, srcPort, outProc, outPath);
     });
-    proxyProbe_.SetRuntimeInfoCallback([this](const ProxyRuntimeInfo& info) {
-        processProxy_.UpdateProxyRuntimeInfo(info);
+    proxyProbe_.SetClashCoreInfoCallback([this](const ClashCoreInfo& info) {
+        if (stopRequested_.load(std::memory_order_acquire)) return;
+        processProxy_.UpdateClashCoreInfo(info);
     });
-    deduplicator_.SetRedirectedPortPredicate([this](bool isUdp, uint16_t localPort) {
-        return processProxy_.IsRedirectedLocalPort(isUdp, localPort);
+    deduplicator_.SetRedirectedPortPredicate([this](bool isUdp, bool isIpv6, uint16_t localPort) {
+        if (stopRequested_.load(std::memory_order_acquire)) return false;
+        return processProxy_.IsRedirectedLocalPort(isUdp, isIpv6, localPort);
     });
+    etwProbe_.SetProcessLifecycleCallbacks(
+        [this](uint32_t pid, uint32_t parentPid, uint64_t createTime, const std::string& imagePath) {
+            if (stopRequested_.load(std::memory_order_acquire)) return;
+            processProxy_.OnProcessCreated(pid, parentPid, createTime, imagePath);
+        },
+        [this](uint32_t pid, uint64_t createTime) {
+            if (stopRequested_.load(std::memory_order_acquire)) return;
+            processProxy_.OnProcessExited(pid, createTime);
+        });
+    etwProbe_.SetDnsResolutionCallback(
+        [this](uint32_t pid, const std::string& domain, const std::array<uint8_t, 16>& ipBytes, bool isIpv6) {
+            if (stopRequested_.load(std::memory_order_acquire)) return;
+            processProxy_.RecordDnsResolution(pid, domain, ipBytes, isIpv6);
+        });
+    etwProbe_.SetSocketCloseCallback(
+        [this](bool isUdp, bool isIpv6, uint16_t localPort) {
+            if (stopRequested_.load(std::memory_order_acquire)) return;
+            processProxy_.OnSocketClosed(isUdp, isIpv6, localPort);
+        });
+}
+
+void TelemetryCoordinator::UnbindEngineCallbacks() {
+    proxyProbe_.SetAttributionResolver({});
+    proxyProbe_.SetRuntimeInfoCallback({});
+    proxyProbe_.SetClashCoreInfoCallback({});
+    deduplicator_.SetRedirectedPortPredicate({});
+    etwProbe_.SetProcessLifecycleCallbacks({}, {});
+    etwProbe_.SetDnsResolutionCallback({});
+    etwProbe_.SetSocketCloseCallback({});
 }
 
 TelemetryCoordinator::~TelemetryCoordinator() {
@@ -78,15 +269,16 @@ void TelemetryCoordinator::ApplyDeduplicatorConfig(const AppConfig& cfg) {
 }
 
 void TelemetryCoordinator::Start() {
-    stopRequested_.store(false);
+    stopRequested_.store(false, std::memory_order_release);
+    BindEngineCallbacks();
     LanDeviceService::Start();
     ApplyProbeMode();
     {
         AppConfig cfg = GetConfig();
         deduplicator_.SetSelfRelayPid(cfg.processProxy.enabled ? static_cast<uint32_t>(GetCurrentProcessId()) : 0);
         if (cfg.processProxy.enabled) {
-            ProxyRuntimeInfo rt = ProxyApiProbe::FetchRuntimeInfo(cfg);
-            if (rt.valid) processProxy_.UpdateProxyRuntimeInfo(rt);
+            ClashCoreInfo core = ProxyApiProbe::FetchClashCoreInfo(cfg);
+            processProxy_.UpdateClashCoreInfo(core);
             processProxy_.ApplyConfig(cfg.processProxy, cfg.dualExcludeProcesses.empty()
                 ? AppConfig::DefaultDualExcludeProcesses() : cfg.dualExcludeProcesses);
         }
@@ -100,7 +292,8 @@ void TelemetryCoordinator::Start() {
 }
 
 void TelemetryCoordinator::Stop() {
-    stopRequested_.store(true);
+    stopRequested_.store(true, std::memory_order_release);
+    UnbindEngineCallbacks();
     flushSleepCv_.notify_all();
     synthSleepCv_.notify_all();
     processProxy_.Stop();
@@ -153,9 +346,9 @@ void TelemetryCoordinator::UpdateConfig(const AppConfig& rawUpdated) {
     // 同步应用进程透明代理引擎配置（规则变更热生效，网关或开关变更平滑启停）
     deduplicator_.SetSelfRelayPid(updated.processProxy.enabled ? static_cast<uint32_t>(GetCurrentProcessId()) : 0);
     if (updated.processProxy.enabled && !prev.processProxy.enabled) {
-        ProxyRuntimeInfo rt = proxyProbe_.RuntimeInfo();
-        if (!rt.valid) rt = ProxyApiProbe::FetchRuntimeInfo(updated);
-        if (rt.valid) processProxy_.UpdateProxyRuntimeInfo(rt);
+        ClashCoreInfo core = proxyProbe_.CoreInfo();
+        if (!core.apiConnected) core = ProxyApiProbe::FetchClashCoreInfo(updated);
+        processProxy_.UpdateClashCoreInfo(core);
     }
     processProxy_.ApplyConfig(updated.processProxy, updated.dualExcludeProcesses.empty()
         ? AppConfig::DefaultDualExcludeProcesses() : updated.dualExcludeProcesses);
@@ -419,7 +612,11 @@ void TelemetryCoordinator::OnPowerEvent(bool resuming) {
         }
         ApplyProbeMode(true, true);
         AppConfig cfg = GetConfig();
+        deduplicator_.SetSelfRelayPid(cfg.processProxy.enabled ? static_cast<uint32_t>(GetCurrentProcessId()) : 0);
         if (cfg.processProxy.enabled) {
+            // 休眠唤醒后先刷新 Clash 核心配置并平滑重建引擎（网卡尚未就绪时由引擎自动转入 WaitingForAdapter 指数退避自愈）
+            ClashCoreInfo core = ProxyApiProbe::FetchClashCoreInfo(cfg);
+            processProxy_.UpdateClashCoreInfo(core);
             processProxy_.Stop();
             processProxy_.ApplyConfig(cfg.processProxy, cfg.dualExcludeProcesses.empty()
                 ? AppConfig::DefaultDualExcludeProcesses() : cfg.dualExcludeProcesses);
@@ -993,6 +1190,11 @@ std::string TelemetryCoordinator::BuildDiagnosticsSummary() const {
     AppConfig cfg = GetConfig();
     LiveSummary live = GetLiveSummary("ALL");
     DbStats db = database_.GetDbStats();
+    ProcessProxyStats pp = GetProcessProxyStats();
+    WindowsSystemProxyInfo sp = CheckWindowsSystemProxy();
+    ClashCoreInfo core = GetClashCoreInfo();
+    ProcessProxyTelemetrySnapshot tele = GetProcessProxyTelemetry();
+
     std::ostringstream ss;
     ss << "ProbeMode: " << static_cast<int>(cfg.probeMode)
        << " | Admin: " << (EtwNetworkProbe::IsAdministrator() ? "Yes" : "No")
@@ -1001,6 +1203,14 @@ std::string TelemetryCoordinator::BuildDiagnosticsSummary() const {
        << " | Core: " << (live.proxyHealth.kernelVersion.empty() ? "N/A" : live.proxyHealth.kernelVersion)
        << " | WebSocket: " << (live.proxyHealth.usingWebSocket ? "Active" : "Polling")
        << " | DetectedProxyPID: " << deduplicator_.ActiveProxyPid() << "\r\n";
+    ss << "ProxyCore: ApiConnected=" << (core.apiConnected ? "Yes" : "No")
+       << " | Bind=" << (core.bindAddress.empty() ? "N/A" : core.bindAddress)
+       << " | EffectiveSocksPort=" << core.EffectiveSocksPort()
+       << " | Listeners=" << core.listeners.size()
+       << " | TUN=" << (pp.clashTunEnabled ? "On" : "Off")
+       << " | Sniffer=" << (!pp.clashSnifferKnown ? "Unknown" : (pp.clashSnifferEnabled ? "On" : "Off"))
+       << " | OverrideDest=" << (!pp.clashSnifferKnown ? "Unknown" : (pp.clashSnifferOverrideDestination ? "On" : "Off"))
+       << " | LocalSniff=" << (cfg.processProxy.enableLocalSniff ? "On" : "Off") << "\r\n";
     ss << "EtwProbe: " << live.etwStatus
        << " | DroppedEvents: " << live.etwHealth.droppedEvents
        << " | DedupExcludedBytes: " << FormatBytes(live.totalExcludedEtwBytes) << "\r\n";
@@ -1011,21 +1221,119 @@ std::string TelemetryCoordinator::BuildDiagnosticsSummary() const {
        << " | DailyRows: " << db.dailyRowCount
        << " | LastFlushMs: " << live.lastFlushDurationMs
        << " | FlushFailures: " << live.flushFailureCount << "\r\n";
-    ProcessProxyStats pp = processProxy_.GetStats();
+    ss << "WinSystemProxy: Enabled=" << (sp.enabled ? "Yes" : "No")
+       << " | Server=" << (sp.server.empty() ? "None" : sp.server)
+       << " | PAC=" << (sp.pacUrl.empty() ? "None" : sp.pacUrl)
+       << " | WinHTTP=" << (sp.winHttpEnabled ? sp.winHttpServer : "Direct") << "\r\n";
     ss << "ProcessProxy: State=" << static_cast<int>(pp.state)
-       << " | Driver=" << (pp.driverPresent ? "Present" : "Missing")
-       << " | Gateway=" << pp.activeSocksHost << ":" << pp.activeSocksPort
+       << " | DriverInstalled=" << (pp.driverInstalled ? "Yes" : "No")
+       << " | DriverRunning=" << (pp.driverRunning ? "Yes" : "No")
+       << " | DriverVer=" << (pp.driverVersion.empty() ? "N/A" : pp.driverVersion)
+       << (pp.driverDetail.empty() ? "" : (" (" + pp.driverDetail + ")")) << "\r\n";
+    ss << "ProcessProxyGateway: " << pp.activeSocksHost << ":" << pp.activeSocksPort
        << (pp.gatewayAutoDetected ? " (Auto)" : " (Manual)")
-       << " | ClashTUN=" << (pp.clashTunEnabled ? "On" : "Off")
+       << " | Healthy=" << (pp.gatewayHealthy ? "Yes" : "No")
+       << " | FailPolicy=" << (cfg.processProxy.failPolicy == ProcessProxyFailPolicy::FailOpen ? "FailOpen" : "FailClosed")
+       << " | FailOpenActive=" << (pp.failOpenActive ? "Yes" : "No")
+       << " | IPv6Relay=" << (pp.ipv6RelayActive ? "On" : "Off")
        << " | ActiveTCP=" << pp.activeTcpFlows
        << " | ActiveUDP=" << pp.activeUdpSessions
        << " | TotalTCP=" << pp.totalRedirectedTcp
-       << " | TotalUDP=" << pp.totalRedirectedUdp << "\r\n";
+       << " | TotalUDP=" << pp.totalRedirectedUdp
+       << " | RelayFails=" << pp.relayFailCount;
+    if (!pp.lastRelayError.empty()) {
+        ss << " | LastError=" << pp.lastRelayError;
+    }
+    if (!pp.unhealthyGroupIds.empty()) {
+        ss << " | UnhealthyGroups=" << pp.unhealthyGroupIds.size();
+    }
+    ss << "\r\n";
+
+    if (!tele.byRuleId.empty()) {
+        int shown = 0;
+        for (const auto& r : cfg.processProxy.rules) {
+            auto it = tele.byRuleId.find(r.id);
+            if (it == tele.byRuleId.end()) continue;
+            const auto& rt = it->second;
+            if (rt.hitCount == 0 && rt.activeFlows == 0 && rt.failCount == 0) continue;
+            if (shown == 0) ss << "ProcessProxyRuleHits:\r\n";
+            ss << "  - [" << (r.action == ProcessProxyRuleAction::Direct ? "DIRECT" : "PROXY") << "] "
+               << r.target << " | Hits=" << rt.hitCount
+               << " | Active=" << rt.activeFlows
+               << " | Fails=" << rt.failCount;
+            if (!rt.lastProcess.empty()) ss << " | LastProc=" << rt.lastProcess;
+            if (!rt.lastError.empty()) ss << " | LastErr=" << rt.lastError;
+            ss << "\r\n";
+            if (++shown >= 16) break;
+        }
+    }
     return ss.str();
 }
 
+WindowsSystemProxyInfo TelemetryCoordinator::CheckWindowsSystemProxy() {
+    WindowsSystemProxyInfo info;
+    bool regProxyEnable = false;
+
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+            0,
+            KEY_QUERY_VALUE,
+            &hKey) == ERROR_SUCCESS) {
+        DWORD dwEnable = 0;
+        DWORD dwSize = sizeof(dwEnable);
+        DWORD dwType = 0;
+        if (RegQueryValueExW(hKey, L"ProxyEnable", nullptr, &dwType, reinterpret_cast<LPBYTE>(&dwEnable), &dwSize) == ERROR_SUCCESS &&
+            dwType == REG_DWORD) {
+            regProxyEnable = (dwEnable != 0);
+        }
+        info.server = QueryRegStringValue(hKey, L"ProxyServer");
+        info.pacUrl = QueryRegStringValue(hKey, L"AutoConfigURL");
+        info.bypassList = QueryRegStringValue(hKey, L"ProxyOverride");
+        RegCloseKey(hKey);
+    }
+
+    WINHTTP_PROXY_INFO whInfo{};
+    if (WinHttpGetDefaultProxyConfiguration(&whInfo)) {
+        if (whInfo.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY &&
+            whInfo.lpszProxy != nullptr && whInfo.lpszProxy[0] != L'\0') {
+            info.winHttpEnabled = true;
+            info.winHttpServer = TrimAscii(WideToUtf8(whInfo.lpszProxy));
+        }
+        if (whInfo.lpszProxy) GlobalFree(whInfo.lpszProxy);
+        if (whInfo.lpszProxyBypass) GlobalFree(whInfo.lpszProxyBypass);
+    }
+
+    info.enabled = (regProxyEnable && !info.server.empty()) || !info.pacUrl.empty() || info.winHttpEnabled;
+    return info;
+}
+
+WindowsSystemProxyInfo TelemetryCoordinator::GetCachedWindowsSystemProxy() const {
+    auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(sysProxyCacheMutex_);
+        if (lastSysProxyCheck_.time_since_epoch().count() != 0 &&
+            (now - lastSysProxyCheck_) < std::chrono::seconds(2)) {
+            return cachedSysProxy_;
+        }
+    }
+    WindowsSystemProxyInfo fresh = CheckWindowsSystemProxy();
+    {
+        std::lock_guard<std::mutex> lock(sysProxyCacheMutex_);
+        cachedSysProxy_ = fresh;
+        lastSysProxyCheck_ = now;
+    }
+    return fresh;
+}
+
 ProcessProxyStats TelemetryCoordinator::GetProcessProxyStats() const {
-    return processProxy_.GetStats();
+    ProcessProxyStats s = processProxy_.GetStats();
+    WindowsSystemProxyInfo sp = GetCachedWindowsSystemProxy();
+    s.systemProxyEnabled = sp.enabled;
+    s.systemProxyServer = !sp.server.empty() ? sp.server : sp.winHttpServer;
+    s.systemProxyPacUrl = sp.pacUrl;
+    return s;
 }
 
 ProxyRuntimeInfo TelemetryCoordinator::GetProxyRuntimeInfo() const {
@@ -1033,44 +1341,182 @@ ProxyRuntimeInfo TelemetryCoordinator::GetProxyRuntimeInfo() const {
 }
 
 ProxyRuntimeInfo TelemetryCoordinator::RefreshProxyRuntimeInfoNow() {
-    ProxyRuntimeInfo info = ProxyApiProbe::FetchRuntimeInfo(GetConfig());
-    if (info.valid) {
-        processProxy_.UpdateProxyRuntimeInfo(info);
-    }
+    return RefreshClashCoreInfoNow().ToRuntimeInfo();
+}
+
+ProcessProxyTelemetrySnapshot TelemetryCoordinator::GetProcessProxyTelemetry() const {
+    return processProxy_.GetRuleTelemetrySnapshot();
+}
+
+ClashCoreInfo TelemetryCoordinator::GetClashCoreInfo() const {
+    return proxyProbe_.CoreInfo();
+}
+
+ClashCoreInfo TelemetryCoordinator::RefreshClashCoreInfoNow() {
+    ClashCoreInfo info = ProxyApiProbe::FetchClashCoreInfo(GetConfig());
+    processProxy_.UpdateClashCoreInfo(info);
     return info;
 }
 
-bool TelemetryCoordinator::IsProcessInProxyWhitelistGroup(const std::string& processName, const std::string& groupId) const {
+ProcessProxyPortProbeResult TelemetryCoordinator::ProbeProcessProxyPort(
+    const std::string& host,
+    int port,
+    const std::string& user,
+    const std::string& pass,
+    int timeoutMs) const {
+    return ProcessProxyEngine::ProbeGatewayPort(host, port, user, pass, timeoutMs);
+}
+
+std::pair<bool, std::string> TelemetryCoordinator::AttemptStartNdisRdService() {
+    std::string detail;
+    bool ok = ProcessProxyEngine::AttemptStartDriverService(detail);
+    return { ok, detail };
+}
+
+std::vector<RunningProcessEntry> TelemetryCoordinator::ListRunningProcesses() const {
+    std::vector<RunningProcessEntry> out;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return out;
+
+    const DWORD selfPid = GetCurrentProcessId();
+    auto fnNt = reinterpret_cast<FnNtQuerySysInfo>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
+    auto dosMap = fnNt ? SnapshotDosDeviceMap() : std::vector<std::pair<std::wstring, std::wstring>>{};
+
+    // 按 (进程名规范键, 规范完整路径) 合并重复实例，优先保留含完整路径的条目
+    std::unordered_map<std::string, size_t> byExactPath;
+    std::unordered_map<std::string, size_t> byProcNameFallback;
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID <= 4 || pe.th32ProcessID == selfPid) continue;
+            std::string name = TrimAscii(WideToUtf8(pe.szExeFile));
+            if (name.empty()) continue;
+
+            std::wstring wPath = QueryPidDosPathFast(pe.th32ProcessID, fnNt, dosMap);
+            if (wPath.empty()) {
+                wPath = ProcessPathService::ResolveProcessPath(name);
+            }
+            std::string fullPath = TrimAscii(WideToUtf8(wPath));
+            std::string procKey = ProcessPathService::NormalizeProcessKey(name);
+
+            if (!fullPath.empty()) {
+                std::string pathKey = NormalizeWinPathLower(fullPath);
+                if (byExactPath.count(pathKey) > 0) continue;
+
+                std::string dir;
+                size_t slash = fullPath.find_last_of("\\/");
+                if (slash != std::string::npos) dir = fullPath.substr(0, slash);
+
+                auto fbIt = byProcNameFallback.find(procKey);
+                if (fbIt != byProcNameFallback.end() && out[fbIt->second].fullPath.empty()) {
+                    out[fbIt->second].pid = pe.th32ProcessID;
+                    out[fbIt->second].fullPath = fullPath;
+                    out[fbIt->second].directory = dir;
+                    byExactPath[pathKey] = fbIt->second;
+                } else {
+                    RunningProcessEntry entry;
+                    entry.pid = pe.th32ProcessID;
+                    entry.name = std::move(name);
+                    entry.fullPath = std::move(fullPath);
+                    entry.directory = std::move(dir);
+                    size_t idx = out.size();
+                    out.push_back(std::move(entry));
+                    byExactPath[pathKey] = idx;
+                    if (byProcNameFallback.find(procKey) == byProcNameFallback.end()) {
+                        byProcNameFallback[procKey] = idx;
+                    }
+                }
+            } else {
+                if (byProcNameFallback.count(procKey) > 0) continue;
+                RunningProcessEntry entry;
+                entry.pid = pe.th32ProcessID;
+                entry.name = std::move(name);
+                size_t idx = out.size();
+                out.push_back(std::move(entry));
+                byProcNameFallback[procKey] = idx;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+
+    std::sort(out.begin(), out.end(), [](const RunningProcessEntry& a, const RunningProcessEntry& b) {
+        int c = _stricmp(a.name.c_str(), b.name.c_str());
+        if (c != 0) return c < 0;
+        return _stricmp(a.fullPath.c_str(), b.fullPath.c_str()) < 0;
+    });
+    return out;
+}
+
+bool TelemetryCoordinator::IsProcessProxyActive() const {
+    AppConfig cfg = GetConfig();
+    if (!cfg.processProxy.enabled) return false;
+    ProcessProxyState st = processProxy_.GetStats().state;
+    return processProxy_.IsRunning() ||
+           st == ProcessProxyState::Running ||
+           st == ProcessProxyState::Degraded ||
+           st == ProcessProxyState::WaitingForAdapter;
+}
+
+bool TelemetryCoordinator::IsProcessInProxyWhitelistGroup(
+    const std::string& processName,
+    const std::string& groupId,
+    const std::string& fullPath) const {
     std::string key = ProcessPathService::NormalizeProcessKey(processName);
     if (key.empty()) return false;
+
+    std::string procLow = ToLowerAscii(TrimAscii(processName));
+    std::string procStem = procLow;
+    if (procStem.size() > 4 && procStem.compare(procStem.size() - 4, 4, ".exe") == 0) {
+        procStem.resize(procStem.size() - 4);
+    }
+
+    std::string resolvedPath = TrimAscii(fullPath);
+    if (resolvedPath.empty()) {
+        std::wstring wp = ProcessPathService::ResolveProcessPath(processName);
+        if (!wp.empty()) resolvedPath = WideToUtf8(wp);
+    }
+    std::string normPath = NormalizeWinPathLower(resolvedPath);
+
     AppConfig cfg = GetConfig();
     cfg.processProxy.EnsureValidGroups();
     std::string gid = TrimAscii(groupId);
     if (gid.empty() && !cfg.processProxy.groups.empty()) gid = cfg.processProxy.groups.front().id;
+
     for (const auto& r : cfg.processProxy.rules) {
         if (r.groupId != gid) continue;
-        if (r.matchMode == ProcessProxyMatchMode::ProcessName) {
-            if (ProcessPathService::NormalizeProcessKey(r.target) == key) return true;
-        } else if (r.matchMode == ProcessProxyMatchMode::FullPath) {
-            size_t slash = r.target.find_last_of("\\/");
-            std::string base = slash == std::string::npos ? r.target : r.target.substr(slash + 1);
-            if (ProcessPathService::NormalizeProcessKey(base) == key) return true;
+        if (RuleMatchesTargetProcess(r, key, procLow, procStem, normPath)) {
+            return true;
         }
     }
     return false;
 }
 
-bool TelemetryCoordinator::IsProcessInProxyWhitelist(const std::string& processName) const {
+bool TelemetryCoordinator::IsProcessInProxyWhitelist(
+    const std::string& processName,
+    const std::string& fullPath) const {
     std::string key = ProcessPathService::NormalizeProcessKey(processName);
     if (key.empty()) return false;
+
+    std::string procLow = ToLowerAscii(TrimAscii(processName));
+    std::string procStem = procLow;
+    if (procStem.size() > 4 && procStem.compare(procStem.size() - 4, 4, ".exe") == 0) {
+        procStem.resize(procStem.size() - 4);
+    }
+
+    std::string resolvedPath = TrimAscii(fullPath);
+    if (resolvedPath.empty()) {
+        std::wstring wp = ProcessPathService::ResolveProcessPath(processName);
+        if (!wp.empty()) resolvedPath = WideToUtf8(wp);
+    }
+    std::string normPath = NormalizeWinPathLower(resolvedPath);
+
     AppConfig cfg = GetConfig();
     for (const auto& r : cfg.processProxy.rules) {
-        if (r.matchMode == ProcessProxyMatchMode::ProcessName) {
-            if (ProcessPathService::NormalizeProcessKey(r.target) == key) return true;
-        } else if (r.matchMode == ProcessProxyMatchMode::FullPath) {
-            size_t slash = r.target.find_last_of("\\/");
-            std::string base = slash == std::string::npos ? r.target : r.target.substr(slash + 1);
-            if (ProcessPathService::NormalizeProcessKey(base) == key) return true;
+        if (RuleMatchesTargetProcess(r, key, procLow, procStem, normPath)) {
+            return true;
         }
     }
     return false;
@@ -1112,7 +1558,7 @@ bool TelemetryCoordinator::AddProcessToProxyWhitelist(const std::string& process
         targetGroupId = cfg.processProxy.groups.front().id;
     }
 
-    if (IsProcessInProxyWhitelistGroup(trimmedProc, targetGroupId)) return false;
+    if (IsProcessInProxyWhitelistGroup(trimmedProc, targetGroupId, fullPath)) return false;
 
     bool hadEnabledInGroup = cfg.processProxy.CountEnabledRulesInGroup(targetGroupId) > 0;
 

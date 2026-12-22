@@ -152,13 +152,26 @@ public:
         const std::string& processName,
         const std::string& fullPath = {},
         const std::string& groupId = {});
-    bool IsProcessInProxyWhitelist(const std::string& processName) const;
-    bool IsProcessInProxyWhitelistGroup(const std::string& processName, const std::string& groupId) const;
+    bool IsProcessInProxyWhitelist(const std::string& processName, const std::string& fullPath = {}) const;
+    bool IsProcessInProxyWhitelistGroup(const std::string& processName, const std::string& groupId, const std::string& fullPath = {}) const;
     std::string CreateProcessProxyGroup(
         const std::string& name,
         const std::string& note = {},
         bool enabled = true,
         int socksPort = 0);
+
+    // 阶段二扩展可观测性与运维接口
+    ProcessProxyTelemetrySnapshot GetProcessProxyTelemetry() const;
+    ClashCoreInfo GetClashCoreInfo() const;
+    ClashCoreInfo RefreshClashCoreInfoNow();
+    ProcessProxyPortProbeResult ProbeProcessProxyPort(
+        const std::string& host, int port,
+        const std::string& user = {}, const std::string& pass = {},
+        int timeoutMs = 3000) const;
+    std::pair<bool, std::string> AttemptStartNdisRdService();
+    std::vector<RunningProcessEntry> ListRunningProcesses() const;
+    static WindowsSystemProxyInfo CheckWindowsSystemProxy();
+    bool IsProcessProxyActive() const;
 
     void FlushNow();
     void EmergencyFlushOnShutdown();
@@ -203,6 +216,13 @@ private:
     std::atomic<bool> autoPruneRequested_{ false };
     std::chrono::steady_clock::time_point lastAutoPrune_{};
 
+    mutable std::mutex sysProxyCacheMutex_;
+    mutable WindowsSystemProxyInfo cachedSysProxy_{};
+    mutable std::chrono::steady_clock::time_point lastSysProxyCheck_{};
+
+    void BindEngineCallbacks();
+    void UnbindEngineCallbacks();
+    WindowsSystemProxyInfo GetCachedWindowsSystemProxy() const;
     void ApplyDeduplicatorConfig(const AppConfig& cfg);
     void ApplyProbeMode(bool restartProxy = true, bool restartEtw = true);
     bool HasActiveRateAlertRules() const;

@@ -186,24 +186,103 @@ std::string ExtractCoreVersionFromJson(const std::string& body) {
     return "unknown";
 }
 
-ProxyRuntimeInfo ParseRuntimeInfoFromConfigsJson(const std::string& body) {
-    ProxyRuntimeInfo info;
+bool IsWildcardBindAddress(const std::string& addr) {
+    std::string a = TrimAscii(addr);
+    return a.empty() || a == "*" || a == "0.0.0.0" || a == "::" || a == "[::]";
+}
+
+bool IsLoopbackHostText(const std::string& host) {
+    std::string h = ToLowerAscii(TrimAscii(host));
+    if (h.size() >= 2 && h.front() == '[' && h.back() == ']') {
+        h = h.substr(1, h.size() - 2);
+    }
+    if (h.empty() || h == "localhost" || h == "::1") return true;
+    return h.rfind("127.", 0) == 0;
+}
+
+std::string StripIpBrackets(const std::string& s) {
+    std::string t = TrimAscii(s);
+    if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
+        return t.substr(1, t.size() - 2);
+    }
+    return t;
+}
+
+std::string NormalizeCoreBindAddress(const std::string& rawBind, const AppConfig& cfg) {
+    std::string cleaned = StripIpBrackets(rawBind);
+    if (IsWildcardBindAddress(cleaned)) {
+        if (cfg.proxyEndpointMode == ProxyEndpointMode::ManualTcp) {
+            std::string ctrlHost = StripIpBrackets(cfg.manualHost);
+            if (!ctrlHost.empty() && !IsLoopbackHostText(ctrlHost)) {
+                return ctrlHost;
+            }
+        }
+        return "127.0.0.1";
+    }
+    return cleaned;
+}
+
+ClashCoreInfo ParseClashCoreInfoFromConfigsJson(const std::string& body, const AppConfig& cfg) {
+    ClashCoreInfo info;
     JsonValue doc;
     if (!JsonValue::Parse(body, doc) || !doc.IsObject()) return info;
-    info.valid = true;
+
+    info.apiConnected = true;
+    info.snifferKnown = true;
+
     if (auto* v = doc.Find("mixed-port")) info.mixedPort = std::clamp(static_cast<int>(v->AsInt64(0)), 0, 65535);
     if (auto* v = doc.Find("socks-port")) info.socksPort = std::clamp(static_cast<int>(v->AsInt64(0)), 0, 65535);
     if (auto* v = doc.Find("port")) info.httpPort = std::clamp(static_cast<int>(v->AsInt64(0)), 0, 65535);
+
+    if (auto* v = doc.Find("bind-address")) {
+        info.bindAddress = TrimAscii(v->AsString());
+    }
+    info.bindAddress = NormalizeCoreBindAddress(info.bindAddress, cfg);
+
     if (auto* tun = doc.Find("tun"); tun && tun->IsObject()) {
         if (auto* en = tun->Find("enable")) info.tunEnabled = en->AsBool(false);
         if (auto* st = tun->Find("stack")) info.tunStack = TrimAscii(st->AsString());
     }
+
+    if (auto* dns = doc.Find("dns"); dns && dns->IsObject()) {
+        if (auto* dl = dns->Find("listen")) info.dnsListen = TrimAscii(dl->AsString());
+    }
+    if (info.dnsListen.empty()) {
+        if (auto* dl = doc.Find("dns-listen")) info.dnsListen = TrimAscii(dl->AsString());
+    }
+
     if (auto* sn = doc.Find("sniffer"); sn && sn->IsObject()) {
-        if (auto* en = sn->Find("enable")) info.snifferEnabled = en->AsBool(false);
+        if (auto* en = sn->Find("enable", true)) info.snifferEnabled = en->AsBool(false);
+        if (auto* ov = sn->Find("override-destination", true)) {
+            info.snifferOverrideDestination = ov->AsBool(false);
+        } else if (auto* ov2 = sn->Find("overrideDestination", true)) {
+            info.snifferOverrideDestination = ov2->AsBool(false);
+        }
+    } else if (auto* snBool = doc.Find("sniffing")) {
+        info.snifferEnabled = snBool->AsBool(false);
     }
-    if (!info.snifferEnabled) {
-        if (auto* snBool = doc.Find("sniffing")) info.snifferEnabled = snBool->AsBool(false);
+
+    if (auto* listeners = doc.Find("listeners"); listeners && listeners->IsArray()) {
+        info.listeners.reserve(listeners->AsArray().size());
+        for (const auto& item : listeners->AsArray()) {
+            if (!item.IsObject()) continue;
+            int port = 0;
+            if (auto* pv = item.Find("port")) {
+                port = std::clamp(static_cast<int>(pv->AsInt64(0)), 0, 65535);
+            }
+            if (port <= 0) continue;
+            ClashListenerInfo li;
+            li.name = GetJsonStr(item, "name");
+            li.type = GetJsonStr(item, "type");
+            li.port = port;
+            li.listen = GetJsonStr(item, "listen");
+            if (auto* uv = item.Find("udp")) {
+                li.udp = uv->AsBool(true);
+            }
+            info.listeners.push_back(std::move(li));
+        }
     }
+
     return info;
 }
 
@@ -216,6 +295,17 @@ std::string CurrentExecutableBasenameLower() {
         size_t pos = full.find_last_of(L"\\/");
         std::wstring base = (pos == std::wstring::npos) ? full : full.substr(pos + 1);
         return ToLowerAscii(WideToUtf8(base));
+    }();
+    return cached;
+}
+
+std::string CurrentExecutableStemLower() {
+    static std::string cached = []() {
+        std::string base = CurrentExecutableBasenameLower();
+        if (base.size() > 4 && base.compare(base.size() - 4, 4, ".exe") == 0) {
+            base.resize(base.size() - 4);
+        }
+        return base;
     }();
     return cached;
 }
@@ -261,6 +351,11 @@ ProxyRuntimeInfo ProxyApiProbe::RuntimeInfo() const {
     return runtimeInfo_;
 }
 
+ClashCoreInfo ProxyApiProbe::CoreInfo() const {
+    std::lock_guard<std::mutex> lock(statusMutex_);
+    return coreInfo_;
+}
+
 void ProxyApiProbe::SetAttributionResolver(SourcePortAttributionResolver resolver) {
     std::lock_guard<std::mutex> lock(hookMutex_);
     attributionResolver_ = std::move(resolver);
@@ -271,24 +366,40 @@ void ProxyApiProbe::SetRuntimeInfoCallback(RuntimeInfoCallback cb) {
     runtimeInfoCallback_ = std::move(cb);
 }
 
-void ProxyApiProbe::UpdateRuntimeInfo(const ProxyRuntimeInfo& info) {
-    bool changed = false;
+void ProxyApiProbe::SetClashCoreInfoCallback(ClashCoreInfoCallback cb) {
+    std::lock_guard<std::mutex> lock(hookMutex_);
+    clashCoreInfoCallback_ = std::move(cb);
+}
+
+void ProxyApiProbe::UpdateCoreInfo(const ClashCoreInfo& info, bool forceNotify) {
+    ProxyRuntimeInfo rt = info.ToRuntimeInfo();
+    bool coreChanged = false;
+    bool rtChanged = false;
     {
         std::lock_guard<std::mutex> lock(statusMutex_);
-        changed = (runtimeInfo_.valid != info.valid ||
-                   runtimeInfo_.mixedPort != info.mixedPort ||
-                   runtimeInfo_.socksPort != info.socksPort ||
-                   runtimeInfo_.tunEnabled != info.tunEnabled ||
-                   runtimeInfo_.snifferEnabled != info.snifferEnabled);
-        runtimeInfo_ = info;
+        coreChanged = forceNotify || !hasPublishedCoreInfo_ || (coreInfo_ != info);
+        rtChanged = forceNotify || !hasPublishedCoreInfo_ ||
+                    runtimeInfo_.valid != rt.valid ||
+                    runtimeInfo_.mixedPort != rt.mixedPort ||
+                    runtimeInfo_.socksPort != rt.socksPort ||
+                    runtimeInfo_.httpPort != rt.httpPort ||
+                    runtimeInfo_.tunEnabled != rt.tunEnabled ||
+                    runtimeInfo_.snifferEnabled != rt.snifferEnabled ||
+                    runtimeInfo_.tunStack != rt.tunStack;
+        coreInfo_ = info;
+        runtimeInfo_ = rt;
+        hasPublishedCoreInfo_ = true;
     }
-    if (changed) {
-        RuntimeInfoCallback cb;
+    if (coreChanged || rtChanged) {
+        ClashCoreInfoCallback coreCb;
+        RuntimeInfoCallback rtCb;
         {
             std::lock_guard<std::mutex> lock(hookMutex_);
-            cb = runtimeInfoCallback_;
+            coreCb = clashCoreInfoCallback_;
+            rtCb = runtimeInfoCallback_;
         }
-        if (cb) cb(info);
+        if (coreChanged && coreCb) coreCb(info);
+        if (rtChanged && rtCb) rtCb(rt);
     }
 }
 
@@ -299,10 +410,9 @@ void ProxyApiProbe::RefreshRuntimeInfoIfStale(const AppConfig& cfg, bool force) 
         return;
     }
     lastRuntimePoll_ = now;
-    ProxyRuntimeInfo info = FetchRuntimeInfo(cfg);
-    if (info.valid) {
-        UpdateRuntimeInfo(info);
-    }
+    ClashCoreInfo info = FetchClashCoreInfo(cfg);
+    // 无论成功还是拉取失败均同步推送，失败时确保 apiConnected=false, snifferKnown=false
+    UpdateCoreInfo(info, false);
 }
 
 void ProxyApiProbe::SetHealth(ProbeHealth h) {
@@ -349,6 +459,8 @@ void ProxyApiProbe::Stop() {
     running_.store(false);
     deduplicator_.SetProxyConnected(false);
     deduplicator_.SetActiveProxyPid(0);
+    lastRuntimePoll_ = {};
+    UpdateCoreInfo(ClashCoreInfo{}, false);
 
     ProbeHealth h;
     h.state = ProbeHealthState::Disabled;
@@ -371,8 +483,10 @@ void ProxyApiProbe::WaitInterruptible(int milliseconds) {
 void ProxyApiProbe::ResetState(ProbeHealthState state, const std::string& statusKey, const std::string& detail) {
     bootstrapped_ = false;
     prevState_.clear();
+    lastRuntimePoll_ = {};
     deduplicator_.SetProxyConnected(false);
     deduplicator_.SetActiveProxyPid(0);
+    UpdateCoreInfo(ClashCoreInfo{}, false);
 
     ProbeHealth h;
     h.state = state;
@@ -758,7 +872,7 @@ std::pair<bool, std::string> ProxyApiProbe::TestConnection(const AppConfig& conf
     }
 }
 
-ProxyRuntimeInfo ProxyApiProbe::FetchRuntimeInfo(const AppConfig& config) {
+ClashCoreInfo ProxyApiProbe::FetchClashCoreInfo(const AppConfig& config) {
     std::string body, err;
     bool ok = false;
     if (config.proxyEndpointMode == ProxyEndpointMode::AutoNamedPipe) {
@@ -769,8 +883,12 @@ ProxyRuntimeInfo ProxyApiProbe::FetchRuntimeInfo(const AppConfig& config) {
     } else {
         ok = QueryTcpHttp(config.manualHost, config.manualPort, config.manualSecret, "GET", "/configs", body, err);
     }
-    if (!ok) return {};
-    return ParseRuntimeInfoFromConfigsJson(body);
+    if (!ok) return ClashCoreInfo{};
+    return ParseClashCoreInfoFromConfigsJson(body, config);
+}
+
+ProxyRuntimeInfo ProxyApiProbe::FetchRuntimeInfo(const AppConfig& config) {
+    return FetchClashCoreInfo(config).ToRuntimeInfo();
 }
 
 std::vector<std::string> ProxyApiProbe::FetchProxyGroups(const AppConfig& config) {
@@ -1253,18 +1371,23 @@ void ProxyApiProbe::ProcessConnectionsPayload(
 
         ConnMeta m = ExtractMeta(item);
 
-        // 若该连接来自 TrafficLens 进程透明代理转发器，按本机出站源端口精准还原原始业务进程归属
+        // 若该连接来自 TrafficLens 进程透明代理转发器，按协议类型与本机出站源端口精准还原原始业务进程归属
         if (m.clientKind == static_cast<int>(ClientKind::Local) && m.srcPort > 0 && m.srcPort <= 65535) {
             std::string procLow = ToLowerAscii(m.process);
-            if (procLow == CurrentExecutableBasenameLower() || m.process == "<system/unknown>") {
+            size_t slash = procLow.find_last_of("\\/");
+            std::string procBase = (slash == std::string::npos) ? procLow : procLow.substr(slash + 1);
+            if (procBase == CurrentExecutableBasenameLower() ||
+                procBase == CurrentExecutableStemLower() ||
+                m.process == "<system/unknown>") {
                 SourcePortAttributionResolver resolver;
                 {
                     std::lock_guard<std::mutex> lock(hookMutex_);
                     resolver = attributionResolver_;
                 }
                 if (resolver) {
+                    bool isUdp = EqualsIgnoreCase(m.protocol, "udp");
                     std::string origProc, origPath;
-                    if (resolver(static_cast<uint16_t>(m.srcPort), origProc, origPath) && !origProc.empty()) {
+                    if (resolver(isUdp, static_cast<uint16_t>(m.srcPort), origProc, origPath) && !origProc.empty()) {
                         m.process = std::move(origProc);
                         if (!origPath.empty()) {
                             ProcessPathService::RememberProcessPath(m.process, Utf8ToWide(origPath));

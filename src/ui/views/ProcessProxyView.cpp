@@ -1,6 +1,5 @@
 #include "ProcessProxyView.h"
 #include "../../common/Json.h"
-#include "../../redirect/ProcessProxyEngine.h"
 #include "../../services/AutostartService.h"
 #include "../../services/Localization.h"
 #include "../../services/ProcessPathService.h"
@@ -10,10 +9,12 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <uxtheme.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <sstream>
 
 namespace tl {
@@ -49,7 +50,10 @@ std::wstring FormatRuleModeW(ProcessProxyMatchMode mode) {
     }
 }
 
-std::wstring FormatRuleProtocolsW(const ProcessProxyRule& r) {
+std::wstring FormatRuleScopeW(const ProcessProxyRule& r) {
+    if (r.action == ProcessProxyRuleAction::Direct) {
+        return Localization::TW("Redirect.Scope.DirectBypass");
+    }
     std::wstring out;
     auto add = [&](const wchar_t* tag) {
         if (!out.empty()) out += L" · ";
@@ -58,7 +62,11 @@ std::wstring FormatRuleProtocolsW(const ProcessProxyRule& r) {
     if (r.proxyTcp) add(L"TCP");
     if (r.proxyUdp) add(L"UDP");
     if (r.proxyDns) add(L"DNS");
-    return out.empty() ? L"-" : out;
+    if (out.empty()) out = L"-";
+    if (r.includeChildren) {
+        out += L" +";
+    }
+    return out;
 }
 
 std::string ExtractIconLookupKey(const ProcessProxyRule& r) {
@@ -85,6 +93,39 @@ std::wstring SanitizeFileNameW(const std::wstring& raw) {
         }
     }
     return out.empty() ? L"policy" : out;
+}
+
+std::vector<std::string> ParseCidrListText(const std::string& raw) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    std::string cur;
+    auto flush = [&]() {
+        std::string tok = TrimAscii(cur);
+        cur.clear();
+        if (tok.empty()) return;
+        std::string low = ToLowerAscii(tok);
+        if (seen.insert(low).second) {
+            out.push_back(std::move(tok));
+        }
+    };
+    for (char ch : raw) {
+        if (ch == ',' || ch == ';' || ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+            flush();
+        } else {
+            cur.push_back(ch);
+        }
+    }
+    flush();
+    return out;
+}
+
+std::string JoinCidrListText(const std::vector<std::string>& cidrs) {
+    std::string out;
+    for (size_t i = 0; i < cidrs.size(); ++i) {
+        if (i > 0) out += ", ";
+        out += cidrs[i];
+    }
+    return out;
 }
 
 bool PickDirectoryModern(HWND owner, std::wstring& outPath) {
@@ -132,20 +173,27 @@ std::string SanitizeClashListenerSlugLocal(const std::string& rawName) {
     return out.empty() ? "Policy" : out;
 }
 
-std::wstring BuildGroupClashListenerYamlW(const std::string& groupName, int port) {
+std::wstring BuildGroupClashListenerYamlW(const std::string& groupName, int port, const std::string& clashProxyGroup) {
     std::string listenerName = "TrafficLens-" + SanitizeClashListenerSlugLocal(groupName);
     int usePort = (port >= 1 && port <= 65535) ? port : 7895;
-    std::string yaml =
+    std::string targetGrp = TrimAscii(clashProxyGroup);
+    std::string yaml = Localization::T(targetGrp.empty() ? "Redirect.ListenerYamlHeaderDefault" : "Redirect.ListenerYamlHeaderBound");
+    yaml +=
         "listeners:\r\n"
         "  - name: " + listenerName + "\r\n"
         "    type: socks\r\n"
         "    port: " + std::to_string(usePort) + "\r\n"
         "    listen: 127.0.0.1\r\n"
-        "    udp: true\r\n"
-        "    # proxy: Proxies   # 取消注释并保持 4 空格缩进可直接绑定目标策略组，或在下述 rules 中配合 IN-NAME 精细分流\r\n"
-        "\r\n"
-        "# rules:\r\n"
-        "#   - IN-NAME," + listenerName + ",Proxies\r\n";
+        "    udp: true\r\n";
+    if (!targetGrp.empty()) {
+        yaml += "    proxy: " + targetGrp + "\r\n\r\n"
+                "# rules:\r\n"
+                "#   - IN-NAME," + listenerName + "," + targetGrp + "\r\n";
+    } else {
+        yaml += "    # proxy: Proxies\r\n\r\n"
+                "# rules:\r\n"
+                "#   - IN-NAME," + listenerName + ",Proxies\r\n";
+    }
     return Utf8ToWide(yaml);
 }
 
@@ -174,7 +222,8 @@ bool GroupsOrRulesChanged(const ProcessProxyConfig& a, const ProcessProxyConfig&
         if (a.groups[i].id != b.groups[i].id ||
             a.groups[i].name != b.groups[i].name ||
             a.groups[i].enabled != b.groups[i].enabled ||
-            a.groups[i].socksPort != b.groups[i].socksPort) {
+            a.groups[i].socksPort != b.groups[i].socksPort ||
+            a.groups[i].note != b.groups[i].note) {
             return true;
         }
     }
@@ -182,22 +231,208 @@ bool GroupsOrRulesChanged(const ProcessProxyConfig& a, const ProcessProxyConfig&
         if (a.rules[i].id != b.rules[i].id ||
             a.rules[i].groupId != b.rules[i].groupId ||
             a.rules[i].enabled != b.rules[i].enabled ||
-            a.rules[i].target != b.rules[i].target) {
+            a.rules[i].target != b.rules[i].target ||
+            a.rules[i].matchMode != b.rules[i].matchMode ||
+            a.rules[i].action != b.rules[i].action ||
+            a.rules[i].proxyTcp != b.rules[i].proxyTcp ||
+            a.rules[i].proxyUdp != b.rules[i].proxyUdp ||
+            a.rules[i].proxyDns != b.rules[i].proxyDns ||
+            a.rules[i].includeChildren != b.rules[i].includeChildren ||
+            a.rules[i].note != b.rules[i].note) {
             return true;
         }
     }
     return false;
 }
 
+std::wstring FormatRuleTelemetryCellW(const ProcessProxyRuleTelemetry* t) {
+    if (!t || (t->hitCount == 0 && t->activeFlows == 0 && t->failCount == 0)) {
+        return L"-";
+    }
+    std::wstring out;
+    if (t->activeFlows > 0) {
+        out = Localization::F2W("Redirect.TelemetryHitsActive",
+            std::to_wstring(t->hitCount), std::to_wstring(t->activeFlows));
+    } else if (t->hitCount > 0) {
+        out = Localization::F1W("Redirect.TelemetryHitsOnly", std::to_wstring(t->hitCount));
+    }
+    if (t->failCount > 0) {
+        if (!out.empty()) out += L" · ";
+        out += Localization::F1W("Redirect.TelemetryFailTag", std::to_wstring(t->failCount));
+    }
+    return out.empty() ? L"-" : out;
+}
+
+std::wstring FormatRuleNoteOrDiagW(const ProcessProxyRule& r, const ProcessProxyRuleTelemetry* t) {
+    if (t && !t->lastError.empty()) {
+        return Localization::F1W("Redirect.TelemetryLastErr", Utf8ToWide(t->lastError));
+    }
+    if (!r.note.empty()) {
+        std::wstring s = Utf8ToWide(r.note);
+        if (t && !t->lastProcess.empty()) {
+            s += L" · " + Localization::F1W("Redirect.TelemetryLastProc", Utf8ToWide(t->lastProcess));
+        }
+        return s;
+    }
+    if (t && !t->lastProcess.empty()) {
+        return Localization::F1W("Redirect.TelemetryLastProc", Utf8ToWide(t->lastProcess));
+    }
+    return L"-";
+}
+
 constexpr double kToggleAnimMs = 145.0;
 
 } // namespace
 
-ProcessProxyView::ProcessProxyView(ViewHost& host) : host_(host) {}
+ProcessProxyView::ProcessProxyView(ViewHost& host) : host_(host) {
+    SetAppDialogsCoordinator(host_.coordinator);
+}
 
 ProcessProxyView::~ProcessProxyView() {
+    SetAppDialogsCoordinator(nullptr);
     StopAnimTimer();
     SaveColumnWidths();
+    if (tooltip_ && IsWindow(tooltip_)) {
+        DestroyWindow(tooltip_);
+    }
+    tooltip_ = nullptr;
+}
+
+void ProcessProxyView::InitTooltip() {
+    if (tooltip_ || !host_.hwnd) return;
+    tooltip_ = CreateWindowExW(
+        WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        host_.hwnd, nullptr, host_.hInst, nullptr);
+    if (!tooltip_) return;
+    SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, host_.res->S(340));
+    SendMessageW(tooltip_, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
+    SendMessageW(tooltip_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 12000);
+    SendMessageW(tooltip_, TTM_SETDELAYTIME, TTDT_RESHOW, 150);
+    SetWindowTheme(tooltip_, ThemeManager::IsDark() ? L"DarkMode_Explorer" : L"", nullptr);
+    SendMessageW(tooltip_, TTM_ACTIVATE, visible_ ? TRUE : FALSE, 0);
+}
+
+void ProcessProxyView::SyncTooltips() {
+    if (!tooltip_ || !IsWindow(tooltip_) || !host_.hwnd) return;
+    SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, host_.res->S(340));
+    SetWindowTheme(tooltip_, ThemeManager::IsDark() ? L"DarkMode_Explorer" : L"", nullptr);
+    SendMessageW(tooltip_, TTM_ACTIVATE, visible_ ? TRUE : FALSE, 0);
+
+    auto upsertRectTool = [&](UINT_PTR id, const RECT& r, const char* locKey) {
+        std::wstring text = Localization::TW(locKey);
+        RECT effRc = visible_ ? r : RECT{};
+        TTTOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_SUBCLASS;
+        ti.hwnd = host_.hwnd;
+        ti.uId = id;
+        ti.rect = effRc;
+        ti.lpszText = const_cast<LPWSTR>(text.c_str());
+        if (tooltipToolsAdded_) {
+            SendMessageW(tooltip_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
+            SendMessageW(tooltip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+        } else {
+            SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        }
+    };
+
+    auto upsertHwndTool = [&](HWND ctl, const char* locKey) {
+        if (!ctl || !IsWindow(ctl)) return;
+        std::wstring text = Localization::TW(locKey);
+        TTTOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
+        ti.hwnd = host_.hwnd;
+        ti.uId = reinterpret_cast<UINT_PTR>(ctl);
+        ti.lpszText = const_cast<LPWSTR>(text.c_str());
+        if (tooltipToolsAdded_) {
+            SendMessageW(tooltip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+        } else {
+            SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        }
+    };
+
+    constexpr UINT_PTR kTipAutoGw    = 101;
+    constexpr UINT_PTR kTipBypassLan = 102;
+    constexpr UINT_PTR kTipLocalSnif = 103;
+    constexpr UINT_PTR kTipFailClose = 104;
+    constexpr UINT_PTR kTipFailOpen  = 105;
+    constexpr UINT_PTR kTipIpv6Meta  = 106;
+    constexpr UINT_PTR kTipSocksUser = 107;
+    constexpr UINT_PTR kTipSocksPass = 108;
+    constexpr UINT_PTR kTipDnsUp     = 109;
+    constexpr UINT_PTR kTipCidrs     = 110;
+
+    RECT rcLanFull{ rcTglBypassLan_.left, rcFailPolicyBtns_[0].top, lanLblRight_, rcFailPolicyBtns_[0].bottom };
+    RECT rcSniffFull{ rcTglLocalSniff_.left, rcFailPolicyBtns_[0].top, sniffLblRight_, rcFailPolicyBtns_[0].bottom };
+
+    upsertRectTool(kTipAutoGw,    rcGwModeBtns_[0],     "Redirect.Tip.AutoGateway");
+    upsertRectTool(kTipBypassLan, rcLanFull,            "Redirect.Tip.BypassLan");
+    upsertRectTool(kTipLocalSnif, rcSniffFull,          "Redirect.Tip.LocalSniff");
+    upsertRectTool(kTipFailClose, rcFailPolicyBtns_[0], "Redirect.Tip.FailClosed");
+    upsertRectTool(kTipFailOpen,  rcFailPolicyBtns_[1], "Redirect.Tip.FailOpen");
+    upsertRectTool(kTipIpv6Meta,  (rcRow2Meta_.right - rcRow2Meta_.left > host_.res->S(84)) ? rcRow2Meta_ : RECT{}, "Redirect.Tip.Ipv6Relay");
+
+    upsertRectTool(kTipSocksUser, advancedExpanded_ ? rcSocksUserTip_   : RECT{}, "Redirect.Tip.SocksAuth");
+    upsertRectTool(kTipSocksPass, advancedExpanded_ ? rcSocksPassTip_   : RECT{}, "Redirect.Tip.SocksAuth");
+    upsertRectTool(kTipDnsUp,     advancedExpanded_ ? rcDnsUpstreamTip_ : RECT{}, "Redirect.Tip.DnsUpstream");
+    upsertRectTool(kTipCidrs,     advancedExpanded_ ? rcCustomCidrsTip_ : RECT{}, "Redirect.Tip.CustomBypassCidrs");
+
+    upsertHwndTool(editSocksUser_,   "Redirect.Tip.SocksAuth");
+    upsertHwndTool(editSocksPass_,   "Redirect.Tip.SocksAuth");
+    upsertHwndTool(editDnsUpstream_, "Redirect.Tip.DnsUpstream");
+    upsertHwndTool(editCustomCidrs_, "Redirect.Tip.CustomBypassCidrs");
+    tooltipToolsAdded_ = true;
+}
+
+ProcessProxyView::BannerKind ProcessProxyView::DetermineBannerKind() const {
+    if (!host_.isAdmin) return BannerKind::NoAdmin;
+    bool drvInstalled = stats_.driverInstalled || stats_.driverPresent;
+    bool drvRunning = stats_.driverRunning || stats_.driverPresent;
+    if (!drvInstalled) return BannerKind::DriverMissing;
+    if (!drvRunning) return BannerKind::DriverStopped;
+    if (stats_.clashTunEnabled) return BannerKind::TunConflict;
+    if (draft_.enabled &&
+        (stats_.state == ProcessProxyState::GatewayUnavailable ||
+         stats_.state == ProcessProxyState::WaitingForAdapter ||
+         stats_.state == ProcessProxyState::Degraded ||
+         stats_.state == ProcessProxyState::Error ||
+         stats_.failOpenActive)) {
+        return BannerKind::DegradedOrFailOpen;
+    }
+    if (stats_.state == ProcessProxyState::Running && stats_.clashSnifferKnown) {
+        if (!stats_.clashSnifferEnabled) return BannerKind::SnifferOff;
+        if (!stats_.clashSnifferOverrideDestination) return BannerKind::SnifferOverrideOff;
+    }
+    return BannerKind::None;
+}
+
+uint64_t ProcessProxyView::ComputeTelemetryHash() const {
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(static_cast<uint64_t>(telemetry_.byRuleId.size()));
+    for (const auto& [k, v] : telemetry_.byRuleId) {
+        mix(std::hash<std::string>{}(k));
+        mix(v.hitCount);
+        mix(static_cast<uint64_t>(v.activeFlows));
+        mix(v.failCount);
+        mix(std::hash<std::string>{}(v.lastProcess));
+        mix(std::hash<std::string>{}(v.lastError));
+    }
+    mix(static_cast<uint64_t>(telemetry_.byGroupId.size()));
+    for (const auto& [k, v] : telemetry_.byGroupId) {
+        mix(std::hash<std::string>{}(k));
+        mix(v.hitCount);
+        mix(static_cast<uint64_t>(v.activeFlows));
+        mix(v.failCount);
+    }
+    mix(static_cast<uint64_t>(stats_.unhealthyGroupIds.size()));
+    return h;
 }
 
 void ProcessProxyView::StopAnimTimer() {
@@ -244,7 +479,7 @@ bool ProcessProxyView::HandleTimer(UINT_PTR timerId) {
     bool needRules = false;
 
     for (auto it = toggleAnims_.begin(); it != toggleAnims_.end();) {
-        if (it->first == "master" || it->first == "lan") needEngine = true;
+        if (it->first == "master" || it->first == "lan" || it->first == "sniff") needEngine = true;
         else if (it->first.rfind("g:", 0) == 0) needGroups = true;
         else if (it->first.rfind("r:", 0) == 0) needRules = true;
 
@@ -311,12 +546,35 @@ int ProcessProxyView::SuggestPortForGroupIndex(int groupIdx) const {
     return pickNext();
 }
 
+void ProcessProxyView::FetchClashGroupsAsync(bool forceRefresh) {
+    if (fetchingClashGroups_) return;
+    if (!forceRefresh && !clashProxyGroups_.empty()) return;
+    fetchingClashGroups_ = true;
+    auto token = host_.lifecycleToken;
+    host_.runner->Post(TaskLane::Maintenance, [this, token]() {
+        if (!token || !token->IsAlive()) return;
+        auto groups = host_.coordinator->FetchProxyGroups();
+        ClashCoreInfo core = host_.coordinator->GetClashCoreInfo();
+        host_.postToUi([this, token, groups = std::move(groups), core = std::move(core)]() mutable {
+            if (!token || !token->IsAlive()) return;
+            fetchingClashGroups_ = false;
+            clashCoreInfo_ = std::move(core);
+            if (!groups.empty()) {
+                clashProxyGroups_ = std::move(groups);
+            }
+            if (visible_ && host_.hwnd && IsWindow(host_.hwnd)) {
+                InvalidateRect(host_.hwnd, &rcGroupsCard_, FALSE);
+            }
+        });
+    });
+}
+
 void ProcessProxyView::CopyGroupClashYamlAt(int groupIdx) {
     if (groupIdx < 0 || groupIdx >= static_cast<int>(draft_.groups.size())) return;
     const auto& g = draft_.groups[static_cast<size_t>(groupIdx)];
     std::string nameUtf8 = g.name.empty() ? WideToUtf8(FormatGroupNameW(g)) : g.name;
     int port = (g.socksPort >= 1 && g.socksPort <= 65535) ? g.socksPort : SuggestPortForGroupIndex(groupIdx);
-    CopyViewTextToClipboard(host_.hwnd, BuildGroupClashListenerYamlW(nameUtf8, port));
+    CopyViewTextToClipboard(host_.hwnd, BuildGroupClashListenerYamlW(nameUtf8, port, {}));
     if (host_.onShowToast) {
         host_.onShowToast(Localization::F2W("Redirect.ClashYamlCopiedToast",
             FormatGroupNameW(g), std::to_wstring(port)), false);
@@ -325,7 +583,7 @@ void ProcessProxyView::CopyGroupClashYamlAt(int groupIdx) {
 
 void ProcessProxyView::SaveColumnWidths() const {
     if (lvRules_ && host_.onSaveColumnWidths) {
-        host_.onSaveColumnWidths("process_proxy_rules_v1", lvRules_);
+        host_.onSaveColumnWidths("process_proxy_rules_v2", lvRules_);
     }
 }
 
@@ -350,10 +608,22 @@ void ProcessProxyView::CreateControls() {
 
     editHost_ = mkEdit(kIdEditSocksHost);
     editPort_ = mkEdit(kIdEditSocksPort, ES_NUMBER);
+    editSocksUser_ = mkEdit(kIdEditSocksUser);
+    editSocksPass_ = mkEdit(kIdEditSocksPass, ES_PASSWORD);
+    SendMessageW(editSocksPass_, EM_SETPASSWORDCHAR, L'●', 0);
+    editDnsUpstream_ = mkEdit(kIdEditDnsUpstream);
+    editCustomCidrs_ = mkEdit(kIdEditCustomCidrs);
+
+    SendMessageW(editSocksUser_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("Redirect.SocksUserCue").c_str()));
+    SendMessageW(editSocksPass_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("Redirect.SocksPassCue").c_str()));
+    SendMessageW(editDnsUpstream_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("Redirect.DnsUpstreamCue").c_str()));
+    SendMessageW(editCustomCidrs_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("Redirect.CustomBypassCidrsCue").c_str()));
+
     btnApplyGw_ = mkBtn(kIdBtnApplyGw, "Redirect.ApplyGateway");
     btnTestGw_ = mkBtn(kIdBtnTestGw, "Redirect.TestGateway");
     btnElevate_ = mkBtn(kIdBtnElevate, "Settings.Elevate");
     btnDownloadDrv_ = mkBtn(kIdBtnDownloadDrv, "Redirect.DownloadDriver");
+    btnStartDrv_ = mkBtn(kIdBtnStartDrv, "Redirect.StartDriverService");
     btnRefreshDrv_ = mkBtn(kIdBtnRefreshDrv, "Redirect.RefreshDriver");
 
     btnNewGroup_ = mkBtn(kIdBtnNewGroup, "Redirect.NewGroup");
@@ -375,21 +645,24 @@ void ProcessProxyView::CreateControls() {
         });
     }
 
-    // 右侧当前策略下的进程与目录列表（首列放置左右滑动开关）
+    // 右侧当前策略下的进程与目录列表（7 列：开关 | 目标 | 动作 | 匹配方式 | 转发范围 | 命中/活跃 | 备注/最近状态）
     lvRules_ = VirtualListView::Create(host_.hwnd, host_.hInst, kIdRulesList, res, host_.rowHeightImgList);
+    ListView_SetExtendedListViewStyleEx(lvRules_, LVS_EX_INFOTIP | LVS_EX_LABELTIP, LVS_EX_INFOTIP | LVS_EX_LABELTIP);
     VirtualListView::SetColumns(lvRules_, {
         { L"", res.S(48), LVCFMT_CENTER },
-        { Localization::TW("Redirect.ColTarget"), res.S(290), LVCFMT_LEFT },
-        { Localization::TW("Redirect.ColMode"), res.S(112), LVCFMT_LEFT },
-        { Localization::TW("Redirect.ColProto"), res.S(126), LVCFMT_LEFT },
-        { Localization::TW("Redirect.ColChildren"), res.S(88), LVCFMT_CENTER },
+        { Localization::TW("Redirect.ColTarget"), res.S(210), LVCFMT_LEFT },
+        { Localization::TW("Redirect.ColAction"), res.S(84), LVCFMT_CENTER },
+        { Localization::TW("Redirect.ColMode"), res.S(96), LVCFMT_LEFT },
+        { Localization::TW("Redirect.ColProto"), res.S(112), LVCFMT_LEFT },
+        { Localization::TW("Redirect.ColTelemetry"), res.S(136), LVCFMT_LEFT },
         { Localization::TW("Redirect.ColNote"), res.S(140), LVCFMT_LEFT }
     });
-    if (host_.onApplySavedColumnWidths) host_.onApplySavedColumnWidths("process_proxy_rules_v1", lvRules_);
+    if (host_.onApplySavedColumnWidths) host_.onApplySavedColumnWidths("process_proxy_rules_v2", lvRules_);
     if (lvRules_ && ListView_GetColumnWidth(lvRules_, 0) < res.S(48)) {
         ListView_SetColumnWidth(lvRules_, 0, res.S(48));
     }
 
+    InitTooltip();
     LoadFromConfig();
 }
 
@@ -399,17 +672,23 @@ void ProcessProxyView::SetVisible(bool visible) {
     if (visible) {
         LoadFromConfig();
         RefreshLive();
+        FetchClashGroupsAsync(false);
     }
     int sw = visible ? SW_SHOW : SW_HIDE;
     for (HWND h : { lvGroups_, lvRules_, editHost_, editPort_, btnApplyGw_, btnTestGw_, btnNewGroup_, btnImportGroup_, btnExportGroup_, btnAddApp_, btnAddDir_, btnEdit_, btnDelete_ }) {
         if (h) ShowWindow(h, sw);
     }
-    if (btnElevate_) {
-        ShowWindow(btnElevate_, (visible && !host_.isAdmin) ? SW_SHOW : SW_HIDE);
+    int advSw = (visible && advancedExpanded_) ? SW_SHOW : SW_HIDE;
+    for (HWND h : { editSocksUser_, editSocksPass_, editDnsUpstream_, editCustomCidrs_ }) {
+        if (h) ShowWindow(h, advSw);
     }
-    bool showDrvBtns = visible && host_.isAdmin && !stats_.driverPresent;
-    if (btnDownloadDrv_) ShowWindow(btnDownloadDrv_, showDrvBtns ? SW_SHOW : SW_HIDE);
-    if (btnRefreshDrv_)  ShowWindow(btnRefreshDrv_, showDrvBtns ? SW_SHOW : SW_HIDE);
+    BannerKind bk = DetermineBannerKind();
+    if (btnElevate_)      ShowWindow(btnElevate_, (visible && bk == BannerKind::NoAdmin) ? SW_SHOW : SW_HIDE);
+    if (btnDownloadDrv_)  ShowWindow(btnDownloadDrv_, (visible && bk == BannerKind::DriverMissing) ? SW_SHOW : SW_HIDE);
+    if (btnStartDrv_)     ShowWindow(btnStartDrv_, (visible && bk == BannerKind::DriverStopped) ? SW_SHOW : SW_HIDE);
+    if (btnRefreshDrv_)   ShowWindow(btnRefreshDrv_, (visible && (bk == BannerKind::DriverMissing || bk == BannerKind::DriverStopped)) ? SW_SHOW : SW_HIDE);
+    if (tooltip_ && !visible) SendMessageW(tooltip_, TTM_POP, 0, 0);
+    SyncTooltips();
 }
 
 void ProcessProxyView::ApplyThemeAndLanguage() {
@@ -421,6 +700,7 @@ void ProcessProxyView::ApplyThemeAndLanguage() {
     setTxt(btnTestGw_, testingGateway_ ? "Redirect.TestingGateway" : "Redirect.TestGateway");
     setTxt(btnElevate_, "Settings.Elevate");
     setTxt(btnDownloadDrv_, "Redirect.DownloadDriver");
+    setTxt(btnStartDrv_, startingDriver_ ? "Redirect.StartingDriverService" : "Redirect.StartDriverService");
     setTxt(btnRefreshDrv_, "Redirect.RefreshDriver");
     setTxt(btnNewGroup_, "Redirect.NewGroup");
     setTxt(btnImportGroup_, "Redirect.ImportGroup");
@@ -430,12 +710,17 @@ void ProcessProxyView::ApplyThemeAndLanguage() {
     setTxt(btnEdit_, "Redirect.EditRule");
     setTxt(btnDelete_, "Redirect.DeleteRule");
 
-    for (HWND e : { editHost_, editPort_ }) {
+    for (HWND e : { editHost_, editPort_, editSocksUser_, editSocksPass_, editDnsUpstream_, editCustomCidrs_ }) {
         if (e) {
             SendMessageW(e, WM_SETFONT, reinterpret_cast<WPARAM>(res.fontRegular), TRUE);
             InvalidateRect(e, nullptr, TRUE);
         }
     }
+    if (editSocksUser_)   SendMessageW(editSocksUser_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("Redirect.SocksUserCue").c_str()));
+    if (editSocksPass_)   SendMessageW(editSocksPass_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("Redirect.SocksPassCue").c_str()));
+    if (editDnsUpstream_) SendMessageW(editDnsUpstream_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("Redirect.DnsUpstreamCue").c_str()));
+    if (editCustomCidrs_) SendMessageW(editCustomCidrs_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("Redirect.CustomBypassCidrsCue").c_str()));
+
     if (lvGroups_) {
         VirtualListView::ApplyTheme(lvGroups_, res, host_.rowHeightImgList);
         InvalidateRect(lvGroups_, nullptr, FALSE);
@@ -445,15 +730,18 @@ void ProcessProxyView::ApplyThemeAndLanguage() {
         VirtualListView::UpdateColumnHeaders(lvRules_, {
             L"",
             Localization::TW("Redirect.ColTarget"),
+            Localization::TW("Redirect.ColAction"),
             Localization::TW("Redirect.ColMode"),
             Localization::TW("Redirect.ColProto"),
-            Localization::TW("Redirect.ColChildren"),
+            Localization::TW("Redirect.ColTelemetry"),
             Localization::TW("Redirect.ColNote")
         });
     }
     if (visible_) {
         Layout(bounds_);
         InvalidateRect(host_.hwnd, &bounds_, FALSE);
+    } else {
+        SyncTooltips();
     }
 }
 
@@ -495,11 +783,18 @@ void ProcessProxyView::LoadFromConfig() {
     cfg.processProxy.EnsureValidGroups();
     draft_ = cfg.processProxy;
     stats_ = host_.coordinator->GetProcessProxyStats();
+    telemetry_ = host_.coordinator->GetProcessProxyTelemetry();
+    clashCoreInfo_ = host_.coordinator->GetClashCoreInfo();
+    lastTelemetryHash_ = ComputeTelemetryHash();
     EnsureValidSelectedGroup();
 
     suppressEditChange_ = true;
     if (editHost_) SetWindowTextW(editHost_, Utf8ToWide(draft_.socksHost.empty() ? "127.0.0.1" : draft_.socksHost).c_str());
     if (editPort_) SetWindowTextW(editPort_, std::to_wstring(draft_.socksPort > 0 ? draft_.socksPort : 7897).c_str());
+    if (editSocksUser_) SetWindowTextW(editSocksUser_, Utf8ToWide(draft_.socksUser).c_str());
+    if (editSocksPass_) SetWindowTextW(editSocksPass_, Utf8ToWide(draft_.socksPass).c_str());
+    if (editDnsUpstream_) SetWindowTextW(editDnsUpstream_, Utf8ToWide(draft_.dnsUpstream.empty() ? "1.1.1.1" : draft_.dnsUpstream).c_str());
+    if (editCustomCidrs_) SetWindowTextW(editCustomCidrs_, Utf8ToWide(JoinCidrListText(draft_.customBypassCidrs)).c_str());
     suppressEditChange_ = false;
 
     UpdateEditEnableState();
@@ -525,10 +820,23 @@ void ProcessProxyView::SelectGroup(const std::string& groupId) {
 }
 
 void ProcessProxyView::RefreshLive() {
-    bool prevBanner = (!host_.isAdmin) || (!stats_.driverPresent) || stats_.clashTunEnabled || (stats_.state == ProcessProxyState::Running && !stats_.clashSnifferEnabled);
+    BannerKind prevBanner = DetermineBannerKind();
     bool prevDriver = stats_.driverPresent;
+    bool prevCoreConn = clashCoreInfo_.apiConnected;
+    size_t prevListenerCnt = clashCoreInfo_.listeners.size();
+
     stats_ = host_.coordinator->GetProcessProxyStats();
-    bool nextBanner = (!host_.isAdmin) || (!stats_.driverPresent) || stats_.clashTunEnabled || (stats_.state == ProcessProxyState::Running && !stats_.clashSnifferEnabled);
+    telemetry_ = host_.coordinator->GetProcessProxyTelemetry();
+    clashCoreInfo_ = host_.coordinator->GetClashCoreInfo();
+    BannerKind nextBanner = DetermineBannerKind();
+
+    uint64_t nextTelHash = ComputeTelemetryHash();
+    bool telChanged = (nextTelHash != lastTelemetryHash_);
+    lastTelemetryHash_ = nextTelHash;
+
+    if (!prevCoreConn && clashCoreInfo_.apiConnected && clashProxyGroups_.empty()) {
+        FetchClashGroupsAsync(false);
+    }
 
     AppConfig cfg = host_.coordinator->GetConfig();
     cfg.processProxy.EnsureValidGroups();
@@ -540,15 +848,21 @@ void ProcessProxyView::RefreshLive() {
         EnsureValidSelectedGroup();
         SyncGroupsList(selectedGroupId_);
         SyncRulesList();
+    } else if (telChanged && visible_) {
+        if (lvGroups_) InvalidateRect(lvGroups_, nullptr, FALSE);
+        if (lvRules_) InvalidateRect(lvRules_, nullptr, FALSE);
     }
+
     if (visible_ && host_.hwnd && IsWindow(host_.hwnd)) {
+        bool listenersChanged = (prevCoreConn != clashCoreInfo_.apiConnected || prevListenerCnt != clashCoreInfo_.listeners.size());
         if (prevBanner != nextBanner || prevDriver != stats_.driverPresent) {
             Layout(bounds_);
             InvalidateRect(host_.hwnd, &bounds_, FALSE);
-        } else if (listChanged) {
+        } else if (listChanged || telChanged) {
             InvalidateRect(host_.hwnd, &bounds_, FALSE);
         } else {
             InvalidateRect(host_.hwnd, &rcEngineCard_, FALSE);
+            if (listenersChanged) InvalidateRect(host_.hwnd, &rcGroupsCard_, FALSE);
         }
     }
 }
@@ -629,22 +943,28 @@ void ProcessProxyView::Layout(const RECT& rc) {
 
     int gap = res.S(12);
     int pad = res.S(16);
+    int availW = std::max(res.S(320), W - pad * 2);
 
-    bool hasBanner = (!host_.isAdmin) || (!stats_.driverPresent) || stats_.clashTunEnabled || (stats_.state == ProcessProxyState::Running && !stats_.clashSnifferEnabled);
-    int engineH = res.S(hasBanner ? 248 : 204);
+    BannerKind bk = DetermineBannerKind();
+    bool hasBanner = (bk != BannerKind::None);
+    int bannerH = hasBanner ? (res.S(36) + res.S(8)) : 0;
+    int advH = advancedExpanded_ ? (res.S(84) + res.S(8)) : 0;
+    int engineH = res.S(232) + bannerH + advH;
+    int maxEngineH = std::max(res.S(200), H - res.S(180));
+    engineH = std::min(engineH, maxEngineH);
     rcEngineCard_ = { rc.left, rc.top, rc.right, rc.top + engineH };
 
     // 底部主从双栏卡片：左栏「策略分组」 + 右栏「当前策略下的进程与目录」
     int bottomTop = rcEngineCard_.bottom + gap;
-    int leftW = std::clamp(W * 28 / 100, res.S(278), res.S(340));
+    int leftW = std::clamp(W * 28 / 100, res.S(276), res.S(346));
     rcGroupsCard_ = { rc.left, bottomTop, rc.left + leftW, rc.bottom };
     rcRulesCard_  = { rcGroupsCard_.right + gap, bottomTop, rc.right, rc.bottom };
 
     // 引擎总开关（右上角）
     int tglW = res.S(42), tglH = res.S(22);
-    rcMasterToggle_ = { rcEngineCard_.right - pad - tglW, rcEngineCard_.top + res.S(18), rcEngineCard_.right - pad, rcEngineCard_.top + res.S(18) + tglH };
+    rcMasterToggle_ = { rcEngineCard_.right - pad - tglW, rcEngineCard_.top + res.S(16), rcEngineCard_.right - pad, rcEngineCard_.top + res.S(16) + tglH };
 
-    int cy = rcEngineCard_.top + res.S(58);
+    int cy = rcEngineCard_.top + res.S(56);
     if (hasBanner) {
         rcBanner_ = { rcEngineCard_.left + pad, cy, rcEngineCard_.right - pad, cy + res.S(36) };
         int bh = res.S(26);
@@ -652,67 +972,199 @@ void ProcessProxyView::Layout(const RECT& rc) {
         if (btnElevate_) {
             int bw = res.S(104);
             VirtualListView::SetChildRect(btnElevate_, rcBanner_.right - res.S(8) - bw, by, bw, bh);
-            ShowWindow(btnElevate_, (visible_ && !host_.isAdmin) ? SW_SHOW : SW_HIDE);
+            ShowWindow(btnElevate_, (visible_ && bk == BannerKind::NoAdmin) ? SW_SHOW : SW_HIDE);
         }
-        bool showDrvBtns = visible_ && host_.isAdmin && !stats_.driverPresent;
-        int refW = res.S(88);
+        int refW = res.S(84);
         int dlW = res.S(92);
+        int startW = res.S(104);
         if (btnRefreshDrv_) {
             VirtualListView::SetChildRect(btnRefreshDrv_, rcBanner_.right - res.S(8) - refW, by, refW, bh);
-            ShowWindow(btnRefreshDrv_, showDrvBtns ? SW_SHOW : SW_HIDE);
+            ShowWindow(btnRefreshDrv_, (visible_ && (bk == BannerKind::DriverMissing || bk == BannerKind::DriverStopped)) ? SW_SHOW : SW_HIDE);
         }
         if (btnDownloadDrv_) {
             VirtualListView::SetChildRect(btnDownloadDrv_, rcBanner_.right - res.S(8) - refW - res.S(6) - dlW, by, dlW, bh);
-            ShowWindow(btnDownloadDrv_, showDrvBtns ? SW_SHOW : SW_HIDE);
+            ShowWindow(btnDownloadDrv_, (visible_ && bk == BannerKind::DriverMissing) ? SW_SHOW : SW_HIDE);
         }
-        cy = rcBanner_.bottom + res.S(10);
+        if (btnStartDrv_) {
+            VirtualListView::SetChildRect(btnStartDrv_, rcBanner_.right - res.S(8) - refW - res.S(6) - startW, by, startW, bh);
+            ShowWindow(btnStartDrv_, (visible_ && bk == BannerKind::DriverStopped) ? SW_SHOW : SW_HIDE);
+        }
+        cy = rcBanner_.bottom + res.S(8);
     } else {
         rcBanner_ = {};
         if (btnElevate_) ShowWindow(btnElevate_, SW_HIDE);
         if (btnDownloadDrv_) ShowWindow(btnDownloadDrv_, SW_HIDE);
+        if (btnStartDrv_) ShowWindow(btnStartDrv_, SW_HIDE);
         if (btnRefreshDrv_) ShowWindow(btnRefreshDrv_, SW_HIDE);
     }
 
-    // 网关配置行：[自动探测 Clash | 手动指定] [Host] [Port] [局域网直通开关] [检测网关] [应用网关]
+    // 网关主配置行：[自动探测 Clash | 手动指定] [Host] [Port] ...... [高级选项 ▾] [检测网关] [应用网关]
+    HDC hdc = GetDC(host_.hwnd);
+    HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontSmall) : nullptr;
+    auto measureWith = [&](HFONT f, const std::wstring& txt, int minW) {
+        SIZE sz{ minW, res.S(16) };
+        if (hdc) {
+            SelectObject(hdc, f ? f : res.fontSmall);
+            GetTextExtentPoint32W(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
+        }
+        return std::max<int>(minW, static_cast<int>(sz.cx));
+    };
+    auto measureW = [&](const std::wstring& txt, int minW) {
+        return measureWith(res.fontSmall, txt, minW);
+    };
+    auto measureBoldW = [&](const std::wstring& txt, int minW) {
+        return measureWith(res.fontSmallBold ? res.fontSmallBold : res.fontSmall, txt, minW);
+    };
+
+    bool compact = (availW < res.S(780));
     int rowH = res.S(30);
     int x = rcEngineCard_.left + pad;
-    int modeW0 = res.S(164), modeW1 = res.S(118);
+    int modeW0 = measureBoldW(Localization::TW("Redirect.ModeAuto"), res.S(112)) + res.S(compact ? 18 : 26);
+    int modeW1 = measureBoldW(Localization::TW("Redirect.ModeManual"), res.S(78)) + res.S(compact ? 18 : 26);
     rcGwModeBtns_[0] = { x, cy, x + modeW0, cy + rowH };
-    x += modeW0 + res.S(4);
+    x += modeW0 + res.S(6);
     rcGwModeBtns_[1] = { x, cy, x + modeW1, cy + rowH };
-    x += modeW1 + res.S(12);
+    x += modeW1 + res.S(10);
 
-    int hostW = res.S(126);
-    int portW = res.S(70);
-    rcHostBox_ = { x, cy, x + hostW, cy + rowH };
-    x += hostW + res.S(8);
-    rcPortBox_ = { x, cy, x + portW, cy + rowH };
-    x += portW + res.S(14);
-
-    if (editHost_) {
-        VirtualListView::SetChildRect(editHost_, rcHostBox_.left + res.S(8), rcHostBox_.top + res.S(5), hostW - res.S(16), res.S(20));
-    }
-    if (editPort_) {
-        VirtualListView::SetChildRect(editPort_, rcPortBox_.left + res.S(8), rcPortBox_.top + res.S(5), portW - res.S(16), res.S(20));
-    }
-
-    // 右侧网关按钮（充足宽度，确保「应用网关」「检测网关」零截断）
     int rx = rcEngineCard_.right - pad;
-    int applyW = res.S(96);
-    int testW = res.S(96);
+    int applyW = std::max<int>(res.S(compact ? 80 : 92), measureW(Localization::TW("Redirect.ApplyGateway"), res.S(60)) + res.S(22));
+    int testW  = std::max<int>(res.S(compact ? 82 : 92), measureW(Localization::TW("Redirect.TestGateway"), res.S(60)) + res.S(22));
+    int advW   = std::max<int>(res.S(compact ? 84 : 94), measureBoldW(Localization::TW("Redirect.AdvancedToggle") + L" \x25BE", res.S(64)) + res.S(24));
     rx -= applyW;
     if (btnApplyGw_) VirtualListView::SetChildRect(btnApplyGw_, rx, cy, applyW, rowH);
-    rx -= res.S(8) + testW;
+    rx -= res.S(6) + testW;
     if (btnTestGw_) VirtualListView::SetChildRect(btnTestGw_, rx, cy, testW, rowH);
-    lanLblRight_ = rx - res.S(10);
+    rx -= res.S(6) + advW;
+    rcAdvancedBtn_ = { rx, cy, rx + advW, cy + rowH };
 
-    // 局域网直通开关放在 Port 与测试按钮之间的可用空间
-    int lanTglW = res.S(38), lanTglH = res.S(20);
-    rcTglBypassLan_ = { x, cy + (rowH - lanTglH) / 2, x + lanTglW, cy + (rowH + lanTglH) / 2 };
+    int rawAvail = static_cast<int>(rcAdvancedBtn_.left) - res.S(10) - x;
+    int portW = std::min<int>(res.S(72), std::max<int>(res.S(50), rawAvail / 3));
+    int hostW = std::min<int>(res.S(154), std::max<int>(res.S(72), rawAvail - portW - res.S(6)));
+    rcHostBox_ = { x, cy, x + hostW, cy + rowH };
+    rcPortBox_ = { rcHostBox_.right + res.S(6), cy, rcHostBox_.right + res.S(6) + portW, cy + rowH };
+
+    int topEditH = res.S(20);
+    int topEditOff = (rowH - topEditH) / 2;
+    if (editHost_) {
+        VirtualListView::SetChildRect(editHost_, rcHostBox_.left + res.S(10), rcHostBox_.top + topEditOff, std::max(20, hostW - res.S(20)), topEditH);
+    }
+    if (editPort_) {
+        VirtualListView::SetChildRect(editPort_, rcPortBox_.left + res.S(10), rcPortBox_.top + topEditOff, std::max(20, portW - res.S(20)), topEditH);
+    }
+    cy += rowH + res.S(8);
+
+    // 保护与策略行：[局域网直通 toggle] [本地 SNI / Host 嗅探 toggle] [Fail-Closed | Fail-Open] [诊断摘要]
+    int row2H = res.S(30);
+    int smTglW = res.S(38), smTglH = res.S(20);
+    int r2x = rcEngineCard_.left + pad;
+
+    rcTglBypassLan_ = { r2x, cy + (row2H - smTglH) / 2, r2x + smTglW, cy + (row2H + smTglH) / 2 };
+    int lanTxtW = measureW(Localization::TW("Redirect.BypassLan"), res.S(96));
+    lanLblRight_ = rcTglBypassLan_.right + res.S(8) + lanTxtW;
+    r2x = lanLblRight_ + res.S(16);
+
+    rcTglLocalSniff_ = { r2x, cy + (row2H - smTglH) / 2, r2x + smTglW, cy + (row2H + smTglH) / 2 };
+    int sniffTxtW = measureW(Localization::TW("Redirect.LocalSniff"), res.S(112));
+    sniffLblRight_ = rcTglLocalSniff_.right + res.S(8) + sniffTxtW;
+    r2x = sniffLblRight_ + res.S(16);
+
+    // 按实际绘制所用的粗体字形精确度量按钮文本宽度并预留充足左右内边距，彻底消除省略号截断
+    int fpW0 = measureBoldW(Localization::TW("Redirect.FailPolicy.Closed"), res.S(120)) + res.S(28);
+    int fpW1 = measureBoldW(Localization::TW("Redirect.FailPolicy.Open"), res.S(110)) + res.S(28);
+    int fpGap = res.S(6);
+    int fpMaxRight = rcEngineCard_.right - pad;
+    if (r2x + fpW0 + fpGap + fpW1 > fpMaxRight) {
+        int fpAvail = std::max(res.S(160), fpMaxRight - r2x - fpGap);
+        int sum = std::max(1, fpW0 + fpW1);
+        fpW0 = fpAvail * fpW0 / sum;
+        fpW1 = fpAvail - fpW0;
+    }
+    rcFailPolicyBtns_[0] = { r2x, cy, r2x + fpW0, cy + row2H };
+    rcFailPolicyBtns_[1] = { rcFailPolicyBtns_[0].right + fpGap, cy, rcFailPolicyBtns_[0].right + fpGap + fpW1, cy + row2H };
+    rcRow2Meta_ = { rcFailPolicyBtns_[1].right + res.S(12), cy, fpMaxRight, cy + row2H };
+    cy += row2H + res.S(8);
+
+    // 可折叠高级网关与网络选项区（SOCKS5 认证、DNS 重写上游、自定义直连绕过 CIDR）
+    if (advancedExpanded_) {
+        int advPanelH = res.S(84);
+        rcAdvancedPanel_ = { rcEngineCard_.left + pad, cy, rcEngineCard_.right - pad, cy + advPanelH };
+        int apPadX = res.S(12);
+        int aRowH = res.S(30);
+        int ay1 = rcAdvancedPanel_.top + res.S(9);
+        int ay2 = ay1 + aRowH + res.S(6);
+        int ax = rcAdvancedPanel_.left + apPadX;
+        int ar = rcAdvancedPanel_.right - apPadX;
+        int apW = std::max(res.S(280), ar - ax);
+
+        int lblUserW = measureW(Localization::TW("Redirect.SocksUser"), res.S(70)) + res.S(8);
+        int lblPassW = measureW(Localization::TW("Redirect.SocksPass"), res.S(68)) + res.S(8);
+        int lblDnsW  = measureW(Localization::TW("Redirect.DnsUpstream"), res.S(74)) + res.S(8);
+        int lblCidrW = measureW(Localization::TW("Redirect.CustomBypassCidrs"), res.S(120)) + res.S(10);
+
+        int editsAvail = std::max(res.S(180), apW - lblUserW - lblPassW - lblDnsW - res.S(28));
+        int userW = editsAvail * 34 / 100;
+        int passW = editsAvail * 36 / 100;
+        int dnsW  = std::max(res.S(64), editsAvail - userW - passW);
+
+        int ux = ax + lblUserW;
+        rcSocksUserBox_ = { ux, ay1, ux + userW, ay1 + aRowH };
+        int px = rcSocksUserBox_.right + res.S(14) + lblPassW;
+        rcSocksPassBox_ = { px, ay1, px + passW, ay1 + aRowH };
+        rcSocksPassEye_ = { rcSocksPassBox_.right - res.S(26), ay1 + res.S(4), rcSocksPassBox_.right - res.S(4), ay1 + aRowH - res.S(4) };
+        int dx = rcSocksPassBox_.right + res.S(14) + lblDnsW;
+        rcDnsUpstreamBox_ = { dx, ay1, std::min(ar, dx + dnsW), ay1 + aRowH };
+
+        int cx = ax + lblCidrW;
+        rcCustomCidrsBox_ = { cx, ay2, ar, ay2 + aRowH };
+
+        rcSocksUserTip_   = { ax, ay1, rcSocksUserBox_.right, ay1 + aRowH };
+        rcSocksPassTip_   = { rcSocksUserBox_.right + res.S(12), ay1, rcSocksPassBox_.right, ay1 + aRowH };
+        rcDnsUpstreamTip_ = { rcSocksPassBox_.right + res.S(12), ay1, rcDnsUpstreamBox_.right, ay1 + aRowH };
+        rcCustomCidrsTip_ = { ax, ay2, ar, ay2 + aRowH };
+
+        int eH = res.S(20);
+        int eOff = (aRowH - eH) / 2;
+        if (editSocksUser_) {
+            VirtualListView::SetChildRect(editSocksUser_, rcSocksUserBox_.left + res.S(10), ay1 + eOff, std::max(24, static_cast<int>(rcSocksUserBox_.right - rcSocksUserBox_.left) - res.S(20)), eH);
+            ShowWindow(editSocksUser_, visible_ ? SW_SHOW : SW_HIDE);
+        }
+        if (editSocksPass_) {
+            VirtualListView::SetChildRect(editSocksPass_, rcSocksPassBox_.left + res.S(10), ay1 + eOff, std::max(24, static_cast<int>(rcSocksPassEye_.left - rcSocksPassBox_.left) - res.S(14)), eH);
+            ShowWindow(editSocksPass_, visible_ ? SW_SHOW : SW_HIDE);
+        }
+        if (editDnsUpstream_) {
+            VirtualListView::SetChildRect(editDnsUpstream_, rcDnsUpstreamBox_.left + res.S(10), ay1 + eOff, std::max(24, static_cast<int>(rcDnsUpstreamBox_.right - rcDnsUpstreamBox_.left) - res.S(20)), eH);
+            ShowWindow(editDnsUpstream_, visible_ ? SW_SHOW : SW_HIDE);
+        }
+        if (editCustomCidrs_) {
+            VirtualListView::SetChildRect(editCustomCidrs_, rcCustomCidrsBox_.left + res.S(10), ay2 + eOff, std::max(40, static_cast<int>(rcCustomCidrsBox_.right - rcCustomCidrsBox_.left) - res.S(20)), eH);
+            ShowWindow(editCustomCidrs_, visible_ ? SW_SHOW : SW_HIDE);
+        }
+        cy = rcAdvancedPanel_.bottom + res.S(8);
+    } else {
+        rcAdvancedPanel_ = {};
+        rcSocksUserBox_ = {};
+        rcSocksPassBox_ = {};
+        rcSocksPassEye_ = {};
+        rcDnsUpstreamBox_ = {};
+        rcCustomCidrsBox_ = {};
+        rcSocksUserTip_ = {};
+        rcSocksPassTip_ = {};
+        rcDnsUpstreamTip_ = {};
+        rcCustomCidrsTip_ = {};
+        for (HWND h : { editSocksUser_, editSocksPass_, editDnsUpstream_, editCustomCidrs_ }) {
+            if (h) ShowWindow(h, SW_HIDE);
+        }
+    }
+
+    if (hdc) {
+        if (oldF) SelectObject(hdc, oldF);
+        ReleaseDC(host_.hwnd, hdc);
+    }
 
     // 4 张精简状态 KPI 小卡
-    int kpiY = cy + rowH + res.S(14);
-    int kpiH = std::max(res.S(48), static_cast<int>(rcEngineCard_.bottom - pad - kpiY));
+    int kpiY = cy + res.S(2);
+    int kpiH = std::max(res.S(46), static_cast<int>(rcEngineCard_.bottom - pad - kpiY));
     int kpiGap = res.S(10);
     int kpiW = (W - pad * 2 - kpiGap * 3) / 4;
     for (int i = 0; i < 4; ++i) {
@@ -720,23 +1172,33 @@ void ProcessProxyView::Layout(const RECT& rc) {
         rcKpiCards_[i] = { kx, kpiY, (i == 3) ? (rcEngineCard_.right - pad) : (kx + kpiW), kpiY + kpiH };
     }
 
-    // 左侧策略分组卡片排布（新建 / 导入 / 导出）
-    int rHdrH = res.S(48);
-    int btnH = res.S(30);
+    // 左侧策略分组卡片排布（头部 + 分组列表 + 底部 Clash listeners 提示栏）
+    int rHdrH = res.S(46);
+    int btnH = res.S(28);
     int btnY = rcGroupsCard_.top + (rHdrH - btnH) / 2;
-    int gx = rcGroupsCard_.right - res.S(12);
+    int gx = rcGroupsCard_.right - res.S(10);
     auto placeGrpBtn = [&](HWND b, int w) {
         gx -= w;
         if (b) VirtualListView::SetChildRect(b, gx, btnY, w, btnH);
-        gx -= res.S(6);
+        gx -= res.S(5);
     };
-    placeGrpBtn(btnExportGroup_, res.S(52));
-    placeGrpBtn(btnImportGroup_, res.S(52));
-    placeGrpBtn(btnNewGroup_, res.S(52));
+    placeGrpBtn(btnExportGroup_, res.S(50));
+    placeGrpBtn(btnImportGroup_, res.S(50));
+    placeGrpBtn(btnNewGroup_, res.S(50));
+
+    int listenersBarH = res.S(28);
+    rcListenersBar_ = {
+        rcGroupsCard_.left + res.S(1),
+        std::max<int>(rcGroupsCard_.top + rHdrH + res.S(24), static_cast<int>(rcGroupsCard_.bottom - listenersBarH - res.S(1))),
+        rcGroupsCard_.right - res.S(1),
+        rcGroupsCard_.bottom - res.S(1)
+    };
+
     if (lvGroups_) {
+        int glvTop = rcGroupsCard_.top + rHdrH;
         int glvW = std::max(10, static_cast<int>(rcGroupsCard_.right - rcGroupsCard_.left - res.S(2)));
-        int glvH = std::max(10, static_cast<int>(rcGroupsCard_.bottom - rcGroupsCard_.top - rHdrH - res.S(2)));
-        VirtualListView::SetChildRect(lvGroups_, rcGroupsCard_.left + res.S(1), rcGroupsCard_.top + rHdrH, glvW, glvH);
+        int glvH = std::max(10, static_cast<int>(rcListenersBar_.top - glvTop));
+        VirtualListView::SetChildRect(lvGroups_, rcGroupsCard_.left + res.S(1), glvTop, glvW, glvH);
         VirtualListView::FitColumnsToWidth(lvGroups_, {
             { 0.00, res.S(48), res.S(50) },
             { 1.00, res.S(120), 0 }
@@ -750,10 +1212,10 @@ void ProcessProxyView::Layout(const RECT& rc) {
         if (b) VirtualListView::SetChildRect(b, rrx, btnY, w, btnH);
         rrx -= res.S(8);
     };
-    placeRuleBtn(btnDelete_, res.S(68));
-    placeRuleBtn(btnEdit_, res.S(68));
-    placeRuleBtn(btnAddDir_, res.S(90));
-    placeRuleBtn(btnAddApp_, res.S(90));
+    placeRuleBtn(btnDelete_, res.S(64));
+    placeRuleBtn(btnEdit_, res.S(64));
+    placeRuleBtn(btnAddDir_, res.S(86));
+    placeRuleBtn(btnAddApp_, res.S(86));
 
     if (lvRules_) {
         int rlvW = std::max(10, static_cast<int>(rcRulesCard_.right - rcRulesCard_.left - res.S(2)));
@@ -761,13 +1223,15 @@ void ProcessProxyView::Layout(const RECT& rc) {
         VirtualListView::SetChildRect(lvRules_, rcRulesCard_.left + res.S(1), rcRulesCard_.top + rHdrH, rlvW, rlvH);
         VirtualListView::FitColumnsToWidth(lvRules_, {
             { 0.00, res.S(48),  res.S(50) },  // Enabled toggle switch
-            { 0.42, res.S(200), 0 },          // Target
-            { 0.14, res.S(96),  res.S(146) }, // Mode
-            { 0.16, res.S(112), res.S(160) }, // Protocols
-            { 0.10, res.S(82),  res.S(116) }, // Children
-            { 0.18, res.S(96),  0 }           // Note
+            { 0.28, res.S(156), 0 },          // Target
+            { 0.10, res.S(76),  res.S(102) }, // Action badge
+            { 0.11, res.S(82),  res.S(130) }, // Mode
+            { 0.13, res.S(92),  res.S(146) }, // Protocols / Direct Bypass
+            { 0.17, res.S(116), res.S(184) }, // Hits / Active / Fail
+            { 0.21, res.S(104), 0 }           // Note / Last Match / Error
         }, rlvW, res.dpi);
     }
+    SyncTooltips();
 }
 
 void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
@@ -783,65 +1247,159 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
 
     int pad = res.S(16);
 
-    // 1. 引擎卡片标题、扁平语义状态文案与网关测试结果提示（不使用椭圆彩色胶囊）
+    // 1. 引擎卡片标题、语义状态文案、驱动版本状态与网关测试结果
     HGDIOBJ oldF = SelectObject(hdc, res.fontHeader);
     SetTextColor(hdc, pal.textPrimary);
     std::wstring title = Localization::TW("Redirect.EngineTitle");
     SIZE titleSz{};
     GetTextExtentPoint32W(hdc, title.c_str(), static_cast<int>(title.size()), &titleSz);
-    RECT titleRc{ rcEngineCard_.left + pad, rcEngineCard_.top + res.S(12), rcEngineCard_.left + pad + titleSz.cx + res.S(6), rcEngineCard_.top + res.S(34) };
+    RECT titleRc{ rcEngineCard_.left + pad, rcEngineCard_.top + res.S(11), rcEngineCard_.left + pad + titleSz.cx + res.S(6), rcEngineCard_.top + res.S(33) };
     DrawTextW(hdc, title.c_str(), -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    std::wstring stateText = L"·  " + Localization::TW(stats_.statusKey.empty() ? "Redirect.State.Stopped" : stats_.statusKey);
-    if (!stats_.statusDetail.empty() && stats_.state == ProcessProxyState::Error) {
+    std::string stateKey = stats_.statusKey;
+    if (stateKey.empty()) {
+        switch (stats_.state) {
+            case ProcessProxyState::Running:            stateKey = stats_.failOpenActive ? "Redirect.State.FailOpen" : "Redirect.State.Running"; break;
+            case ProcessProxyState::DriverMissing:      stateKey = "Redirect.State.DriverMissing"; break;
+            case ProcessProxyState::NeedAdmin:          stateKey = "Redirect.State.NeedAdmin"; break;
+            case ProcessProxyState::GatewayUnavailable: stateKey = "Redirect.State.GatewayUnavailable"; break;
+            case ProcessProxyState::WaitingForAdapter:  stateKey = "Redirect.State.WaitingForAdapter"; break;
+            case ProcessProxyState::Degraded:           stateKey = "Redirect.State.Degraded"; break;
+            case ProcessProxyState::Error:              stateKey = "Redirect.State.Error"; break;
+            default:                                    stateKey = "Redirect.State.Stopped"; break;
+        }
+    }
+    std::wstring stateText = L"·  " + Localization::TW(stateKey);
+    if (stats_.failOpenActive && stats_.state == ProcessProxyState::Running) {
+        stateText += L" (" + Localization::TW("Redirect.State.FailOpen") + L")";
+    } else if (!stats_.statusDetail.empty() &&
+               (stats_.state == ProcessProxyState::Error ||
+                stats_.state == ProcessProxyState::GatewayUnavailable ||
+                stats_.state == ProcessProxyState::Degraded)) {
         stateText += L" (" + Utf8ToWide(stats_.statusDetail) + L")";
     }
+
     SelectObject(hdc, res.fontSmallBold);
     SIZE stSz{};
     GetTextExtentPoint32W(hdc, stateText.c_str(), static_cast<int>(stateText.size()), &stSz);
     COLORREF stFg = pal.textSecondary;
     if (stats_.state == ProcessProxyState::Running) {
-        stFg = pal.successFg;
-    } else if (stats_.state == ProcessProxyState::NeedAdmin || stats_.state == ProcessProxyState::DriverMissing || stats_.state == ProcessProxyState::Error) {
+        stFg = stats_.failOpenActive ? pal.warnFg : pal.successFg;
+    } else if (stats_.state == ProcessProxyState::WaitingForAdapter || stats_.state == ProcessProxyState::Degraded) {
+        stFg = pal.warnFg;
+    } else if (stats_.state == ProcessProxyState::NeedAdmin ||
+               stats_.state == ProcessProxyState::DriverMissing ||
+               stats_.state == ProcessProxyState::GatewayUnavailable ||
+               stats_.state == ProcessProxyState::Error) {
         stFg = pal.dangerFg;
     }
-    RECT stRc{ titleRc.right + res.S(4), rcEngineCard_.top + res.S(12),
+    RECT stRc{ titleRc.right + res.S(4), rcEngineCard_.top + res.S(11),
                std::min<int>(rcMasterToggle_.left - res.S(12), titleRc.right + res.S(8) + stSz.cx),
-               rcEngineCard_.top + res.S(34) };
+               rcEngineCard_.top + res.S(33) };
     SetTextColor(hdc, stFg);
-    DrawTextW(hdc, stateText.c_str(), -1, &stRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextW(hdc, stateText.c_str(), -1, &stRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    // 驱动版本/服务状态紧凑标签（紧接引擎状态后）
+    int afterStateX = stRc.right + res.S(8);
+    if (rcMasterToggle_.left - afterStateX > res.S(110)) {
+        std::wstring drvTag;
+        COLORREF drvFg = pal.textMuted;
+        bool drvInstalled = stats_.driverInstalled || stats_.driverPresent;
+        bool drvRunning = stats_.driverRunning || stats_.driverPresent;
+        if (!host_.isAdmin) {
+            drvTag = Localization::TW("Redirect.DriverAccessDeniedBadge");
+            drvFg = pal.warnFg;
+        } else if (drvRunning) {
+            drvTag = !stats_.driverVersion.empty()
+                ? Localization::F1W("Redirect.DriverRunningVerBadge", Utf8ToWide(stats_.driverVersion))
+                : Localization::TW("Redirect.DriverRunningBadge");
+            drvFg = pal.textSecondary;
+        } else if (drvInstalled) {
+            drvTag = Localization::TW("Redirect.DriverStoppedBadge");
+            drvFg = pal.warnFg;
+        } else {
+            drvTag = Localization::TW("Redirect.DriverMissingBadge");
+            drvFg = pal.dangerFg;
+        }
+        drvTag = L"·  " + drvTag;
+        SelectObject(hdc, res.fontSmall);
+        SIZE dSz{};
+        GetTextExtentPoint32W(hdc, drvTag.c_str(), static_cast<int>(drvTag.size()), &dSz);
+        RECT dRc{ afterStateX, rcEngineCard_.top + res.S(11),
+                  std::min<int>(rcMasterToggle_.left - res.S(12), afterStateX + dSz.cx + res.S(4)),
+                  rcEngineCard_.top + res.S(33) };
+        SetTextColor(hdc, drvFg);
+        DrawTextW(hdc, drvTag.c_str(), -1, &dRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        afterStateX = dRc.right + res.S(10);
+    }
 
     // 网关测试结果置于引擎标题行右侧空闲区域（总开关左侧）
-    if (!testResultText_.empty() && rcMasterToggle_.left - stRc.right > res.S(100)) {
+    if (!testResultText_.empty() && rcMasterToggle_.left - afterStateX > res.S(90)) {
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, testResultOk_ ? pal.successFg : pal.dangerFg);
-        RECT tr{ stRc.right + res.S(14), rcEngineCard_.top + res.S(12), rcMasterToggle_.left - res.S(14), rcEngineCard_.top + res.S(34) };
-        DrawTextW(hdc, testResultText_.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT tr{ afterStateX, rcEngineCard_.top + res.S(11), rcMasterToggle_.left - res.S(14), rcEngineCard_.top + res.S(33) };
+        DrawTextW(hdc, testResultText_.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     // 副标题说明
     SelectObject(hdc, res.fontSmall);
     SetTextColor(hdc, pal.textSecondary);
-    RECT descRc{ rcEngineCard_.left + pad, rcEngineCard_.top + res.S(35), rcMasterToggle_.left - res.S(12), rcEngineCard_.top + res.S(53) };
-    DrawTextW(hdc, Localization::TW("Redirect.EngineDesc").c_str(), -1, &descRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    RECT descRc{ rcEngineCard_.left + pad, rcEngineCard_.top + res.S(34), rcMasterToggle_.left - res.S(12), rcEngineCard_.top + res.S(52) };
+    DrawTextW(hdc, Localization::TW("Redirect.EngineDesc").c_str(), -1, &descRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     // 总开关（左右滑动动效）
     DrawFluentToggleProgressAA(g, rcMasterToggle_, GetToggleProgress("master", draft_.enabled), hoveredToggle_ == 0, false, res.dpi);
 
-    // 2. 条件提示横幅（提权 / 缺驱动 / TUN 冲突 / Sniffer 建议）
-    if (rcBanner_.bottom > rcBanner_.top) {
-        bool isError = (!host_.isAdmin) || (!stats_.driverPresent);
-        bool isWarn = stats_.clashTunEnabled;
+    // 2. 条件诊断与冲突提示横幅
+    BannerKind bk = DetermineBannerKind();
+    if (rcBanner_.bottom > rcBanner_.top && bk != BannerKind::None) {
+        bool isError = (bk == BannerKind::NoAdmin || bk == BannerKind::DriverMissing);
+        bool isWarn = (bk == BannerKind::DriverStopped ||
+                       bk == BannerKind::TunConflict ||
+                       bk == BannerKind::DegradedOrFailOpen);
         COLORREF bBg = isError ? pal.dangerSoft : (isWarn ? pal.warnSoft : pal.bgSurfaceAlt);
         COLORREF bBd = isError ? pal.dangerBorder : (isWarn ? pal.warnBorder : pal.borderSubtle);
         COLORREF bFg = isError ? pal.dangerFg : (isWarn ? pal.warnFg : pal.textSecondary);
         DrawRoundRectAA(g, rcBanner_, res.Sf(6.0f), ToGpColor(bBg), ToGpColor(bBd), 1.0f);
 
         std::wstring msg;
-        if (!host_.isAdmin) msg = Localization::TW("Redirect.WarnNoAdmin");
-        else if (!stats_.driverPresent) msg = Localization::TW("Redirect.WarnNoDriver");
-        else if (stats_.clashTunEnabled) msg = Localization::TW("Redirect.WarnTunOn");
-        else msg = Localization::TW("Redirect.HintSnifferOff");
+        int rightReserve = res.S(10);
+        switch (bk) {
+            case BannerKind::NoAdmin:
+                msg = Localization::TW("Redirect.WarnNoAdmin");
+                rightReserve = res.S(120);
+                break;
+            case BannerKind::DriverMissing:
+                msg = Localization::TW("Redirect.WarnNoDriver");
+                rightReserve = res.S(196);
+                break;
+            case BannerKind::DriverStopped:
+                msg = !stats_.driverDetail.empty()
+                    ? Localization::F1W("Redirect.WarnDriverStoppedDetail", Utf8ToWide(stats_.driverDetail))
+                    : Localization::TW("Redirect.WarnDriverStopped");
+                rightReserve = res.S(208);
+                break;
+            case BannerKind::TunConflict:
+                msg = Localization::TW("Redirect.WarnTunOn");
+                break;
+            case BannerKind::DegradedOrFailOpen: {
+                std::wstring detail;
+                if (!stats_.statusDetail.empty()) detail = Utf8ToWide(stats_.statusDetail);
+                else if (!stats_.lastRelayError.empty()) detail = Utf8ToWide(stats_.lastRelayError);
+                else if (stats_.failOpenActive) detail = Localization::TW("Redirect.State.FailOpen");
+                else detail = Localization::TW(stateKey);
+                msg = Localization::F1W("Redirect.WarnDegraded", detail);
+                break;
+            }
+            case BannerKind::SnifferOff:
+                msg = Localization::TW("Redirect.HintSnifferOff");
+                break;
+            case BannerKind::SnifferOverrideOff:
+                msg = Localization::TW("Redirect.HintSnifferOverrideOff");
+                break;
+            default:
+                break;
+        }
 
         float icSz = res.Sf(14.0f);
         DrawVectorIcon(g, VectorIconId::Alert,
@@ -849,45 +1407,134 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             static_cast<float>(rcBanner_.top) + (rcBanner_.bottom - rcBanner_.top - icSz) * 0.5f,
             icSz, bFg, 1.5f);
 
-        int textRight = rcBanner_.right - res.S(10);
-        if (!host_.isAdmin) textRight = rcBanner_.right - res.S(122);
-        else if (!stats_.driverPresent) textRight = rcBanner_.right - res.S(202);
-        RECT msgRc{ rcBanner_.left + res.S(30), rcBanner_.top, textRight, rcBanner_.bottom };
+        RECT msgRc{ rcBanner_.left + res.S(30), rcBanner_.top, rcBanner_.right - rightReserve, rcBanner_.bottom };
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, bFg);
-        DrawTextW(hdc, msg.c_str(), -1, &msgRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextW(hdc, msg.c_str(), -1, &msgRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    // 3. 网关模式分段按钮 + 输入框外框 + 局域网直通开关
+    // 3. 网关模式分段按钮 + 输入框外框 + 高级选项展开按钮
     for (int i = 0; i < 2; ++i) {
         bool active = (i == 0 ? draft_.autoDetectGateway : !draft_.autoDetectGateway);
         bool hov = (hoveredGwMode_ == i);
-        DrawRoundRectAA(g, rcGwModeBtns_[i], res.Sf(5.0f),
-            ToGpColor(active ? acc.soft : (hov ? pal.bgHover : pal.bgSurfaceAlt)),
-            ToGpColor(active ? acc.base : pal.borderSubtle), 1.0f);
+        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurface);
+        COLORREF bd = active ? acc.base : pal.borderStrong;
+        DrawRoundRectAA(g, rcGwModeBtns_[i], res.Sf(6.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
         SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
-        SetTextColor(hdc, active ? acc.base : pal.textSecondary);
-        RECT tr = rcGwModeBtns_[i];
-        DrawTextW(hdc, Localization::TW(i == 0 ? "Redirect.ModeAuto" : "Redirect.ModeManual").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(hdc, active ? acc.base : pal.textBody);
+        RECT tr{ rcGwModeBtns_[i].left + res.S(6), rcGwModeBtns_[i].top, rcGwModeBtns_[i].right - res.S(6), rcGwModeBtns_[i].bottom };
+        DrawTextW(hdc, Localization::TW(i == 0 ? "Redirect.ModeAuto" : "Redirect.ModeManual").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     bool manualMode = !draft_.autoDetectGateway;
     DrawModernInputBoxAA(g, rcHostBox_, GetFocus() == editHost_, !manualMode, res.dpi);
     DrawModernInputBoxAA(g, rcPortBox_, GetFocus() == editPort_, !manualMode, res.dpi);
 
-    DrawFluentToggleProgressAA(g, rcTglBypassLan_, GetToggleProgress("lan", draft_.bypassLan), hoveredToggle_ == 1, false, res.dpi);
-    if (lanLblRight_ > rcTglBypassLan_.right + res.S(12)) {
-        RECT lanLbl{ rcTglBypassLan_.right + res.S(8), rcGwModeBtns_[0].top, lanLblRight_, rcGwModeBtns_[0].bottom };
-        SelectObject(hdc, res.fontSmall);
-        SetTextColor(hdc, pal.textPrimary);
-        DrawTextW(hdc, Localization::TW("Redirect.BypassLan").c_str(), -1, &lanLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    {
+        bool advAct = advancedExpanded_;
+        DrawRoundRectAA(g, rcAdvancedBtn_, res.Sf(6.0f),
+            ToGpColor(advAct ? acc.soft : (hoveredAdvanced_ ? pal.bgHover : pal.bgSurface)),
+            ToGpColor(advAct ? acc.base : pal.borderStrong), 1.0f);
+        SelectObject(hdc, advAct ? res.fontSmallBold : res.fontSmall);
+        SetTextColor(hdc, advAct ? acc.base : pal.textBody);
+        std::wstring advTxt = Localization::TW("Redirect.AdvancedToggle") + (advAct ? L" \x25B4" : L" \x25BE");
+        RECT atr{ rcAdvancedBtn_.left + res.S(6), rcAdvancedBtn_.top, rcAdvancedBtn_.right - res.S(6), rcAdvancedBtn_.bottom };
+        DrawTextW(hdc, advTxt.c_str(), -1, &atr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    // 4. 四个实时遥测 KPI 小卡
+    // 4. 保护与策略行：局域网直通 + 本地 SNI/Host 嗅探 + 故障策略分段 + 右侧诊断状态
+    DrawFluentToggleProgressAA(g, rcTglBypassLan_, GetToggleProgress("lan", draft_.bypassLan), hoveredToggle_ == 1, false, res.dpi);
+    {
+        RECT lanLbl{ rcTglBypassLan_.right + res.S(8), rcFailPolicyBtns_[0].top, lanLblRight_, rcFailPolicyBtns_[0].bottom };
+        SelectObject(hdc, res.fontSmall);
+        SetTextColor(hdc, pal.textPrimary);
+        DrawTextW(hdc, Localization::TW("Redirect.BypassLan").c_str(), -1, &lanLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    DrawFluentToggleProgressAA(g, rcTglLocalSniff_, GetToggleProgress("sniff", draft_.enableLocalSniff), hoveredToggle_ == 2, false, res.dpi);
+    {
+        RECT snLbl{ rcTglLocalSniff_.right + res.S(8), rcFailPolicyBtns_[0].top, sniffLblRight_, rcFailPolicyBtns_[0].bottom };
+        SelectObject(hdc, res.fontSmall);
+        SetTextColor(hdc, pal.textPrimary);
+        DrawTextW(hdc, Localization::TW("Redirect.LocalSniff").c_str(), -1, &snLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        bool active = (i == 0 ? draft_.failPolicy == ProcessProxyFailPolicy::FailClosed : draft_.failPolicy == ProcessProxyFailPolicy::FailOpen);
+        bool hov = (hoveredFailPolicy_ == i);
+        COLORREF bg = active ? (i == 1 ? pal.warnSoft : acc.soft) : (hov ? pal.bgHover : pal.bgSurface);
+        COLORREF bd = active ? (i == 1 ? pal.warnBorder : acc.base) : pal.borderStrong;
+        COLORREF fg = active ? (i == 1 ? pal.warnFg : acc.base) : pal.textBody;
+        DrawRoundRectAA(g, rcFailPolicyBtns_[i], res.Sf(6.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
+        SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
+        SetTextColor(hdc, fg);
+        RECT fpr{ rcFailPolicyBtns_[i].left + res.S(8), rcFailPolicyBtns_[i].top, rcFailPolicyBtns_[i].right - res.S(8), rcFailPolicyBtns_[i].bottom };
+        DrawTextW(hdc, Localization::TW(i == 0 ? "Redirect.FailPolicy.Closed" : "Redirect.FailPolicy.Open").c_str(),
+            -1, &fpr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    if (rcRow2Meta_.right - rcRow2Meta_.left > res.S(84)) {
+        std::wstring metaTxt;
+        COLORREF metaFg = pal.textSecondary;
+        if (stats_.relayFailCount > 0) {
+            metaTxt = !stats_.lastRelayError.empty()
+                ? Localization::F2W("Redirect.RelayFailMeta", std::to_wstring(stats_.relayFailCount), Utf8ToWide(stats_.lastRelayError))
+                : Localization::F1W("Redirect.RelayFailCountOnly", std::to_wstring(stats_.relayFailCount));
+            metaFg = pal.dangerFg;
+        } else if (stats_.state == ProcessProxyState::Running) {
+            metaTxt = Localization::TW(stats_.ipv6RelayActive ? "Redirect.Ipv6ActiveTag" : "Redirect.Ipv6InactiveTag");
+        }
+        if (!metaTxt.empty()) {
+            SelectObject(hdc, res.fontSmall);
+            SetTextColor(hdc, metaFg);
+            DrawTextW(hdc, metaTxt.c_str(), -1, &rcRow2Meta_, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+    }
+
+    // 5. 可折叠高级网络设置面板（SOCKS5 认证、DNS 上游、自定义 CIDR）
+    if (advancedExpanded_ && rcAdvancedPanel_.bottom > rcAdvancedPanel_.top) {
+        DrawRoundRectAA(g, rcAdvancedPanel_, res.Sf(6.0f), ToGpColor(pal.bgSurfaceAlt), ToGpColor(pal.borderSubtle), 1.0f);
+        SelectObject(hdc, res.fontSmall);
+        SetTextColor(hdc, pal.textSecondary);
+
+        int apLeft = rcAdvancedPanel_.left + res.S(12);
+        auto drawAdvLbl = [&](int left, int right, int top, int bottom, const char* key) {
+            if (right <= left) return;
+            RECT lr{ left, top, right, bottom };
+            DrawTextW(hdc, Localization::TW(key).c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        };
+        drawAdvLbl(apLeft, rcSocksUserBox_.left - res.S(4), rcSocksUserBox_.top, rcSocksUserBox_.bottom, "Redirect.SocksUser");
+        drawAdvLbl(rcSocksUserBox_.right + res.S(12), rcSocksPassBox_.left - res.S(4), rcSocksPassBox_.top, rcSocksPassBox_.bottom, "Redirect.SocksPass");
+        drawAdvLbl(rcSocksPassBox_.right + res.S(12), rcDnsUpstreamBox_.left - res.S(4), rcDnsUpstreamBox_.top, rcDnsUpstreamBox_.bottom, "Redirect.DnsUpstream");
+        drawAdvLbl(apLeft, rcCustomCidrsBox_.left - res.S(4), rcCustomCidrsBox_.top, rcCustomCidrsBox_.bottom, "Redirect.CustomBypassCidrs");
+
+        DrawModernInputBoxAA(g, rcSocksUserBox_, GetFocus() == editSocksUser_, false, res.dpi);
+        DrawModernInputBoxAA(g, rcSocksPassBox_, GetFocus() == editSocksPass_, false, res.dpi);
+        if (hoveredPassEye_) {
+            DrawRoundRectAA(g, rcSocksPassEye_, res.Sf(4.0f), ToGpColor(pal.bgHover), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+        }
+        DrawVectorIcon(g, VectorIconId::Eye,
+            static_cast<float>(rcSocksPassEye_.left + res.S(4)),
+            static_cast<float>(rcSocksPassEye_.top + (rcSocksPassEye_.bottom - rcSocksPassEye_.top - res.S(14)) / 2),
+            res.Sf(14.0f), socksPassVisible_ ? acc.base : pal.textMuted, 1.45f);
+
+        DrawModernInputBoxAA(g, rcDnsUpstreamBox_, GetFocus() == editDnsUpstream_, false, res.dpi);
+        DrawModernInputBoxAA(g, rcCustomCidrsBox_, GetFocus() == editCustomCidrs_, false, res.dpi);
+    }
+
+    // 6. 四个实时遥测 KPI 小卡
     std::wstring gwVal = Utf8ToWide(stats_.activeSocksHost) + L":" + std::to_wstring(stats_.activeSocksPort);
     gwVal += L" · " + Localization::TW(stats_.gatewayAutoDetected ? "Redirect.TagAuto" : "Redirect.TagManual");
+    if (stats_.state != ProcessProxyState::Stopped) {
+        if (stats_.failOpenActive) gwVal += L" · " + Localization::TW("Redirect.State.FailOpen");
+        else if (!stats_.gatewayHealthy) gwVal += L" · " + Localization::TW("Redirect.TagUnhealthy");
+    }
+
     std::wstring activeVal = L"TCP " + std::to_wstring(stats_.activeTcpFlows) + L"  ·  UDP " + std::to_wstring(stats_.activeUdpSessions);
     std::wstring totalVal  = L"TCP " + std::to_wstring(stats_.totalRedirectedTcp) + L"  ·  UDP " + std::to_wstring(stats_.totalRedirectedUdp);
+    if (stats_.relayFailCount > 0) {
+        totalVal += L"  ·  " + Localization::F1W("Redirect.TelemetryFailTag", std::to_wstring(stats_.relayFailCount));
+    }
     std::wstring bytesVal  = L"↓ " + FormatBytesW(stats_.redirectedDownBytes) + L"  ·  ↑ " + FormatBytesW(stats_.redirectedUpBytes);
 
     const char* kpiKeys[4] = { "Redirect.KpiGateway", "Redirect.KpiActive", "Redirect.KpiTotal", "Redirect.KpiBytes" };
@@ -897,33 +1544,73 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         DrawRoundRectAA(g, kr, res.Sf(6.0f), ToGpColor(pal.bgSurfaceAlt), ToGpColor(pal.borderSubtle), 1.0f);
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, pal.textSecondary);
-        RECT kl{ kr.left + res.S(10), kr.top + res.S(6), kr.right - res.S(10), kr.top + res.S(22) };
-        DrawTextW(hdc, Localization::TW(kpiKeys[i]).c_str(), -1, &kl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT kl{ kr.left + res.S(10), kr.top + res.S(5), kr.right - res.S(10), kr.top + res.S(21) };
+        DrawTextW(hdc, Localization::TW(kpiKeys[i]).c_str(), -1, &kl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
+        COLORREF valCol = pal.textPrimary;
+        if (i == 0 && stats_.state != ProcessProxyState::Stopped && (!stats_.gatewayHealthy || stats_.failOpenActive)) {
+            valCol = stats_.failOpenActive ? pal.warnFg : pal.dangerFg;
+        } else if (i == 1 && (stats_.activeTcpFlows > 0 || stats_.activeUdpSessions > 0)) {
+            valCol = acc.base;
+        } else if (i == 2 && stats_.relayFailCount > 0) {
+            valCol = pal.dangerFg;
+        }
         SelectObject(hdc, res.fontMedium);
-        SetTextColor(hdc, (i == 1 && (stats_.activeTcpFlows > 0 || stats_.activeUdpSessions > 0)) ? acc.base : pal.textPrimary);
-        RECT kv{ kr.left + res.S(10), kr.top + res.S(24), kr.right - res.S(10), kr.bottom - res.S(6) };
-        DrawTextW(hdc, kpiVals[i].c_str(), -1, &kv, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SetTextColor(hdc, valCol);
+        RECT kv{ kr.left + res.S(10), kr.top + res.S(22), kr.right - res.S(10), kr.bottom - res.S(5) };
+        DrawTextW(hdc, kpiVals[i].c_str(), -1, &kv, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    int rHdrH = res.S(48);
+    int rHdrH = res.S(46);
     Gdiplus::Pen divPen(ToGpColor(pal.borderSubtle), 1.0f);
 
-    // 5. 左侧「策略分组」卡片头部
+    // 7. 左侧「策略分组」卡片头部与底部 listeners 提示栏
     SelectObject(hdc, res.fontHeader);
     SetTextColor(hdc, pal.textPrimary);
     std::wstring grpTitle = Localization::TW("Redirect.GroupsTitle") + L" (" + std::to_wstring(draft_.groups.size()) + L")";
-    RECT gtRc{ rcGroupsCard_.left + res.S(12), rcGroupsCard_.top, rcGroupsCard_.right - res.S(184), rcGroupsCard_.top + rHdrH };
-    DrawTextW(hdc, grpTitle.c_str(), -1, &gtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    RECT gtRc{ rcGroupsCard_.left + res.S(12), rcGroupsCard_.top, rcGroupsCard_.right - res.S(172), rcGroupsCard_.top + rHdrH };
+    DrawTextW(hdc, grpTitle.c_str(), -1, &gtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     g.DrawLine(&divPen,
         static_cast<float>(rcGroupsCard_.left + res.S(1)), static_cast<float>(rcGroupsCard_.top + rHdrH - 1),
         static_cast<float>(rcGroupsCard_.right - res.S(1)), static_cast<float>(rcGroupsCard_.top + rHdrH - 1));
 
-    // 6. 右侧「当前策略下的进程与目录」卡片头部（纯文字扁平状态标注，无椭圆彩色胶囊）
+    // 底部 Clash listeners 端口提示条
+    if (rcListenersBar_.right > rcListenersBar_.left && rcListenersBar_.bottom > rcListenersBar_.top) {
+        Gdiplus::SolidBrush lbg(ToGpColor(pal.bgSurfaceAlt));
+        g.FillRectangle(&lbg,
+            static_cast<int>(rcListenersBar_.left),
+            static_cast<int>(rcListenersBar_.top),
+            static_cast<int>(rcListenersBar_.right - rcListenersBar_.left),
+            static_cast<int>(rcListenersBar_.bottom - rcListenersBar_.top));
+        g.DrawLine(&divPen,
+            static_cast<float>(rcListenersBar_.left), static_cast<float>(rcListenersBar_.top),
+            static_cast<float>(rcListenersBar_.right), static_cast<float>(rcListenersBar_.top));
+
+        std::wstring listMsg;
+        if (!clashCoreInfo_.apiConnected) {
+            listMsg = Localization::TW("Redirect.ClashApiOffline");
+        } else if (clashCoreInfo_.listeners.empty()) {
+            listMsg = Localization::TW("Redirect.ClashListenersNone");
+        } else {
+            std::string ports;
+            for (size_t i = 0; i < clashCoreInfo_.listeners.size(); ++i) {
+                if (i > 0) ports += " · ";
+                const auto& li = clashCoreInfo_.listeners[i];
+                ports += (!li.name.empty() ? li.name : li.type) + ":" + std::to_string(li.port);
+            }
+            listMsg = Localization::F1W("Redirect.ClashListenersTitle", Utf8ToWide(ports));
+        }
+        SelectObject(hdc, res.fontBadge);
+        SetTextColor(hdc, clashCoreInfo_.listeners.empty() ? pal.textMuted : pal.textSecondary);
+        RECT lrc{ rcListenersBar_.left + res.S(10), rcListenersBar_.top, rcListenersBar_.right - res.S(10), rcListenersBar_.bottom };
+        DrawTextW(hdc, listMsg.c_str(), -1, &lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    // 8. 右侧「当前策略下的进程与目录」卡片头部（纯文字扁平状态标注与分组命中摘要）
     const ProcessProxyGroup* curGrp = FindSelectedGroup();
     std::wstring curGrpName = curGrp ? FormatGroupNameW(*curGrp) : Localization::TW("Redirect.DefaultGroup");
     std::wstring rulesTitle = curGrpName + L" (" + std::to_wstring(visibleRuleIndices_.size()) + L")";
-    int rightBtnsReserve = res.S(360);
+    int rightBtnsReserve = res.S(342);
     int rulesTitleMaxR = std::max<int>(rcRulesCard_.left + res.S(80), rcRulesCard_.right - rightBtnsReserve);
 
     SelectObject(hdc, res.fontHeader);
@@ -932,25 +1619,32 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     int titleRight = std::min<int>(rulesTitleMaxR, rcRulesCard_.left + res.S(14) + rTitleSz.cx + res.S(6));
     SetTextColor(hdc, pal.textPrimary);
     RECT rtRc{ rcRulesCard_.left + res.S(14), rcRulesCard_.top, titleRight, rcRulesCard_.top + rHdrH };
-    DrawTextW(hdc, rulesTitle.c_str(), -1, &rtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextW(hdc, rulesTitle.c_str(), -1, &rtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     if (curGrp && rulesTitleMaxR - titleRight > res.S(56)) {
         std::wstring metaText;
         COLORREF metaColor = pal.textSecondary;
+        bool grpUnhealthy = std::find(stats_.unhealthyGroupIds.begin(), stats_.unhealthyGroupIds.end(), curGrp->id) != stats_.unhealthyGroupIds.end();
         if (curGrp->socksPort >= 1 && curGrp->socksPort <= 65535) {
             metaText = L"·  " + Localization::F1W("Redirect.GroupPortBadge", std::to_wstring(curGrp->socksPort));
-            metaColor = curGrp->enabled ? acc.base : pal.textMuted;
+            metaColor = grpUnhealthy ? pal.dangerFg : (curGrp->enabled ? acc.base : pal.textMuted);
         }
         if (!curGrp->enabled) {
             if (!metaText.empty()) metaText += L"  ";
             metaText += L"·  " + Localization::TW("Redirect.GroupDisabledTag");
             if (curGrp->socksPort <= 0) metaColor = pal.textMuted;
         }
+        auto git = telemetry_.byGroupId.find(curGrp->id);
+        if (git != telemetry_.byGroupId.end() && (git->second.hitCount > 0 || git->second.activeFlows > 0 || git->second.failCount > 0)) {
+            if (!metaText.empty()) metaText += L"  ";
+            metaText += L"·  " + FormatRuleTelemetryCellW(&git->second);
+            if (git->second.failCount > 0 && !grpUnhealthy) metaColor = pal.dangerFg;
+        }
         if (!metaText.empty()) {
             SelectObject(hdc, res.fontSmall);
             SetTextColor(hdc, metaColor);
             RECT dp{ titleRight + res.S(4), rcRulesCard_.top, rulesTitleMaxR, rcRulesCard_.top + rHdrH };
-            DrawTextW(hdc, metaText.c_str(), -1, &dp, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            DrawTextW(hdc, metaText.c_str(), -1, &dp, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
     }
 
@@ -968,12 +1662,26 @@ void ProcessProxyView::ToggleMasterEnabled() {
             if (host_.onShowToast) host_.onShowToast(Localization::TW("Redirect.NeedAdminToast"), true);
             return;
         }
-        if (!ndisrd::NdisRdClient::IsDriverInstalled()) {
-            stats_ = host_.coordinator->GetProcessProxyStats();
+        stats_ = host_.coordinator->GetProcessProxyStats();
+        bool drvInstalled = stats_.driverInstalled || stats_.driverPresent;
+        bool drvRunning = stats_.driverRunning || stats_.driverPresent;
+        if (!drvInstalled) {
             Layout(bounds_);
             InvalidateRect(host_.hwnd, &bounds_, FALSE);
             if (host_.onShowToast) host_.onShowToast(Localization::TW("Redirect.DriverMissingToast"), true);
             return;
+        }
+        if (!drvRunning) {
+            auto [started, detail] = host_.coordinator->AttemptStartNdisRdService();
+            stats_ = host_.coordinator->GetProcessProxyStats();
+            if (!started) {
+                Layout(bounds_);
+                InvalidateRect(host_.hwnd, &bounds_, FALSE);
+                if (host_.onShowToast) {
+                    host_.onShowToast(Localization::F1W("Redirect.StartDriverFailToast", Utf8ToWide(detail)), true);
+                }
+                return;
+            }
         }
     }
 
@@ -994,7 +1702,7 @@ void ProcessProxyView::ToggleMasterEnabled() {
     InvalidateRect(host_.hwnd, &bounds_, FALSE);
     if (host_.onConfigUpdated) host_.onConfigUpdated();
     if (host_.onShowToast) {
-        if (next && stats_.state == ProcessProxyState::Error) {
+        if (next && (stats_.state == ProcessProxyState::Error || stats_.state == ProcessProxyState::GatewayUnavailable)) {
             host_.onShowToast(Localization::TW(stats_.statusKey.empty() ? "Redirect.State.Error" : stats_.statusKey), true);
         } else {
             host_.onShowToast(Localization::TW(next ? "Redirect.MasterOnToast" : "Redirect.MasterOffToast"), false);
@@ -1006,23 +1714,46 @@ void ProcessProxyView::SaveGatewaySettings() {
     std::string hostStr = TrimAscii(WideToUtf8(GetEditTextW(editHost_)));
     if (hostStr.empty()) hostStr = "127.0.0.1";
     int port = std::atoi(WideToUtf8(GetEditTextW(editPort_)).c_str());
-    if (port < 1 || port > 65535) {
+    if (!draft_.autoDetectGateway && (port < 1 || port > 65535)) {
         if (host_.onShowToast) host_.onShowToast(Localization::TW("Settings.InvalidPort"), true);
         return;
     }
+    if (port < 1 || port > 65535) port = 7897;
+
+    std::string userStr = TrimAscii(WideToUtf8(GetEditTextW(editSocksUser_)));
+    std::string passStr = WideToUtf8(GetEditTextW(editSocksPass_));
+    std::string dnsStr  = TrimAscii(WideToUtf8(GetEditTextW(editDnsUpstream_)));
+    if (dnsStr.empty()) dnsStr = "1.1.1.1";
+    std::vector<std::string> customCidrs = ParseCidrListText(WideToUtf8(GetEditTextW(editCustomCidrs_)));
 
     draft_.socksHost = hostStr;
     draft_.socksPort = port;
+    draft_.socksUser = userStr;
+    draft_.socksPass = passStr;
+    draft_.dnsUpstream = dnsStr;
+    draft_.customBypassCidrs = customCidrs;
 
     AppConfig cfg = host_.coordinator->GetConfig();
     cfg.processProxy.autoDetectGateway = draft_.autoDetectGateway;
     cfg.processProxy.socksHost = draft_.socksHost;
     cfg.processProxy.socksPort = draft_.socksPort;
+    cfg.processProxy.socksUser = draft_.socksUser;
+    cfg.processProxy.socksPass = draft_.socksPass;
     cfg.processProxy.bypassLan = draft_.bypassLan;
+    cfg.processProxy.enableLocalSniff = draft_.enableLocalSniff;
+    cfg.processProxy.failPolicy = draft_.failPolicy;
+    cfg.processProxy.dnsUpstream = draft_.dnsUpstream;
+    cfg.processProxy.customBypassCidrs = draft_.customBypassCidrs;
+
     host_.coordinator->UpdateConfig(cfg);
     stats_ = host_.coordinator->GetProcessProxyStats();
     if (host_.onShowToast) host_.onShowToast(Localization::TW("Redirect.GatewaySaved"), false);
-    InvalidateRect(host_.hwnd, &rcEngineCard_, FALSE);
+    if (visible_) {
+        Layout(bounds_);
+        InvalidateRect(host_.hwnd, &bounds_, FALSE);
+    } else {
+        SyncTooltips();
+    }
 }
 
 void ProcessProxyView::RunTestGatewayAsync() {
@@ -1034,32 +1765,111 @@ void ProcessProxyView::RunTestGatewayAsync() {
     if (hostStr.empty()) hostStr = "127.0.0.1";
     int port = std::atoi(WideToUtf8(GetEditTextW(editPort_)).c_str());
     bool autoDet = draft_.autoDetectGateway;
-    std::string user = draft_.socksUser;
-    std::string pass = draft_.socksPass;
+    std::string user = TrimAscii(WideToUtf8(GetEditTextW(editSocksUser_)));
+    std::string pass = WideToUtf8(GetEditTextW(editSocksPass_));
+
+    struct GroupPortTarget {
+        std::string groupName;
+        int port = 0;
+    };
+    std::vector<GroupPortTarget> groupPorts;
+    std::set<int> seenGroupPorts;
+    for (const auto& g : draft_.groups) {
+        if (g.enabled && g.socksPort >= 1 && g.socksPort <= 65535 && seenGroupPorts.insert(g.socksPort).second) {
+            groupPorts.push_back({ WideToUtf8(FormatGroupNameW(g)), g.socksPort });
+        }
+    }
     auto token = host_.lifecycleToken;
 
-    host_.runner->Post(TaskLane::Maintenance, [this, hostStr, port, autoDet, user, pass, token]() {
+    host_.runner->Post(TaskLane::Maintenance, [this, hostStr, port, autoDet, user, pass, groupPorts = std::move(groupPorts), token]() {
         if (!token || !token->IsAlive()) return;
         std::string targetHost = hostStr;
         int targetPort = port;
+        ClashCoreInfo core = host_.coordinator->RefreshClashCoreInfoNow();
         if (autoDet) {
-            ProxyRuntimeInfo rt = host_.coordinator->RefreshProxyRuntimeInfoNow();
-            if (rt.valid && rt.EffectiveSocksPort() > 0) {
-                targetHost = "127.0.0.1";
-                targetPort = rt.EffectiveSocksPort();
+            if (core.apiConnected) {
+                if (!core.bindAddress.empty() && core.bindAddress != "0.0.0.0" && core.bindAddress != "*" && core.bindAddress != "::") {
+                    targetHost = core.bindAddress;
+                } else {
+                    targetHost = "127.0.0.1";
+                }
+                targetPort = core.EffectiveSocksPort();
+            } else {
+                targetPort = 0;
             }
         }
-        auto [ok, detail] = ProcessProxyEngine::TestSocks5Gateway(targetHost, targetPort, user, pass);
-        std::string ep = targetHost + ":" + std::to_string(targetPort);
-        host_.postToUi([this, ok, detail, ep]() {
+
+        struct ProbeItem {
+            std::string label;
+            ProcessProxyPortProbeResult res;
+        };
+        std::vector<ProbeItem> results;
+        if (targetPort >= 1 && targetPort <= 65535) {
+            results.push_back({ targetHost + ":" + std::to_string(targetPort),
+                host_.coordinator->ProbeProcessProxyPort(targetHost, targetPort, user, pass, 3000) });
+        } else {
+            ProcessProxyPortProbeResult r;
+            r.host = targetHost;
+            r.port = 0;
+            r.reachable = false;
+            r.detail = Localization::T("Redirect.TestNoPort");
+            results.push_back({ targetHost + ":0", std::move(r) });
+        }
+
+        for (const auto& gp : groupPorts) {
+            if (gp.port == targetPort) continue;
+            results.push_back({ gp.groupName + ":" + std::to_string(gp.port),
+                host_.coordinator->ProbeProcessProxyPort(targetHost, gp.port, user, pass, 3000) });
+        }
+
+        int okCount = 0;
+        std::string failedList;
+        for (const auto& item : results) {
+            if (item.res.reachable) {
+                ++okCount;
+            } else {
+                if (!failedList.empty()) failedList += ", ";
+                failedList += item.label;
+                if (!item.res.detail.empty()) failedList += "(" + item.res.detail + ")";
+            }
+        }
+
+        bool allOk = (okCount == static_cast<int>(results.size()) && !results.empty());
+        std::wstring summaryW;
+        if (results.size() == 1) {
+            const auto& r0 = results[0].res;
+            if (r0.reachable) {
+                std::string meta = (r0.latencyMs >= 0 ? (std::to_string(r0.latencyMs) + " ms") : std::string("OK"));
+                if (r0.udpSupported) meta += ", TCP+UDP";
+                else meta += ", TCP";
+                summaryW = Localization::F2W("Redirect.TestOk", Utf8ToWide(results[0].label), Utf8ToWide(meta));
+            } else {
+                summaryW = Localization::F1W("Redirect.TestFail", Utf8ToWide(r0.detail.empty() ? results[0].label : r0.detail));
+            }
+        } else {
+            if (allOk) {
+                std::string primaryInfo = results[0].label;
+                if (results[0].res.latencyMs >= 0) {
+                    primaryInfo += " " + std::to_string(results[0].res.latencyMs) + "ms";
+                }
+                summaryW = Localization::F2W("Redirect.TestMultiOk",
+                    std::to_wstring(results.size()), Utf8ToWide(primaryInfo));
+            } else {
+                std::string ratio = std::to_string(okCount) + "/" + std::to_string(results.size());
+                summaryW = Localization::F2W("Redirect.TestMultiPartial",
+                    Utf8ToWide(ratio), Utf8ToWide(failedList));
+            }
+        }
+
+        host_.postToUi([this, token, allOk, summaryW = std::move(summaryW), core = std::move(core)]() mutable {
+            if (!token || !token->IsAlive()) return;
             testingGateway_ = false;
             if (btnTestGw_) SetWindowTextW(btnTestGw_, Localization::TW("Redirect.TestGateway").c_str());
-            testResultOk_ = ok;
-            testResultText_ = ok
-                ? Localization::F2W("Redirect.TestOk", Utf8ToWide(ep), Utf8ToWide(detail))
-                : Localization::F1W("Redirect.TestFail", Utf8ToWide(detail));
+            testResultOk_ = allOk;
+            testResultText_ = std::move(summaryW);
+            clashCoreInfo_ = std::move(core);
             stats_ = host_.coordinator->GetProcessProxyStats();
-            if (host_.onShowToast) host_.onShowToast(testResultText_, !ok);
+            if (host_.onShowToast) host_.onShowToast(testResultText_, !allOk);
             if (visible_) {
                 Layout(bounds_);
                 InvalidateRect(host_.hwnd, &bounds_, FALSE);
@@ -1072,21 +1882,56 @@ void ProcessProxyView::OpenDriverDownloadPage() {
     ShellExecuteW(host_.hwnd, L"open", L"https://github.com/wiresock/ndisapi/releases/latest", nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+void ProcessProxyView::StartDriverServiceAsync() {
+    if (startingDriver_) return;
+    startingDriver_ = true;
+    if (btnStartDrv_) SetWindowTextW(btnStartDrv_, Localization::TW("Redirect.StartingDriverService").c_str());
+    auto token = host_.lifecycleToken;
+    host_.runner->Post(TaskLane::Maintenance, [this, token]() {
+        if (!token || !token->IsAlive()) return;
+        auto [ok, detail] = host_.coordinator->AttemptStartNdisRdService();
+        host_.postToUi([this, token, ok, detail = std::move(detail)]() {
+            if (!token || !token->IsAlive()) return;
+            startingDriver_ = false;
+            if (btnStartDrv_) SetWindowTextW(btnStartDrv_, Localization::TW("Redirect.StartDriverService").c_str());
+            if (ok && draft_.enabled) {
+                AppConfig cfg = host_.coordinator->GetConfig();
+                host_.coordinator->UpdateConfig(cfg);
+            }
+            stats_ = host_.coordinator->GetProcessProxyStats();
+            if (host_.onShowToast) {
+                host_.onShowToast(ok
+                    ? Localization::TW("Redirect.StartDriverOkToast")
+                    : Localization::F1W("Redirect.StartDriverFailToast", Utf8ToWide(detail)), !ok);
+            }
+            if (visible_) {
+                Layout(bounds_);
+                InvalidateRect(host_.hwnd, &bounds_, FALSE);
+            }
+        });
+    });
+}
+
 void ProcessProxyView::RefreshDriverDetection() {
     stats_ = host_.coordinator->GetProcessProxyStats();
-    if (stats_.driverPresent) {
+    bool drvRunning = stats_.driverRunning || stats_.driverPresent;
+    if (drvRunning) {
         if (draft_.enabled && stats_.state != ProcessProxyState::Running) {
             AppConfig cfg = host_.coordinator->GetConfig();
             host_.coordinator->UpdateConfig(cfg);
             stats_ = host_.coordinator->GetProcessProxyStats();
         }
         if (host_.onShowToast) host_.onShowToast(Localization::TW("Redirect.DriverDetectedToast"), false);
+    } else if (stats_.driverInstalled) {
+        if (host_.onShowToast) host_.onShowToast(Localization::TW("Redirect.WarnDriverStopped"), true);
     } else {
         if (host_.onShowToast) host_.onShowToast(Localization::TW("Redirect.DriverMissingToast"), true);
     }
     if (visible_) {
         Layout(bounds_);
         InvalidateRect(host_.hwnd, &bounds_, FALSE);
+    } else {
+        SyncTooltips();
     }
 }
 
@@ -1098,7 +1943,10 @@ void ProcessProxyView::OpenNewGroupDialog() {
     ProcessProxyGroup out;
     int sugPort = SuggestPortForGroupIndex(-1);
     auto occPorts = CollectOccupiedPortsExcept({});
-    if (!ShowProcessProxyGroupDialog(host_.hInst, host_.hwnd, init, out, sugPort, occPorts)) return;
+    if (!ShowProcessProxyGroupDialog(host_.hInst, host_.hwnd, init, out, sugPort, occPorts,
+            clashProxyGroups_, {}, clashCoreInfo_.listeners)) {
+        return;
+    }
 
     AppConfig cfg = host_.coordinator->GetConfig();
     cfg.processProxy.EnsureValidGroups();
@@ -1122,7 +1970,10 @@ void ProcessProxyView::EditGroupAt(int groupIdx) {
     const auto& curGrp = draft_.groups[static_cast<size_t>(groupIdx)];
     int sugPort = (curGrp.socksPort >= 1 && curGrp.socksPort <= 65535) ? curGrp.socksPort : SuggestPortForGroupIndex(groupIdx);
     auto occPorts = CollectOccupiedPortsExcept(curGrp.id);
-    if (!ShowProcessProxyGroupDialog(host_.hInst, host_.hwnd, curGrp, out, sugPort, occPorts)) return;
+    if (!ShowProcessProxyGroupDialog(host_.hInst, host_.hwnd, curGrp, out, sugPort, occPorts,
+            clashProxyGroups_, {}, clashCoreInfo_.listeners)) {
+        return;
+    }
 
     AppConfig cfg = host_.coordinator->GetConfig();
     cfg.processProxy.EnsureValidGroups();
@@ -1348,6 +2199,7 @@ void ProcessProxyView::ExportGroupsToFile(const std::vector<std::string>& groupI
                 JsonValue rObj = JsonValue::MakeObject();
                 rObj.Set("Target", r.target);
                 rObj.Set("MatchMode", static_cast<int>(r.matchMode));
+                rObj.Set("Action", static_cast<int>(r.action));
                 rObj.Set("ProxyTcp", r.proxyTcp);
                 rObj.Set("ProxyUdp", r.proxyUdp);
                 rObj.Set("ProxyDns", r.proxyDns);
@@ -1422,6 +2274,17 @@ void ProcessProxyView::ImportGroupsFromFile() {
             int m = static_cast<int>(f->AsInt64(0));
             if (m >= 0 && m <= 2) outR.matchMode = static_cast<ProcessProxyMatchMode>(m);
         }
+        if (auto* f = item.Find("Action", true)) {
+            if (f->IsString()) {
+                outR.action = EqualsIgnoreCase(TrimAscii(f->AsString()), "Direct")
+                    ? ProcessProxyRuleAction::Direct
+                    : ProcessProxyRuleAction::Proxy;
+            } else {
+                outR.action = (f->AsInt64(0) == 1)
+                    ? ProcessProxyRuleAction::Direct
+                    : ProcessProxyRuleAction::Proxy;
+            }
+        }
         if (auto* f = item.Find("ProxyTcp", true)) outR.proxyTcp = f->AsBool(true);
         if (auto* f = item.Find("ProxyUdp", true)) outR.proxyUdp = f->AsBool(true);
         if (auto* f = item.Find("ProxyDns", true)) outR.proxyDns = f->AsBool(true);
@@ -1431,7 +2294,6 @@ void ProcessProxyView::ImportGroupsFromFile() {
         return true;
     };
 
-    // 格式 1：独立导出的策略分组 JSON（Root.Groups[*].Rules）
     if (auto* gArr = root.Find("Groups", true); gArr && gArr->IsArray()) {
         for (const auto& gItem : gArr->AsArray()) {
             if (!gItem.IsObject()) continue;
@@ -1453,7 +2315,6 @@ void ProcessProxyView::ImportGroupsFromFile() {
             parsedGroups.push_back(std::move(ig));
         }
     } else if (auto* pp = root.Find("ProcessProxy", true); pp && pp->IsObject()) {
-        // 格式 2：兼容从完整配置备份文件直接导入 ProcessProxy 分组
         std::unordered_map<std::string, size_t> idToIdx;
         if (auto* gArr2 = pp->Find("Groups", true); gArr2 && gArr2->IsArray()) {
             for (const auto& gItem : gArr2->AsArray()) {
@@ -1528,7 +2389,7 @@ void ProcessProxyView::ImportGroupsFromFile() {
         for (auto& r : ig.rules) {
             bool dup = false;
             for (const auto& er : cfg.processProxy.rules) {
-                if (er.groupId == targetGid && er.matchMode == r.matchMode && EqualsIgnoreCase(er.target, r.target)) {
+                if (er.groupId == targetGid && er.matchMode == r.matchMode && er.action == r.action && EqualsIgnoreCase(er.target, r.target)) {
                     dup = true;
                     break;
                 }
@@ -1562,6 +2423,7 @@ void ProcessProxyView::OpenAddAppDialog() {
     init.id = GenerateShortId();
     init.groupId = selectedGroupId_;
     init.matchMode = ProcessProxyMatchMode::ProcessName;
+    init.action = ProcessProxyRuleAction::Proxy;
     init.proxyTcp = true;
     init.proxyUdp = true;
     init.proxyDns = true;
@@ -1569,7 +2431,7 @@ void ProcessProxyView::OpenAddAppDialog() {
     init.enabled = true;
 
     ProcessProxyRule out;
-    if (!ShowProcessProxyRuleDialog(host_.hInst, host_.hwnd, init, draft_.groups, out)) return;
+    if (!ShowProcessProxyRuleDialog(host_.hInst, host_.hwnd, init, draft_.groups, out, host_.coordinator)) return;
 
     AppConfig cfg = host_.coordinator->GetConfig();
     cfg.processProxy.EnsureValidGroups();
@@ -1605,6 +2467,7 @@ void ProcessProxyView::OpenAddDirPicker() {
     init.groupId = selectedGroupId_;
     init.target = WideToUtf8(folder);
     init.matchMode = ProcessProxyMatchMode::Directory;
+    init.action = ProcessProxyRuleAction::Proxy;
     init.proxyTcp = true;
     init.proxyUdp = true;
     init.proxyDns = true;
@@ -1612,7 +2475,7 @@ void ProcessProxyView::OpenAddDirPicker() {
     init.enabled = true;
 
     ProcessProxyRule out;
-    if (!ShowProcessProxyRuleDialog(host_.hInst, host_.hwnd, init, draft_.groups, out)) return;
+    if (!ShowProcessProxyRuleDialog(host_.hInst, host_.hwnd, init, draft_.groups, out, host_.coordinator)) return;
 
     AppConfig cfg = host_.coordinator->GetConfig();
     cfg.processProxy.EnsureValidGroups();
@@ -1649,7 +2512,7 @@ void ProcessProxyView::EditSelectedRule() {
 
     ProcessProxyRule prevRule = draft_.rules[realIdx];
     ProcessProxyRule out;
-    if (!ShowProcessProxyRuleDialog(host_.hInst, host_.hwnd, prevRule, draft_.groups, out)) return;
+    if (!ShowProcessProxyRuleDialog(host_.hInst, host_.hwnd, prevRule, draft_.groups, out, host_.coordinator)) return;
 
     AppConfig cfg = host_.coordinator->GetConfig();
     cfg.processProxy.EnsureValidGroups();
@@ -1709,7 +2572,6 @@ void ProcessProxyView::ToggleRuleAt(int visibleRowIdx) {
     bool groupAutoActivated = false;
     bool groupAutoDeactivated = false;
     if (nextRuleOn) {
-        // 原分组因无已启用子项处于自动关闭态时，开启任一子项同步激活所属策略分组
         if (!prevGroupEnabled && prevEnabledInGroup == 0) {
             for (auto& g : cfg.processProxy.groups) {
                 if (g.id == gid) { g.enabled = true; groupAutoActivated = true; break; }
@@ -1931,24 +2793,34 @@ void ProcessProxyView::ShowRuleContextMenu(int visibleRowIdx, POINT screenPt) {
 
 bool ProcessProxyView::HandleCommand(WORD id, WORD code, HWND /*ctl*/) {
     if (!visible_) return false;
-    if ((id == kIdEditSocksHost || id == kIdEditSocksPort) && code == EN_CHANGE && !suppressEditChange_) {
-        return true;
+    bool isOwnedEdit = (id == kIdEditSocksHost || id == kIdEditSocksPort ||
+                        id == kIdEditSocksUser || id == kIdEditSocksPass ||
+                        id == kIdEditDnsUpstream || id == kIdEditCustomCidrs);
+    if (isOwnedEdit) {
+        if (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
+            InvalidateRect(host_.hwnd, &rcEngineCard_, FALSE);
+            return true;
+        }
+        if (code == EN_CHANGE && !suppressEditChange_) {
+            return true;
+        }
     }
     if (code != BN_CLICKED) return false;
 
     switch (id) {
-        case kIdBtnApplyGw:     SaveGatewaySettings(); return true;
-        case kIdBtnTestGw:      RunTestGatewayAsync(); return true;
-        case kIdBtnElevate:     if (host_.onElevateRestart) host_.onElevateRestart(); return true;
-        case kIdBtnDownloadDrv: OpenDriverDownloadPage(); return true;
-        case kIdBtnRefreshDrv:  RefreshDriverDetection(); return true;
-        case kIdBtnNewGroup:    OpenNewGroupDialog(); return true;
-        case kIdBtnImportGroup: ImportGroupsFromFile(); return true;
-        case kIdBtnExportGroup: ShowExportGroupMenu(); return true;
-        case kIdBtnAddApp:      OpenAddAppDialog(); return true;
-        case kIdBtnAddDir:      OpenAddDirPicker(); return true;
-        case kIdBtnEdit:        EditSelectedRule(); return true;
-        case kIdBtnDelete:      DeleteSelectedRule(); return true;
+        case kIdBtnApplyGw:      SaveGatewaySettings(); return true;
+        case kIdBtnTestGw:       RunTestGatewayAsync(); return true;
+        case kIdBtnElevate:      if (host_.onElevateRestart) host_.onElevateRestart(); return true;
+        case kIdBtnDownloadDrv:  OpenDriverDownloadPage(); return true;
+        case kIdBtnStartDrv:     StartDriverServiceAsync(); return true;
+        case kIdBtnRefreshDrv:   RefreshDriverDetection(); return true;
+        case kIdBtnNewGroup:     OpenNewGroupDialog(); return true;
+        case kIdBtnImportGroup:  ImportGroupsFromFile(); return true;
+        case kIdBtnExportGroup:  ShowExportGroupMenu(); return true;
+        case kIdBtnAddApp:       OpenAddAppDialog(); return true;
+        case kIdBtnAddDir:       OpenAddDirPicker(); return true;
+        case kIdBtnEdit:         EditSelectedRule(); return true;
+        case kIdBtnDelete:       DeleteSelectedRule(); return true;
         default: break;
     }
     return false;
@@ -1958,6 +2830,9 @@ bool ProcessProxyView::HandleDrawItem(const DRAWITEMSTRUCT* dis) {
     if (!visible_ || !dis) return false;
     const auto& pal = ThemeManager::Colors();
     auto& res = *host_.res;
+    BannerKind bk = DetermineBannerKind();
+    COLORREF bannerBg = (bk == BannerKind::NoAdmin || bk == BannerKind::DriverMissing) ? pal.dangerSoft : pal.warnSoft;
+
     switch (dis->CtlID) {
         case kIdBtnNewGroup:
             DrawModernButtonGdiPlus(dis, ModernButtonKind::Primary, VectorIconId::None, res.fontSmall, pal.bgSurface, res.dpi);
@@ -1970,9 +2845,8 @@ bool ProcessProxyView::HandleDrawItem(const DRAWITEMSTRUCT* dis) {
             DrawModernButtonGdiPlus(dis, ModernButtonKind::Primary, VectorIconId::None, res.fontSmall, pal.bgSurface, res.dpi);
             return true;
         case kIdBtnAddDir:
-            DrawModernButtonGdiPlus(dis, ModernButtonKind::Secondary, VectorIconId::None, res.fontSmall, pal.bgSurface, res.dpi);
-            return true;
         case kIdBtnEdit:
+        case kIdBtnTestGw:
             DrawModernButtonGdiPlus(dis, ModernButtonKind::Secondary, VectorIconId::None, res.fontSmall, pal.bgSurface, res.dpi);
             return true;
         case kIdBtnDelete:
@@ -1981,17 +2855,13 @@ bool ProcessProxyView::HandleDrawItem(const DRAWITEMSTRUCT* dis) {
         case kIdBtnApplyGw:
             DrawModernButtonGdiPlus(dis, ModernButtonKind::Primary, VectorIconId::None, res.fontSmall, pal.bgSurface, res.dpi);
             return true;
-        case kIdBtnTestGw:
-            DrawModernButtonGdiPlus(dis, ModernButtonKind::Secondary, VectorIconId::None, res.fontSmall, pal.bgSurface, res.dpi);
-            return true;
         case kIdBtnElevate:
-            DrawModernButtonGdiPlus(dis, ModernButtonKind::Primary, VectorIconId::None, res.fontSmall, pal.dangerSoft, res.dpi);
-            return true;
         case kIdBtnDownloadDrv:
-            DrawModernButtonGdiPlus(dis, ModernButtonKind::Primary, VectorIconId::None, res.fontSmall, pal.dangerSoft, res.dpi);
+        case kIdBtnStartDrv:
+            DrawModernButtonGdiPlus(dis, ModernButtonKind::Primary, VectorIconId::None, res.fontSmall, bannerBg, res.dpi);
             return true;
         case kIdBtnRefreshDrv:
-            DrawModernButtonGdiPlus(dis, ModernButtonKind::Secondary, VectorIconId::None, res.fontSmall, pal.dangerSoft, res.dpi);
+            DrawModernButtonGdiPlus(dis, ModernButtonKind::Secondary, VectorIconId::None, res.fontSmall, bannerBg, res.dpi);
             return true;
         default:
             break;
@@ -2001,7 +2871,11 @@ bool ProcessProxyView::HandleDrawItem(const DRAWITEMSTRUCT* dis) {
 
 bool ProcessProxyView::HandleCtlColorEdit(HDC hdc, HWND ctl, HBRUSH& outBrush) {
     if (!visible_) return false;
-    if (ctl != editHost_ && ctl != editPort_) return false;
+    if (ctl != editHost_ && ctl != editPort_ &&
+        ctl != editSocksUser_ && ctl != editSocksPass_ &&
+        ctl != editDnsUpstream_ && ctl != editCustomCidrs_) {
+        return false;
+    }
     const auto& pal = ThemeManager::Colors();
     bool dis = !IsWindowEnabled(ctl);
     SetBkColor(hdc, dis ? pal.bgMuted : pal.bgSurface);
@@ -2082,17 +2956,41 @@ bool ProcessProxyView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
         int row = di->item.iItem;
         if (row < 0 || row >= static_cast<int>(visibleRuleIndices_.size())) return true;
         const auto& r = draft_.rules[visibleRuleIndices_[static_cast<size_t>(row)]];
+        auto tit = telemetry_.byRuleId.find(r.id);
+        const ProcessProxyRuleTelemetry* tel = (tit != telemetry_.byRuleId.end()) ? &tit->second : nullptr;
         if (di->item.mask & LVIF_TEXT) {
             switch (di->item.iSubItem) {
                 case 0: dispBuf_.clear(); break;
                 case 1: dispBuf_ = FormatRuleTargetDisplayW(r); break;
-                case 2: dispBuf_ = FormatRuleModeW(r.matchMode); break;
-                case 3: dispBuf_ = FormatRuleProtocolsW(r); break;
-                case 4: dispBuf_ = Localization::TW(r.includeChildren ? "Redirect.Child.Yes" : "Redirect.Child.No"); break;
-                case 5: dispBuf_ = Utf8ToWide(r.note.empty() ? "-" : r.note); break;
+                case 2: dispBuf_ = Localization::TW(r.action == ProcessProxyRuleAction::Direct ? "Redirect.Action.Direct" : "Redirect.Action.Proxy"); break;
+                case 3: dispBuf_ = FormatRuleModeW(r.matchMode); break;
+                case 4: dispBuf_ = FormatRuleScopeW(r); break;
+                case 5: dispBuf_ = FormatRuleTelemetryCellW(tel); break;
+                case 6: dispBuf_ = FormatRuleNoteOrDiagW(r, tel); break;
                 default: dispBuf_.clear(); break;
             }
             wcsncpy_s(di->item.pszText, di->item.cchTextMax, dispBuf_.c_str(), _TRUNCATE);
+        }
+        outResult = 0;
+        return true;
+    }
+
+    if (hdr->code == LVN_GETINFOTIPW) {
+        auto* tip = reinterpret_cast<NMLVGETINFOTIPW*>(const_cast<NMHDR*>(hdr));
+        int row = tip->iItem;
+        if (row >= 0 && row < static_cast<int>(visibleRuleIndices_.size()) && tip->pszText && tip->cchTextMax > 0) {
+            const auto& r = draft_.rules[visibleRuleIndices_[static_cast<size_t>(row)]];
+            auto tit = telemetry_.byRuleId.find(r.id);
+            const ProcessProxyRuleTelemetry* tel = (tit != telemetry_.byRuleId.end()) ? &tit->second : nullptr;
+            std::wstring s = Utf8ToWide(r.target) + L"  [" +
+                Localization::TW(r.action == ProcessProxyRuleAction::Direct ? "Redirect.Action.Direct" : "Redirect.Action.Proxy") + L"]";
+            if (tel) {
+                std::wstring telTxt = FormatRuleTelemetryCellW(tel);
+                if (telTxt != L"-") s += L"\n" + telTxt;
+                if (!tel->lastProcess.empty()) s += L"\n" + Localization::F1W("Redirect.TelemetryLastProc", Utf8ToWide(tel->lastProcess));
+                if (!tel->lastError.empty()) s += L"\n" + Localization::F1W("Redirect.TelemetryLastErr", Utf8ToWide(tel->lastError));
+            }
+            wcsncpy_s(tip->pszText, tip->cchTextMax, s.c_str(), _TRUNCATE);
         }
         outResult = 0;
         return true;
@@ -2173,8 +3071,8 @@ LRESULT ProcessProxyView::OnGroupsCustomDraw(NMLVCUSTOMDRAW* cd) {
                             res.Sf(3.0f),
                             static_cast<float>((cell.bottom - cell.top) - res.S(14)));
                     }
-                    int swW = res.S(30);
-                    int swH = res.S(16);
+                    int swW = res.S(34);
+                    int swH = res.S(18);
                     int areaL = cell.left + res.S(7);
                     int swX = areaL + std::max(0, (static_cast<int>(cell.right - areaL) - swW) / 2);
                     int swY = cell.top + ((cell.bottom - cell.top) - swH) / 2;
@@ -2191,6 +3089,13 @@ LRESULT ProcessProxyView::OnGroupsCustomDraw(NMLVCUSTOMDRAW* cd) {
                 SetBkMode(cd->nmcd.hdc, TRANSPARENT);
                 size_t cnt = CountRulesInGroup(g.id);
                 std::wstring cntTxt = Localization::F1W("Redirect.GroupItemCount", std::to_wstring(cnt));
+                auto git = telemetry_.byGroupId.find(g.id);
+                bool hasAct = (git != telemetry_.byGroupId.end() && git->second.activeFlows > 0);
+                bool hasErr = (git != telemetry_.byGroupId.end() && git->second.failCount > 0);
+                bool grpUnhealthy = std::find(stats_.unhealthyGroupIds.begin(), stats_.unhealthyGroupIds.end(), g.id) != stats_.unhealthyGroupIds.end();
+                if (hasAct) {
+                    cntTxt = std::to_wstring(git->second.activeFlows) + L"↑ · " + cntTxt;
+                }
                 if (g.socksPort >= 1 && g.socksPort <= 65535) {
                     cntTxt = L":" + std::to_wstring(g.socksPort) + L" · " + cntTxt;
                 }
@@ -2201,7 +3106,9 @@ LRESULT ProcessProxyView::OnGroupsCustomDraw(NMLVCUSTOMDRAW* cd) {
                 int cntW = std::max<int>(res.S(28), csz.cx + res.S(8));
 
                 RECT cntRc{ std::max<LONG>(cell.left, cell.right - res.S(10) - cntW), cell.top, cell.right - res.S(10), cell.bottom };
-                SetTextColor(cd->nmcd.hdc, (selected || g.socksPort > 0) ? (g.enabled ? acc.base : pal.textMuted) : pal.textMuted);
+                COLORREF metaCol = (selected || g.socksPort > 0 || hasAct) ? (g.enabled ? acc.base : pal.textMuted) : pal.textMuted;
+                if (grpUnhealthy || hasErr) metaCol = pal.dangerFg;
+                SetTextColor(cd->nmcd.hdc, metaCol);
                 DrawTextW(cd->nmcd.hdc, cntTxt.c_str(), -1, &cntRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
                 SelectObject(cd->nmcd.hdc, selected ? res.fontMedium : res.fontRegular);
@@ -2223,6 +3130,7 @@ LRESULT ProcessProxyView::OnGroupsCustomDraw(NMLVCUSTOMDRAW* cd) {
 
 LRESULT ProcessProxyView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
     const auto& pal = ThemeManager::Colors();
+    const auto& acc = ThemeManager::Accent();
     auto& res = *host_.res;
 
     if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
@@ -2269,6 +3177,9 @@ LRESULT ProcessProxyView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
         bool selected = (ListView_GetItemState(lvRules_, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
         COLORREF rowBg = selected ? pal.bgRowSelected : (row % 2 == 1 ? pal.bgRowAlt : pal.bgSurface);
 
+        auto tit = telemetry_.byRuleId.find(r.id);
+        const ProcessProxyRuleTelemetry* tel = (tit != telemetry_.byRuleId.end()) ? &tit->second : nullptr;
+
         RECT cell{};
         VirtualListView::GetSubItemRectFixed(lvRules_, row, sub, cell);
 
@@ -2277,8 +3188,8 @@ LRESULT ProcessProxyView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
             {
                 Gdiplus::Graphics g(cd->nmcd.hdc);
                 g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
-                int swW = res.S(30);
-                int swH = res.S(16);
+                int swW = res.S(34);
+                int swH = res.S(18);
                 int swX = cell.left + ((cell.right - cell.left) - swW) / 2;
                 int swY = cell.top + ((cell.bottom - cell.top) - swH) / 2;
                 RECT swRc{ swX, swY, swX + swW, swY + swH };
@@ -2297,10 +3208,13 @@ LRESULT ProcessProxyView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
                     g.SetClip(Gdiplus::Rect(cell.left, cell.top, cell.right - cell.left, cell.bottom - cell.top));
                     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
                     float icSz = res.Sf(14.5f);
+                    COLORREF folderCol = effectiveOn
+                        ? (r.action == ProcessProxyRuleAction::Direct ? pal.successFg : pal.seriesProxy)
+                        : pal.textMuted;
                     DrawVectorIcon(g, VectorIconId::Folder,
                         static_cast<float>(cell.left + res.S(8)),
                         static_cast<float>(cell.top) + (static_cast<float>(cell.bottom - cell.top) - icSz) * 0.5f,
-                        icSz, effectiveOn ? pal.seriesProxy : pal.textMuted, 1.5f);
+                        icSz, folderCol, 1.5f);
                 }
                 SetBkMode(cd->nmcd.hdc, TRANSPARENT);
                 HGDIOBJ of = SelectObject(cd->nmcd.hdc, res.fontRegular);
@@ -2319,7 +3233,42 @@ LRESULT ProcessProxyView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
             return CDRF_SKIPDEFAULT;
         }
 
+        // 动作语义徽章列（代理 / 直连排除）
+        if (sub == 2) {
+            VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cell, rowBg);
+            bool isDirect = (r.action == ProcessProxyRuleAction::Direct);
+            std::wstring lbl = Localization::TW(isDirect ? "Redirect.Action.Direct" : "Redirect.Action.Proxy");
+            COLORREF pillBg = !effectiveOn ? pal.bgMuted : (isDirect ? pal.successSoft : acc.soft);
+            COLORREF pillBd = !effectiveOn ? pal.borderSubtle : (isDirect ? pal.successBorder : acc.base);
+            COLORREF pillFg = !effectiveOn ? pal.textMuted : (isDirect ? pal.successFg : acc.base);
+
+            int ph = res.S(20);
+            int pw = std::min<int>(std::max<int>(res.S(46), static_cast<int>(cell.right - cell.left) - res.S(12)), res.S(76));
+            int px = cell.left + ((cell.right - cell.left) - pw) / 2;
+            int py = cell.top + ((cell.bottom - cell.top) - ph) / 2;
+            RECT prc{ px, py, px + pw, py + ph };
+            {
+                Gdiplus::Graphics g(cd->nmcd.hdc);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                DrawRoundRectAA(g, prc, res.Sf(4.0f), ToGpColor(pillBg), ToGpColor(pillBd), 1.0f);
+            }
+            SetBkMode(cd->nmcd.hdc, TRANSPARENT);
+            HGDIOBJ of = SelectObject(cd->nmcd.hdc, res.fontBadge);
+            SetTextColor(cd->nmcd.hdc, pillFg);
+            DrawTextW(cd->nmcd.hdc, lbl.c_str(), -1, &prc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(cd->nmcd.hdc, of);
+            VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cell);
+            return CDRF_SKIPDEFAULT;
+        }
+
         COLORREF fg = effectiveOn ? pal.textBody : pal.textMuted;
+        if (sub == 5 && tel) {
+            if (tel->failCount > 0) fg = pal.dangerFg;
+            else if (tel->activeFlows > 0 && effectiveOn) fg = acc.base;
+            else if (tel->hitCount == 0) fg = pal.textMuted;
+        } else if (sub == 6 && tel && !tel->lastError.empty()) {
+            fg = pal.dangerFg;
+        }
         VirtualListView::ApplySubItemColors(cd, rowBg, fg);
         return CDRF_NEWFONT;
     }
@@ -2331,30 +3280,49 @@ bool ProcessProxyView::HandleMouseMove(POINT pt) {
     int nt = -1;
     if (PtIn(rcMasterToggle_, pt)) nt = 0;
     else if (PtIn(rcTglBypassLan_, pt)) nt = 1;
+    else if (PtIn(rcTglLocalSniff_, pt)) nt = 2;
 
     int ng = -1;
     for (int i = 0; i < 2; ++i) {
         if (PtIn(rcGwModeBtns_[i], pt)) { ng = i; break; }
     }
 
-    if (nt != hoveredToggle_ || ng != hoveredGwMode_) {
+    int nf = -1;
+    for (int i = 0; i < 2; ++i) {
+        if (PtIn(rcFailPolicyBtns_[i], pt)) { nf = i; break; }
+    }
+
+    bool na = PtIn(rcAdvancedBtn_, pt);
+    bool ne = advancedExpanded_ && PtIn(rcSocksPassEye_, pt);
+
+    bool engDirty = (nt != hoveredToggle_ || ng != hoveredGwMode_ || nf != hoveredFailPolicy_ || na != hoveredAdvanced_ || ne != hoveredPassEye_);
+
+    if (engDirty) {
         hoveredToggle_ = nt;
         hoveredGwMode_ = ng;
+        hoveredFailPolicy_ = nf;
+        hoveredAdvanced_ = na;
+        hoveredPassEye_ = ne;
         InvalidateRect(host_.hwnd, &rcEngineCard_, FALSE);
     }
-    return nt != -1 || ng != -1;
+    return nt != -1 || ng != -1 || nf != -1 || na || ne;
 }
 
 void ProcessProxyView::HandleMouseLeave() {
-    if (hoveredToggle_ != -1 || hoveredGwMode_ != -1) {
-        hoveredToggle_ = -1;
-        hoveredGwMode_ = -1;
-        if (visible_) InvalidateRect(host_.hwnd, &rcEngineCard_, FALSE);
+    bool engDirty = (hoveredToggle_ != -1 || hoveredGwMode_ != -1 || hoveredFailPolicy_ != -1 || hoveredAdvanced_ || hoveredPassEye_);
+    hoveredToggle_ = -1;
+    hoveredGwMode_ = -1;
+    hoveredFailPolicy_ = -1;
+    hoveredAdvanced_ = false;
+    hoveredPassEye_ = false;
+    if (visible_ && engDirty) {
+        InvalidateRect(host_.hwnd, &rcEngineCard_, FALSE);
     }
 }
 
 bool ProcessProxyView::HandleLButtonDown(POINT pt) {
     if (!visible_) return false;
+    if (tooltip_) SendMessageW(tooltip_, TTM_POP, 0, 0);
     if (PtIn(rcMasterToggle_, pt)) {
         ToggleMasterEnabled();
         return true;
@@ -2373,6 +3341,21 @@ bool ProcessProxyView::HandleLButtonDown(POINT pt) {
         }
         return true;
     }
+    if (PtIn(rcTglLocalSniff_, pt)) {
+        bool prev = draft_.enableLocalSniff;
+        draft_.enableLocalSniff = !draft_.enableLocalSniff;
+        StartToggleAnim("sniff", prev, draft_.enableLocalSniff);
+        AppConfig cfg = host_.coordinator->GetConfig();
+        cfg.processProxy.enableLocalSniff = draft_.enableLocalSniff;
+        host_.coordinator->UpdateConfig(cfg);
+        stats_ = host_.coordinator->GetProcessProxyStats();
+        Layout(bounds_);
+        InvalidateRect(host_.hwnd, &bounds_, FALSE);
+        if (host_.onShowToast) {
+            host_.onShowToast(Localization::TW(draft_.enableLocalSniff ? "Redirect.LocalSniffOnToast" : "Redirect.LocalSniffOffToast"), false);
+        }
+        return true;
+    }
     for (int i = 0; i < 2; ++i) {
         if (PtIn(rcGwModeBtns_[i], pt)) {
             bool wantAuto = (i == 0);
@@ -2388,13 +3371,64 @@ bool ProcessProxyView::HandleLButtonDown(POINT pt) {
             return true;
         }
     }
+    for (int i = 0; i < 2; ++i) {
+        if (PtIn(rcFailPolicyBtns_[i], pt)) {
+            ProcessProxyFailPolicy nextPol = (i == 0) ? ProcessProxyFailPolicy::FailClosed : ProcessProxyFailPolicy::FailOpen;
+            if (draft_.failPolicy != nextPol) {
+                draft_.failPolicy = nextPol;
+                AppConfig cfg = host_.coordinator->GetConfig();
+                cfg.processProxy.failPolicy = nextPol;
+                host_.coordinator->UpdateConfig(cfg);
+                stats_ = host_.coordinator->GetProcessProxyStats();
+                Layout(bounds_);
+                InvalidateRect(host_.hwnd, &bounds_, FALSE);
+                if (host_.onShowToast) {
+                    host_.onShowToast(Localization::TW(
+                        nextPol == ProcessProxyFailPolicy::FailClosed ? "Redirect.FailPolicyClosedToast" : "Redirect.FailPolicyOpenToast"), false);
+                }
+            }
+            return true;
+        }
+    }
+    if (PtIn(rcAdvancedBtn_, pt)) {
+        advancedExpanded_ = !advancedExpanded_;
+        Layout(bounds_);
+        InvalidateRect(host_.hwnd, &bounds_, FALSE);
+        return true;
+    }
+    if (advancedExpanded_ && PtIn(rcSocksPassEye_, pt)) {
+        socksPassVisible_ = !socksPassVisible_;
+        if (editSocksPass_) {
+            SendMessageW(editSocksPass_, EM_SETPASSWORDCHAR, socksPassVisible_ ? 0 : L'●', 0);
+            InvalidateRect(editSocksPass_, nullptr, TRUE);
+        }
+        InvalidateRect(host_.hwnd, &rcSocksPassBox_, FALSE);
+        return true;
+    }
+    auto focusIfInside = [&](const RECT& box, HWND edit) -> bool {
+        if (edit && IsWindowVisible(edit) && IsWindowEnabled(edit) && PtIn(box, pt)) {
+            SetFocus(edit);
+            return true;
+        }
+        return false;
+    };
+    if (focusIfInside(rcHostBox_, editHost_) || focusIfInside(rcPortBox_, editPort_)) return true;
+    if (advancedExpanded_ && (
+            focusIfInside(rcSocksUserBox_, editSocksUser_) ||
+            focusIfInside(rcSocksPassBox_, editSocksPass_) ||
+            focusIfInside(rcDnsUpstreamBox_, editDnsUpstream_) ||
+            focusIfInside(rcCustomCidrsBox_, editCustomCidrs_))) {
+        return true;
+    }
     return false;
 }
 
 bool ProcessProxyView::HandleSetCursor(POINT clientPt) {
     if (!visible_) return false;
-    if (PtIn(rcMasterToggle_, clientPt) || PtIn(rcTglBypassLan_, clientPt) ||
-        PtIn(rcGwModeBtns_[0], clientPt) || PtIn(rcGwModeBtns_[1], clientPt)) {
+    if (PtIn(rcMasterToggle_, clientPt) || PtIn(rcTglBypassLan_, clientPt) || PtIn(rcTglLocalSniff_, clientPt) ||
+        PtIn(rcGwModeBtns_[0], clientPt) || PtIn(rcGwModeBtns_[1], clientPt) ||
+        PtIn(rcFailPolicyBtns_[0], clientPt) || PtIn(rcFailPolicyBtns_[1], clientPt) ||
+        PtIn(rcAdvancedBtn_, clientPt) || (advancedExpanded_ && PtIn(rcSocksPassEye_, clientPt))) {
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
         return true;
     }

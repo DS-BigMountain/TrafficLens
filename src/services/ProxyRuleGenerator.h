@@ -51,7 +51,12 @@ public:
         ProxyKernelType kernel,
         RuleMatchKind kind,
         const std::string& rawValue,
-        const std::string& target);
+        const std::string& target,
+        bool processProxyActive = false);
+    static std::string BuildProcessProxyCaveat(
+        ProxyKernelType kernel,
+        RuleMatchKind kind,
+        bool processProxyActive);
     static bool IsUsableValue(const std::string& value);
 };
 

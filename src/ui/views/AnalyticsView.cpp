@@ -234,11 +234,60 @@ void DrawRouteBadgeCell(HDC hdc, const RECT& rc, const RouteBadgeInfo& rb, HFONT
     SelectObject(hdc, oldF);
 }
 
+struct ChildRectMove {
+    HWND hwnd = nullptr;
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+};
+
+bool RectEquals(const RECT& a, const RECT& b) {
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+
+bool NeedsChildMove(HWND child, int x, int y, int w, int h) {
+    if (!child || !IsWindow(child)) return false;
+    w = std::max(0, w);
+    h = std::max(0, h);
+    if (HWND parent = GetParent(child)) {
+        RECT wr{};
+        GetWindowRect(child, &wr);
+        MapWindowPoints(HWND_DESKTOP, parent, reinterpret_cast<LPPOINT>(&wr), 2);
+        if (wr.left == x && wr.top == y && (wr.right - wr.left) == w && (wr.bottom - wr.top) == h) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ApplyChildRectMoves(const std::vector<ChildRectMove>& moves, bool noRedraw) {
+    if (moves.empty()) return;
+    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | (noRedraw ? SWP_NOREDRAW : 0);
+    HDWP hdwp = BeginDeferWindowPos(static_cast<int>(moves.size()));
+    if (hdwp) {
+        for (const auto& m : moves) {
+            hdwp = DeferWindowPos(hdwp, m.hwnd, nullptr, m.x, m.y, std::max(0, m.w), std::max(0, m.h), flags);
+            if (!hdwp) break;
+        }
+        if (hdwp && EndDeferWindowPos(hdwp)) return;
+    }
+    for (const auto& m : moves) {
+        SetWindowPos(m.hwnd, nullptr, m.x, m.y, std::max(0, m.w), std::max(0, m.h), flags);
+    }
+}
+
 } // namespace
 
-AnalyticsView::AnalyticsView(ViewHost& host) : host_(host) {}
+AnalyticsView::AnalyticsView(ViewHost& host)
+    : host_(host),
+      dataIsTree_(host.state ? (host.state->analyticsDim == 0 && host.state->analyticsTreeMode) : true),
+      dataDim_(host.state ? std::clamp(host.state->analyticsDim, 0, kDimBtnCount - 1) : 0) {}
 
 AnalyticsView::~AnalyticsView() {
+    if (latestRefreshGen_) {
+        latestRefreshGen_->fetch_add(1, std::memory_order_relaxed);
+    }
     SaveColumnWidths();
 }
 
@@ -372,6 +421,92 @@ void AnalyticsView::UpdateColumnHeadersForCurrentDim() {
 }
 
 void AnalyticsView::Layout(const RECT& rc) {
+    RECT prevBounds = bounds_;
+    RECT prevDimDock = rcDimDock_;
+    RECT prevTree = rcTreeBtn_;
+    RECT prevFlat = rcFlatBtn_;
+    RECT prevLimit = rcLimitBtn_;
+    RECT prevSearch = rcSearchBox_;
+    RECT prevBread = rcBreadcrumbBar_;
+    size_t prevChipCount = chips_.size();
+    std::wstring prevChipSig;
+    for (const auto& c : chips_) {
+        prevChipSig.append(c.label);
+        prevChipSig.push_back(L'|');
+    }
+
+    bool editMoved = false;
+    bool lvMoved = false;
+    bool routeMoved = false;
+    bool deferChild = visible_ && host_.hwnd && IsWindowVisible(host_.hwnd) && RectEquals(prevBounds, rc);
+    LayoutInternal(rc, deferChild, editMoved, lvMoved, routeMoved);
+
+    if (deferChild && rcMasterCard_.right > rcMasterCard_.left && rcMasterCard_.bottom > rcMasterCard_.top) {
+        bool toolbarOrBreadChanged =
+            !RectEquals(prevDimDock, rcDimDock_) ||
+            !RectEquals(prevTree, rcTreeBtn_) ||
+            !RectEquals(prevFlat, rcFlatBtn_) ||
+            !RectEquals(prevLimit, rcLimitBtn_) ||
+            !RectEquals(prevSearch, rcSearchBox_) ||
+            !RectEquals(prevBread, rcBreadcrumbBar_) ||
+            chips_.size() != prevChipCount;
+        if (!toolbarOrBreadChanged && !chips_.empty()) {
+            std::wstring nextChipSig;
+            for (const auto& c : chips_) {
+                nextChipSig.append(c.label);
+                nextChipSig.push_back(L'|');
+            }
+            toolbarOrBreadChanged = (nextChipSig != prevChipSig);
+        }
+        if (editMoved || lvMoved || toolbarOrBreadChanged) {
+            RedrawWindow(host_.hwnd, &rcMasterCard_, nullptr, RDW_INVALIDATE | RDW_NOCHILDREN | RDW_UPDATENOW);
+            if (editMoved && editSearch_ && IsWindowVisible(editSearch_)) {
+                RedrawWindow(editSearch_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW);
+            }
+            if (lvMoved && lv_ && IsWindowVisible(lv_)) {
+                RedrawWindow(lv_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            }
+        }
+        if (routeMoved) {
+            RedrawWindow(host_.hwnd, &rcRouteCard_, nullptr, RDW_INVALIDATE | RDW_NOCHILDREN | RDW_UPDATENOW);
+            if (lvRoute_ && IsWindowVisible(lvRoute_)) {
+                RedrawWindow(lvRoute_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            }
+        }
+    }
+}
+
+void AnalyticsView::RelayoutAndRepaintMaster(bool forceEditRedraw, bool forceHeaderRedraw) {
+    bool canSyncPaint = visible_ && host_.hwnd && IsWindowVisible(host_.hwnd);
+    bool editMoved = false;
+    bool lvMoved = false;
+    bool routeMoved = false;
+    LayoutInternal(bounds_, canSyncPaint, editMoved, lvMoved, routeMoved);
+    if (!canSyncPaint || rcMasterCard_.right <= rcMasterCard_.left || rcMasterCard_.bottom <= rcMasterCard_.top) return;
+
+    RedrawWindow(host_.hwnd, &rcMasterCard_, nullptr, RDW_INVALIDATE | RDW_NOCHILDREN | RDW_UPDATENOW);
+    if ((editMoved || forceEditRedraw) && editSearch_ && IsWindowVisible(editSearch_)) {
+        RedrawWindow(editSearch_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW);
+    }
+    if (lvMoved && lv_ && IsWindowVisible(lv_)) {
+        RedrawWindow(lv_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    } else if (forceHeaderRedraw && lv_ && IsWindowVisible(lv_)) {
+        if (HWND hdr = ListView_GetHeader(lv_)) {
+            RedrawWindow(hdr, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+        }
+    }
+    if (routeMoved) {
+        RedrawWindow(host_.hwnd, &rcRouteCard_, nullptr, RDW_INVALIDATE | RDW_NOCHILDREN | RDW_UPDATENOW);
+        if (lvRoute_ && IsWindowVisible(lvRoute_)) {
+            RedrawWindow(lvRoute_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
+    }
+}
+
+void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& outEditMoved, bool& outLvMoved, bool& outRouteMoved) {
+    outEditMoved = false;
+    outLvMoved = false;
+    outRouteMoved = false;
     bounds_ = rc;
     auto& res = *host_.res;
     int W = rc.right - rc.left;
@@ -388,7 +523,7 @@ void AnalyticsView::Layout(const RECT& rc) {
     rcInspectorCard_ = { rcMasterCard_.right + gap, rcRouteCard_.bottom + gap, rc.right, rc.bottom };
 
     HDC hdc = GetDC(host_.hwnd);
-    HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontSmall) : nullptr;
+    HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontSmallBold ? res.fontSmallBold : res.fontSmall) : nullptr;
 
     int routeHdrH = res.S(42);
     int tabH = res.S(28);
@@ -404,88 +539,128 @@ void AnalyticsView::Layout(const RECT& rc) {
     rcTabHost_     = { tabRight - tabHostW, tabTop, tabRight, tabTop + tabH };
     rcTabOutbound_ = { rcTabHost_.left - tabOutW - res.S(3), tabTop, rcTabHost_.left - res.S(3), tabTop + tabH };
 
-    if (lvRoute_) {
-        int rlvW = std::max<int>(10, static_cast<int>(rcRouteCard_.right - rcRouteCard_.left - res.S(2)));
-        VirtualListView::SetChildRect(lvRoute_,
-            rcRouteCard_.left + res.S(1),
-            rcRouteCard_.top + routeHdrH,
-            rlvW,
-            std::max<int>(10, static_cast<int>(rcRouteCard_.bottom - rcRouteCard_.top - routeHdrH - res.S(2))));
-        VirtualListView::FitColumnsToWidth(lvRoute_, {
-            { 0.42, res.S(102), 0 },
-            { 0.44, res.S(136), 0 },
-            { 0.14, res.S(52),  res.S(72) }
-        }, rlvW, res.dpi);
+    std::vector<ChildRectMove> childMoves;
+    childMoves.reserve(3);
+
+    int rlvW = std::max<int>(10, static_cast<int>(rcRouteCard_.right - rcRouteCard_.left - res.S(2)));
+    int rlvH = std::max<int>(10, static_cast<int>(rcRouteCard_.bottom - rcRouteCard_.top - routeHdrH - res.S(2)));
+    if (lvRoute_ && NeedsChildMove(lvRoute_, rcRouteCard_.left + res.S(1), rcRouteCard_.top + routeHdrH, rlvW, rlvH)) {
+        childMoves.push_back({ lvRoute_, rcRouteCard_.left + res.S(1), rcRouteCard_.top + routeHdrH, rlvW, rlvH });
+        outRouteMoved = true;
     }
 
     int pad = res.S(14);
     int topY = rcMasterCard_.top + res.S(12);
     int ctlH = res.S(34);
+    int rowGap = res.S(8);
+    int groupGap = res.S(10);
+    int leftX = rcMasterCard_.left + pad;
+    int rightX = rcMasterCard_.right - pad;
+    int availW = std::max<int>(res.S(120), rightX - leftX);
 
-    // Master 工具行：7 维度分段槽 + TopN + Tree/Flat + 搜索框（宽不足时自动优雅折行）
+    // Master 工具行：7 维度分段槽 + Tree/Flat + TopN + 搜索框（宽不足时严格在卡片内缩排与折行，杜绝越界重叠）
     int dockPad = res.S(3);
     int segGap = res.S(3);
-    int x = rcMasterCard_.left + pad + dockPad;
-    int dockLeft = rcMasterCard_.left + pad;
+    int dimWs[kDimBtnCount]{};
+    int dimSum = 0;
     for (int i = 0; i < kDimBtnCount; ++i) {
         int dimId = kDimBtnOrder[i];
-        int bw = measurePillW(Localization::TW(kDimLocKeys[dimId]), res.S(48), res.S(22));
-        rcDimBtns_[i] = { x, topY + dockPad, x + bw, topY + ctlH - dockPad };
-        x += bw + segGap;
+        dimWs[i] = measurePillW(Localization::TW(kDimLocKeys[dimId]), res.S(48), res.S(22));
+        dimSum += dimWs[i];
     }
-    rcDimDock_ = { dockLeft, topY, x + dockPad - segGap, topY + ctlH };
+    int dockOverhead = dockPad * 2 + segGap * (kDimBtnCount - 1);
+    if (dimSum + dockOverhead > availW) {
+        int targetSum = std::max<int>(kDimBtnCount * res.S(24), availW - dockOverhead);
+        int curSum = 0;
+        for (int i = 0; i < kDimBtnCount; ++i) {
+            dimWs[i] = std::max<int>(
+                res.S(24),
+                static_cast<int>(std::llround(static_cast<double>(dimWs[i]) * targetSum / std::max(1, dimSum))));
+            curSum += dimWs[i];
+        }
+        while (curSum + dockOverhead > availW) {
+            int maxIdx = 0;
+            for (int i = 1; i < kDimBtnCount; ++i) {
+                if (dimWs[i] > dimWs[maxIdx]) maxIdx = i;
+            }
+            if (dimWs[maxIdx] <= res.S(20)) break;
+            --dimWs[maxIdx];
+            --curSum;
+        }
+    }
+    int x = leftX + dockPad;
+    for (int i = 0; i < kDimBtnCount; ++i) {
+        rcDimBtns_[i] = { x, topY + dockPad, x + dimWs[i], topY + ctlH - dockPad };
+        x += dimWs[i] + segGap;
+    }
+    rcDimDock_ = { leftX, topY, std::min<int>(rightX, x + dockPad - segGap), topY + ctlH };
 
-    int nextX = rcDimDock_.right + res.S(10);
-    int row2Y = topY + ctlH + res.S(8);
-    bool wrappedMode = false;
+    if (hdc && res.fontSmall) SelectObject(hdc, res.fontSmall);
+    int limitW = std::max<int>(
+        res.S(84),
+        std::max(
+            measurePillW(L"Top 100 \x25BE", res.S(84), res.S(20)),
+            measurePillW(Localization::TW("Overview.Limit.All") + L" \x25BE", res.S(84), res.S(20))));
+    limitW = std::min(limitW, availW);
+
+    int curX = rcDimDock_.right + groupGap;
+    int curY = topY;
+
     if (host_.state->analyticsDim == 0) {
+        if (hdc && res.fontSmallBold) SelectObject(hdc, res.fontSmallBold);
+        int modeGap = res.S(4);
         int mw = std::max(
             measurePillW(Localization::TW("Overview.Mode.Combined"), res.S(78), res.S(22)),
             measurePillW(Localization::TW("Overview.Mode.Flat"), res.S(78), res.S(22)));
-        if (nextX + mw * 2 + res.S(92) > rcMasterCard_.right - pad) {
-            wrappedMode = true;
-            rcTreeBtn_ = { rcMasterCard_.left + pad, row2Y, rcMasterCard_.left + pad + mw, row2Y + ctlH };
-            rcFlatBtn_ = { rcTreeBtn_.right + res.S(4), row2Y, rcTreeBtn_.right + res.S(4) + mw, row2Y + ctlH };
-            nextX = rcFlatBtn_.right + res.S(10);
-        } else {
-            rcTreeBtn_ = { nextX, topY, nextX + mw, topY + ctlH };
-            rcFlatBtn_ = { rcTreeBtn_.right + res.S(4), topY, rcTreeBtn_.right + res.S(4) + mw, topY + ctlH };
-            nextX = rcFlatBtn_.right + res.S(10);
+        int modeGroupW = mw * 2 + modeGap;
+        if (curX + modeGroupW + groupGap + limitW > rightX) {
+            curY = topY + ctlH + rowGap;
+            curX = leftX;
+            if (modeGroupW + groupGap + limitW > availW) {
+                mw = std::max<int>(res.S(48), (availW - modeGap - groupGap - limitW) / 2);
+                modeGroupW = mw * 2 + modeGap;
+                if (modeGroupW > availW) {
+                    mw = std::max<int>(res.S(28), (availW - modeGap) / 2);
+                }
+            }
         }
+        rcTreeBtn_ = { curX, curY, std::min<int>(rightX, curX + mw), curY + ctlH };
+        rcFlatBtn_ = { rcTreeBtn_.right + modeGap, curY, std::min<int>(rightX, rcTreeBtn_.right + modeGap + mw), curY + ctlH };
+        curX = rcFlatBtn_.right + groupGap;
     } else {
         rcTreeBtn_ = {};
         rcFlatBtn_ = {};
     }
 
-    int limitW = res.S(84);
-    int curRowY = wrappedMode ? row2Y : topY;
-    if (!wrappedMode && nextX + limitW > rcMasterCard_.right - pad) {
-        wrappedMode = true;
-        curRowY = row2Y;
-        nextX = rcMasterCard_.left + pad;
+    if (curX > leftX && curX + limitW > rightX) {
+        curY += ctlH + rowGap;
+        curX = leftX;
     }
-    rcLimitBtn_ = { nextX, curRowY, nextX + limitW, curRowY + ctlH };
+    rcLimitBtn_ = { curX, curY, std::min<int>(rightX, curX + limitW), curY + ctlH };
+    curX = rcLimitBtn_.right + groupGap;
 
-    int searchAvail = rcMasterCard_.right - pad - (rcLimitBtn_.right + res.S(10));
-    int listTop = curRowY + ctlH + res.S(12);
+    int searchAvail = rightX - curX;
     if (searchAvail >= res.S(180)) {
-        rcSearchBox_ = { rcLimitBtn_.right + res.S(10), curRowY, rcMasterCard_.right - pad, curRowY + ctlH };
+        rcSearchBox_ = { curX, curY, rightX, curY + ctlH };
     } else {
-        int sY = curRowY + ctlH + res.S(10);
-        rcSearchBox_ = { rcMasterCard_.left + pad, sY, rcMasterCard_.right - pad, sY + ctlH };
-        listTop = sY + ctlH + res.S(12);
+        curY += ctlH + rowGap;
+        rcSearchBox_ = { leftX, curY, rightX, curY + ctlH };
     }
+    int listTop = rcSearchBox_.bottom + res.S(12);
+
     int clearSz = res.S(20);
     rcSearchClear_ = { rcSearchBox_.right - res.S(6) - clearSz, rcSearchBox_.top + (ctlH - clearSz) / 2, rcSearchBox_.right - res.S(6), rcSearchBox_.top + (ctlH + clearSz) / 2 };
 
     if (editSearch_) {
         int editH = res.S(18);
+        int editLeft = rcSearchBox_.left + res.S(28);
         int editRight = host_.state->analyticsSearch.empty() ? (rcSearchBox_.right - res.S(8)) : (rcSearchClear_.left - res.S(4));
-        VirtualListView::SetChildRect(editSearch_,
-            rcSearchBox_.left + res.S(28),
-            rcSearchBox_.top + (ctlH - editH) / 2 + res.S(1),
-            std::max<int>(30, static_cast<int>(editRight - (rcSearchBox_.left + res.S(28)))),
-            editH);
+        int editY = rcSearchBox_.top + (ctlH - editH) / 2 + res.S(1);
+        int editW = std::max<int>(1, editRight - editLeft);
+        if (NeedsChildMove(editSearch_, editLeft, editY, editW, editH)) {
+            childMoves.push_back({ editSearch_, editLeft, editY, editW, editH });
+            outEditMoved = true;
+        }
     }
 
     if (HasActiveFilterBar()) {
@@ -511,6 +686,7 @@ void AnalyticsView::Layout(const RECT& rc) {
     int bGap = res.S(8);
     int btnWs[4]{};
     int totalBtnW = 0;
+    if (hdc && res.fontSmall) SelectObject(hdc, res.fontSmall);
     for (int i = 0; i < 4; ++i) {
         std::wstring lbl = Localization::TW(actionKeys[i]);
         SIZE sz{ res.S(36), res.S(16) };
@@ -538,13 +714,23 @@ void AnalyticsView::Layout(const RECT& rc) {
         ReleaseDC(host_.hwnd, hdc);
     }
 
+    int lvW = std::max<int>(10, static_cast<int>(rcMasterCard_.right - rcMasterCard_.left - res.S(2)));
+    int lvH = std::max<int>(10, static_cast<int>(rcActionBar_.top - listTop));
+    if (lv_ && NeedsChildMove(lv_, rcMasterCard_.left + res.S(1), listTop, lvW, lvH)) {
+        childMoves.push_back({ lv_, rcMasterCard_.left + res.S(1), listTop, lvW, lvH });
+        outLvMoved = true;
+    }
+
+    ApplyChildRectMoves(childMoves, deferChildRedraw);
+
+    if (lvRoute_) {
+        VirtualListView::FitColumnsToWidth(lvRoute_, {
+            { 0.42, res.S(102), 0 },
+            { 0.44, res.S(136), 0 },
+            { 0.14, res.S(52),  res.S(72) }
+        }, rlvW, res.dpi);
+    }
     if (lv_) {
-        int lvW = std::max<int>(10, static_cast<int>(rcMasterCard_.right - rcMasterCard_.left - res.S(2)));
-        VirtualListView::SetChildRect(lv_,
-            rcMasterCard_.left + res.S(1),
-            listTop,
-            lvW,
-            std::max<int>(10, static_cast<int>(rcActionBar_.top - listTop)));
         VirtualListView::FitColumnsToWidth(lv_, {
             { 0.27, res.S(152), 0 },          // Entity name
             { 0.20, res.S(118), res.S(210) }, // Route / Direct vs Proxy
@@ -629,7 +815,7 @@ void AnalyticsView::ClearLeftSelection() {
 
 void AnalyticsView::SyncLeftSelectionFromList() {
     int sel = lv_ ? ListView_GetNextItem(lv_, -1, LVNI_SELECTED) : -1;
-    int count = IsTreeActive() ? static_cast<int>(visibleTreeItems_.size()) : static_cast<int>(flatRows_.size());
+    int count = dataIsTree_ ? static_cast<int>(visibleTreeItems_.size()) : static_cast<int>(flatRows_.size());
     if (sel < 0 || sel >= count) {
         leftSel_ = {};
         if (visible_) InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
@@ -640,7 +826,7 @@ void AnalyticsView::SyncLeftSelectionFromList() {
     next.valid = true;
     next.rowIdx = sel;
     next.target = BuildRowTarget(sel);
-    if (IsTreeActive()) {
+    if (dataIsTree_) {
         const auto& it = visibleTreeItems_[sel];
         next.iconProcess = it.process;
         if (it.isParent) {
@@ -654,7 +840,7 @@ void AnalyticsView::SyncLeftSelectionFromList() {
         }
     } else {
         const auto& r = flatRows_[sel];
-        int dim = std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1);
+        int dim = std::clamp(dataDim_, 0, kDimBtnCount - 1);
         next.dimLabel = Localization::TW(kDimLocKeys[dim]);
         if (dim == 0) {
             next.iconProcess = r.name;
@@ -700,18 +886,64 @@ void AnalyticsView::InspectExternalDrill(const DrillFilter& drill) {
     }
 }
 
+void AnalyticsView::ResetSearchAutoExpandForQuery(const std::string& rawSearch) {
+    std::string normSearch = ToLowerAscii(TrimAscii(rawSearch));
+    if (normSearch.empty()) {
+        host_.state->analyticsAutoExpandSearch.clear();
+        host_.state->analyticsSearchHandledProcesses.clear();
+    } else if (host_.state->analyticsAutoExpandSearch != normSearch) {
+        host_.state->analyticsAutoExpandSearch = normSearch;
+        host_.state->analyticsSearchHandledProcesses.clear();
+    }
+}
+
+void AnalyticsView::ToggleTreeNodeExpanded(const std::string& processName) {
+    std::string key = ToLowerAscii(processName);
+    if (host_.state->expandedProcesses.count(key)) {
+        host_.state->expandedProcesses.erase(key);
+    } else {
+        host_.state->expandedProcesses.insert(key);
+    }
+    std::string normSearch = ToLowerAscii(TrimAscii(host_.state->analyticsSearch));
+    if (!normSearch.empty()) {
+        if (host_.state->analyticsAutoExpandSearch != normSearch) {
+            host_.state->analyticsAutoExpandSearch = normSearch;
+            host_.state->analyticsSearchHandledProcesses.clear();
+        }
+        host_.state->analyticsSearchHandledProcesses.insert(key);
+    }
+    RebuildVisibleTreeItems();
+    SyncListView();
+    SyncLeftSelectionFromList();
+}
+
 void AnalyticsView::RequestDbRefresh() {
+    pendingSidePanelRefresh_ = true;
+    RequestDbRefreshInternal(true);
+}
+
+void AnalyticsView::RequestMasterTableRefresh() {
+    bool needSide = pendingSidePanelRefresh_ || pendingInspectorFetch_ || (topOutbounds_.empty() && topHosts_.empty());
+    RequestDbRefreshInternal(needSide);
+}
+
+void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
     auto spec = host_.state->BuildTimeRangeSpec();
     auto [startEp, endEp] = ResolveTimeRangeEpochs(spec);
     std::string scope = host_.state->scope;
     std::string search = host_.state->analyticsSearch;
     DrillFilter drill = host_.state->drill;
+    int dim = std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1);
     bool treeMode = IsTreeActive();
-    std::string dimKey = CurrentDimensionKey();
+    std::string dimKey = kDimApiKeys[dim];
     int limit = CurrentLimitValue();
 
+    uint64_t reqGen = ++refreshGen_;
+    auto latestGen = latestRefreshGen_;
+    if (latestGen) latestGen->store(reqGen, std::memory_order_relaxed);
+
     // 若右侧取证检视已锁定某实体，则去向与策略分布同步跟随该实体；否则展示当前全局筛选分布
-    bool hasInsp = inspector_.valid;
+    bool hasInsp = includeSidePanels && inspector_.valid;
     std::string inspKey = inspector_.key;
     std::string inspDim = inspector_.dimKey;
     std::string inspRelDim = inspector_.relatedDim;
@@ -748,150 +980,216 @@ void AnalyticsView::RequestDbRefresh() {
     std::string inspChildHost = inspector_.childHost;
     auto token = host_.lifecycleToken;
 
-    host_.runner->PostLatest(TaskLane::Query, [this, startEp, endEp, scope, search, drill, treeMode, dimKey, limit,
+    host_.runner->PostLatest(TaskLane::Query, [this, reqGen, latestGen, includeSidePanels, startEp, endEp, scope, search, drill, dim, treeMode, dimKey, limit,
         hasInsp, inspKey, inspDim, inspRelDim, inspSelOb, inspFromChip, inspDrill, inspSkipOb, inspChildHost, token]() {
-        if (!token || !token->IsAlive()) return;
+        auto isStale = [&]() {
+            return !token || !token->IsAlive() || (latestGen && latestGen->load(std::memory_order_relaxed) != reqGen);
+        };
+        if (isStale()) return;
 
-        // 去向与策略分布：有被检视/选中实体时同步展示该实体的出站策略与目标域名分布
-        DrillFilter routeDrill = hasInsp ? inspDrill : drill;
-        std::string routeSearch = hasInsp ? std::string{} : search;
-        auto outbounds = host_.coordinator->QueryTopByDimensionMerged("outbound", startEp, endEp, scope, routeSearch, routeDrill, 50);
-        auto hosts = host_.coordinator->QueryTopByDimensionMerged("host", startEp, endEp, scope, routeSearch, routeDrill, 50);
-
-        // 同步刷新当前已锁定取证检视实体的实时读数与关联明细（不改变检视目标！）
+        std::vector<AggregateRow> outbounds, hosts;
         std::optional<AggregateRow> inspSummary;
         double inspShare = 0.0;
         std::vector<AggregateRow> inspIn, inspOb, inspRel;
-        if (hasInsp) {
-            std::string sumDim = (inspDim == "tree_child")
-                ? (inspChildHost.empty() ? "dest_ip" : "host")
-                : (inspDim == "inbound_port" ? "outbound" : inspDim);
-            auto sumRows = host_.coordinator->QueryTopByDimensionMerged(sumDim, startEp, endEp, scope, {}, inspDrill, 200);
-            if (!sumRows.empty()) {
-                AggregateRow agg{};
-                for (const auto& sr : sumRows) {
-                    agg.uploadBytes += sr.uploadBytes;
-                    agg.downloadBytes += sr.downloadBytes;
-                    agg.proxyBytes += sr.proxyBytes;
-                    agg.directBytes += sr.directBytes;
-                    agg.systemBytes += sr.systemBytes;
-                    agg.rejectBytes += sr.rejectBytes;
+
+        if (includeSidePanels) {
+            // 去向与策略分布：有被检视/选中实体时同步展示该实体的出站策略与目标域名分布
+            DrillFilter routeDrill = hasInsp ? inspDrill : drill;
+            std::string routeSearch = hasInsp ? std::string{} : search;
+            outbounds = host_.coordinator->QueryTopByDimensionMerged("outbound", startEp, endEp, scope, routeSearch, routeDrill, 50);
+            if (isStale()) return;
+            hosts = host_.coordinator->QueryTopByDimensionMerged("host", startEp, endEp, scope, routeSearch, routeDrill, 50);
+            if (isStale()) return;
+
+            // 同步刷新当前已锁定取证检视实体的实时读数与关联明细（不改变检视目标！）
+            if (hasInsp) {
+                std::string sumDim = (inspDim == "tree_child")
+                    ? (inspChildHost.empty() ? "dest_ip" : "host")
+                    : (inspDim == "inbound_port" ? "outbound" : inspDim);
+                auto sumRows = host_.coordinator->QueryTopByDimensionMerged(sumDim, startEp, endEp, scope, {}, inspDrill, 200);
+                if (isStale()) return;
+                if (!sumRows.empty()) {
+                    AggregateRow agg{};
+                    for (const auto& sr : sumRows) {
+                        agg.uploadBytes += sr.uploadBytes;
+                        agg.downloadBytes += sr.downloadBytes;
+                        agg.proxyBytes += sr.proxyBytes;
+                        agg.directBytes += sr.directBytes;
+                        agg.systemBytes += sr.systemBytes;
+                        agg.rejectBytes += sr.rejectBytes;
+                    }
+                    int64_t denom = 0;
+                    if (inspFromChip || drill.IsEmpty()) {
+                        OverviewStats ov = host_.coordinator->QueryOverviewMerged(startEp, endEp);
+                        if (EqualsIgnoreCase(scope, "PROXY")) denom = ov.ProxyTotalBytes();
+                        else if (EqualsIgnoreCase(scope, "DIRECT")) denom = ov.DirectTotalBytes();
+                        else if (EqualsIgnoreCase(scope, "SYSTEM")) denom = ov.SystemTotalBytes();
+                        else if (EqualsIgnoreCase(scope, "REJECT")) denom = ov.RejectTotalBytes();
+                        else denom = ov.AllTotalBytes();
+                    } else {
+                        auto baseObs = host_.coordinator->QueryTopByDimensionMerged("outbound", startEp, endEp, scope, {}, drill, 200);
+                        for (const auto& bo : baseObs) denom += bo.TotalBytes();
+                    }
+                    inspShare = denom > 0 ? (static_cast<double>(agg.TotalBytes()) * 100.0 / static_cast<double>(denom)) : 0.0;
+                    inspSummary = agg;
                 }
-                int64_t denom = 0;
-                if (inspFromChip || drill.IsEmpty()) {
-                    OverviewStats ov = host_.coordinator->QueryOverviewMerged(startEp, endEp);
-                    if (EqualsIgnoreCase(scope, "PROXY")) denom = ov.ProxyTotalBytes();
-                    else if (EqualsIgnoreCase(scope, "DIRECT")) denom = ov.DirectTotalBytes();
-                    else if (EqualsIgnoreCase(scope, "SYSTEM")) denom = ov.SystemTotalBytes();
-                    else if (EqualsIgnoreCase(scope, "REJECT")) denom = ov.RejectTotalBytes();
-                    else denom = ov.AllTotalBytes();
-                } else {
-                    auto baseObs = host_.coordinator->QueryTopByDimensionMerged("outbound", startEp, endEp, scope, {}, drill, 200);
-                    for (const auto& bo : baseObs) denom += bo.TotalBytes();
+                if (isStale()) return;
+                if (!inspSkipOb) {
+                    inspOb = outbounds;
                 }
-                inspShare = denom > 0 ? (static_cast<double>(agg.TotalBytes()) * 100.0 / static_cast<double>(denom)) : 0.0;
-                inspSummary = agg;
+                inspIn = host_.coordinator->QueryInboundBreakdownMerged(startEp, endEp, scope, inspDrill, 12);
+                if (isStale()) return;
+                DrillFilter relDrill = inspDrill;
+                if (!inspSelOb.empty()) relDrill.outbound = inspSelOb;
+                inspRel = host_.coordinator->QueryTopByDimensionMerged(inspRelDim, startEp, endEp, scope, {}, relDrill, 20);
+                if (isStale()) return;
             }
-            if (!inspSkipOb) {
-                inspOb = outbounds;
-            }
-            inspIn = host_.coordinator->QueryInboundBreakdownMerged(startEp, endEp, scope, inspDrill, 12);
-            DrillFilter relDrill = inspDrill;
-            if (!inspSelOb.empty()) relDrill.outbound = inspSelOb;
-            inspRel = host_.coordinator->QueryTopByDimensionMerged(inspRelDim, startEp, endEp, scope, {}, relDrill, 20);
         }
 
         if (treeMode) {
             auto nodes = host_.coordinator->QueryProcessTreeMerged(startEp, endEp, scope, search, drill, limit);
-            host_.postToUi([this, nodes = std::move(nodes), outbounds = std::move(outbounds), hosts = std::move(hosts),
+            if (isStale()) return;
+            host_.postToUi([this, reqGen, includeSidePanels, dim, treeMode, nodes = std::move(nodes),
+                outbounds = std::move(outbounds), hosts = std::move(hosts),
                 search, hasInsp, inspKey, inspSummary, inspShare,
                 inspIn = std::move(inspIn), inspOb = std::move(inspOb), inspRel = std::move(inspRel)]() mutable {
+                if (reqGen != refreshGen_) return;
+                if (treeMode != IsTreeActive() || dim != std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1)) return;
+                if (ToLowerAscii(TrimAscii(search)) != ToLowerAscii(TrimAscii(host_.state->analyticsSearch))) return;
+
+                dataIsTree_ = true;
+                dataDim_ = dim;
                 treeNodes_ = std::move(nodes);
-                topOutbounds_ = std::move(outbounds);
-                topHosts_ = std::move(hosts);
                 flatRows_.clear();
-                if (!search.empty()) {
+
+                // 仅在搜索词发生变更或节点首次命中该搜索词时执行默认展开，保留周期刷新期间用户的显式收起/展开选择
+                std::string normSearch = ToLowerAscii(TrimAscii(search));
+                if (normSearch.empty()) {
+                    host_.state->analyticsAutoExpandSearch.clear();
+                    host_.state->analyticsSearchHandledProcesses.clear();
+                } else {
+                    if (host_.state->analyticsAutoExpandSearch != normSearch) {
+                        host_.state->analyticsAutoExpandSearch = normSearch;
+                        host_.state->analyticsSearchHandledProcesses.clear();
+                    }
                     for (const auto& n : treeNodes_) {
                         if (!n.children.empty() && !ContainsIgnoreCase(n.process, search)) {
-                            host_.state->expandedProcesses.insert(ToLowerAscii(n.process));
+                            std::string key = ToLowerAscii(n.process);
+                            if (host_.state->analyticsSearchHandledProcesses.insert(key).second) {
+                                host_.state->expandedProcesses.insert(key);
+                            }
                         }
                     }
                 }
+
                 SortCurrentData();
                 RebuildVisibleTreeItems();
                 UpdateColumnHeadersForCurrentDim();
                 SyncListView();
-                SyncRouteList();
                 // 仅同步左表已有选中态至底部操作栏，绝不自动强制选中首行或篡改取证检视
                 SyncLeftSelectionFromList();
-                if (hasInsp && inspector_.valid && inspector_.key == inspKey) {
-                    if (inspSummary.has_value()) {
-                        inspector_.totalBytes = inspSummary->TotalBytes();
-                        inspector_.downloadBytes = inspSummary->downloadBytes;
-                        inspector_.uploadBytes = inspSummary->uploadBytes;
-                        inspector_.proxyBytes = inspSummary->proxyBytes;
-                        inspector_.directBytes = inspSummary->directBytes;
-                        inspector_.systemBytes = inspSummary->systemBytes;
-                        inspector_.rejectBytes = inspSummary->rejectBytes;
-                        inspector_.sharePercent = inspShare;
-                    } else {
-                        inspector_.totalBytes = inspector_.downloadBytes = inspector_.uploadBytes = 0;
-                        inspector_.proxyBytes = inspector_.directBytes = inspector_.systemBytes = inspector_.rejectBytes = 0;
-                        inspector_.sharePercent = 0.0;
+
+                if (includeSidePanels) {
+                    pendingSidePanelRefresh_ = false;
+                    topOutbounds_ = std::move(outbounds);
+                    topHosts_ = std::move(hosts);
+                    SyncRouteList();
+                    if (hasInsp && inspector_.valid && inspector_.key == inspKey) {
+                        pendingInspectorFetch_ = false;
+                        if (inspSummary.has_value()) {
+                            inspector_.totalBytes = inspSummary->TotalBytes();
+                            inspector_.downloadBytes = inspSummary->downloadBytes;
+                            inspector_.uploadBytes = inspSummary->uploadBytes;
+                            inspector_.proxyBytes = inspSummary->proxyBytes;
+                            inspector_.directBytes = inspSummary->directBytes;
+                            inspector_.systemBytes = inspSummary->systemBytes;
+                            inspector_.rejectBytes = inspSummary->rejectBytes;
+                            inspector_.sharePercent = inspShare;
+                        } else {
+                            inspector_.totalBytes = inspector_.downloadBytes = inspector_.uploadBytes = 0;
+                            inspector_.proxyBytes = inspector_.directBytes = inspector_.systemBytes = inspector_.rejectBytes = 0;
+                            inspector_.sharePercent = 0.0;
+                        }
+                        inspector_.inboundRows = std::move(inspIn);
+                        inspector_.outboundRows = std::move(inspOb);
+                        inspector_.relatedRows = std::move(inspRel);
+                        if (selectedInspRelated_ >= static_cast<int>(inspector_.relatedRows.size())) selectedInspRelated_ = -1;
+                        ClampInspectorScroll();
                     }
-                    inspector_.inboundRows = std::move(inspIn);
-                    inspector_.outboundRows = std::move(inspOb);
-                    inspector_.relatedRows = std::move(inspRel);
-                    if (selectedInspRelated_ >= static_cast<int>(inspector_.relatedRows.size())) selectedInspRelated_ = -1;
-                    ClampInspectorScroll();
                 }
                 if (visible_) {
-                    Layout(bounds_);
-                    InvalidateRect(host_.hwnd, &bounds_, FALSE);
+                    bool filterBarMismatch = HasActiveFilterBar() != (rcBreadcrumbBar_.bottom > rcBreadcrumbBar_.top);
+                    if (filterBarMismatch) {
+                        RelayoutAndRepaintMaster(false, false);
+                    }
+                    if (includeSidePanels) {
+                        InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+                        InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
+                    }
                 }
             });
         } else {
             auto rows = host_.coordinator->QueryTopByDimensionMerged(dimKey, startEp, endEp, scope, search, drill, limit);
-            host_.postToUi([this, rows = std::move(rows), outbounds = std::move(outbounds), hosts = std::move(hosts),
+            if (isStale()) return;
+            host_.postToUi([this, reqGen, includeSidePanels, dim, treeMode, search, rows = std::move(rows),
+                outbounds = std::move(outbounds), hosts = std::move(hosts),
                 hasInsp, inspKey, inspSummary, inspShare,
                 inspIn = std::move(inspIn), inspOb = std::move(inspOb), inspRel = std::move(inspRel)]() mutable {
+                if (reqGen != refreshGen_) return;
+                if (treeMode != IsTreeActive() || dim != std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1)) return;
+                if (ToLowerAscii(TrimAscii(search)) != ToLowerAscii(TrimAscii(host_.state->analyticsSearch))) return;
+
+                dataIsTree_ = false;
+                dataDim_ = dim;
                 flatRows_ = std::move(rows);
                 flatMaxTotalBytes_ = 1;
                 for (const auto& r : flatRows_) flatMaxTotalBytes_ = std::max(flatMaxTotalBytes_, r.TotalBytes());
-                topOutbounds_ = std::move(outbounds);
-                topHosts_ = std::move(hosts);
                 treeNodes_.clear();
                 visibleTreeItems_.clear();
+
                 SortCurrentData();
                 UpdateColumnHeadersForCurrentDim();
                 SyncListView();
-                SyncRouteList();
                 // 仅同步左表已有选中态至底部操作栏，绝不自动强制选中首行或篡改取证检视
                 SyncLeftSelectionFromList();
-                if (hasInsp && inspector_.valid && inspector_.key == inspKey) {
-                    if (inspSummary.has_value()) {
-                        inspector_.totalBytes = inspSummary->TotalBytes();
-                        inspector_.downloadBytes = inspSummary->downloadBytes;
-                        inspector_.uploadBytes = inspSummary->uploadBytes;
-                        inspector_.proxyBytes = inspSummary->proxyBytes;
-                        inspector_.directBytes = inspSummary->directBytes;
-                        inspector_.systemBytes = inspSummary->systemBytes;
-                        inspector_.rejectBytes = inspSummary->rejectBytes;
-                        inspector_.sharePercent = inspShare;
-                    } else {
-                        inspector_.totalBytes = inspector_.downloadBytes = inspector_.uploadBytes = 0;
-                        inspector_.proxyBytes = inspector_.directBytes = inspector_.systemBytes = inspector_.rejectBytes = 0;
-                        inspector_.sharePercent = 0.0;
+
+                if (includeSidePanels) {
+                    pendingSidePanelRefresh_ = false;
+                    topOutbounds_ = std::move(outbounds);
+                    topHosts_ = std::move(hosts);
+                    SyncRouteList();
+                    if (hasInsp && inspector_.valid && inspector_.key == inspKey) {
+                        pendingInspectorFetch_ = false;
+                        if (inspSummary.has_value()) {
+                            inspector_.totalBytes = inspSummary->TotalBytes();
+                            inspector_.downloadBytes = inspSummary->downloadBytes;
+                            inspector_.uploadBytes = inspSummary->uploadBytes;
+                            inspector_.proxyBytes = inspSummary->proxyBytes;
+                            inspector_.directBytes = inspSummary->directBytes;
+                            inspector_.systemBytes = inspSummary->systemBytes;
+                            inspector_.rejectBytes = inspSummary->rejectBytes;
+                            inspector_.sharePercent = inspShare;
+                        } else {
+                            inspector_.totalBytes = inspector_.downloadBytes = inspector_.uploadBytes = 0;
+                            inspector_.proxyBytes = inspector_.directBytes = inspector_.systemBytes = inspector_.rejectBytes = 0;
+                            inspector_.sharePercent = 0.0;
+                        }
+                        inspector_.inboundRows = std::move(inspIn);
+                        inspector_.outboundRows = std::move(inspOb);
+                        inspector_.relatedRows = std::move(inspRel);
+                        if (selectedInspRelated_ >= static_cast<int>(inspector_.relatedRows.size())) selectedInspRelated_ = -1;
+                        ClampInspectorScroll();
                     }
-                    inspector_.inboundRows = std::move(inspIn);
-                    inspector_.outboundRows = std::move(inspOb);
-                    inspector_.relatedRows = std::move(inspRel);
-                    if (selectedInspRelated_ >= static_cast<int>(inspector_.relatedRows.size())) selectedInspRelated_ = -1;
-                    ClampInspectorScroll();
                 }
                 if (visible_) {
-                    Layout(bounds_);
-                    InvalidateRect(host_.hwnd, &bounds_, FALSE);
+                    bool filterBarMismatch = HasActiveFilterBar() != (rcBreadcrumbBar_.bottom > rcBreadcrumbBar_.top);
+                    if (filterBarMismatch) {
+                        RelayoutAndRepaintMaster(false, false);
+                    }
+                    if (includeSidePanels) {
+                        InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+                        InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
+                    }
                 }
             });
         }
@@ -915,10 +1213,10 @@ bool AnalyticsView::IsChipInspected(const FilterChip& chip) const {
 
 void AnalyticsView::InspectLeftRow(int rowIdx) {
     SyncLeftSelectionFromList();
-    int count = IsTreeActive() ? static_cast<int>(visibleTreeItems_.size()) : static_cast<int>(flatRows_.size());
+    int count = dataIsTree_ ? static_cast<int>(visibleTreeItems_.size()) : static_cast<int>(flatRows_.size());
     if (rowIdx < 0 || rowIdx >= count) return;
 
-    if (IsTreeActive()) {
+    if (dataIsTree_) {
         const auto& it = visibleTreeItems_[rowIdx];
         AggregateRow row{};
         row.uploadBytes = it.uploadBytes;
@@ -941,7 +1239,7 @@ void AnalyticsView::InspectLeftRow(int rowIdx) {
         }
     } else {
         const auto& r = flatRows_[rowIdx];
-        int dim = std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1);
+        int dim = std::clamp(dataDim_, 0, kDimBtnCount - 1);
         DrillFilter df = host_.state->drill;
         switch (dim) {
             case 0: df.process = r.name; break;
@@ -1166,6 +1464,7 @@ void AnalyticsView::FetchInspectorAndRouteAsync(bool needSummary) {
     bool skipOutboundList = (dimKey == "outbound");
     std::string childHost = inspector_.childHost;
     auto token = host_.lifecycleToken;
+    pendingInspectorFetch_ = true;
 
     host_.runner->Post(TaskLane::Query, [this, startEp, endEp, scope, expectKey, dimKey, entityDrill, globalDrill,
         fromChip, relDim, selOb, skipOutboundList, childHost, needSummary, token]() {
@@ -1220,6 +1519,7 @@ void AnalyticsView::FetchInspectorAndRouteAsync(bool needSummary) {
             routeOutbounds = std::move(routeOutbounds), routeHosts = std::move(routeHosts),
             obRows = std::move(obRows), inRows = std::move(inRows), relRows = std::move(relRows)]() mutable {
             if (!inspector_.valid || inspector_.key != expectKey) return;
+            pendingInspectorFetch_ = false;
             if (needSummary) {
                 if (summaryRow.has_value()) {
                     inspector_.totalBytes = summaryRow->TotalBytes();
@@ -1266,12 +1566,14 @@ void AnalyticsView::FetchInspectorRelatedAsync() {
     }
     std::string relDim = inspector_.relatedDim;
     auto token = host_.lifecycleToken;
+    pendingInspectorFetch_ = true;
 
     host_.runner->Post(TaskLane::Query, [this, startEp, endEp, scope, expectKey, relDrill, relDim, token]() {
         if (!token || !token->IsAlive()) return;
         auto relRows = host_.coordinator->QueryTopByDimensionMerged(relDim, startEp, endEp, scope, {}, relDrill, 20);
         host_.postToUi([this, expectKey, relRows = std::move(relRows)]() mutable {
             if (!inspector_.valid || inspector_.key != expectKey) return;
+            pendingInspectorFetch_ = false;
             inspector_.relatedRows = std::move(relRows);
             selectedInspRelated_ = -1;
             ClampInspectorScroll();
@@ -1291,7 +1593,7 @@ void AnalyticsView::SortCurrentData() {
     int col = (s.column < 0 || s.column > 5) ? 2 : s.column;
     bool asc = s.ascending;
 
-    if (IsTreeActive()) {
+    if (dataIsTree_) {
         std::sort(treeNodes_.begin(), treeNodes_.end(), [col, asc](const ProcessTreeNode& a, const ProcessTreeNode& b) {
             int cmp = 0;
             switch (col) {
@@ -1371,7 +1673,7 @@ void AnalyticsView::RebuildVisibleTreeItems() {
 void AnalyticsView::SyncListView() {
     if (!lv_) return;
     std::vector<std::string> newKeys;
-    if (IsTreeActive()) {
+    if (dataIsTree_) {
         newKeys.reserve(visibleTreeItems_.size());
         for (const auto& it : visibleTreeItems_) {
             if (it.isParent) newKeys.push_back("P|" + ToLowerAscii(it.process));
@@ -1405,11 +1707,14 @@ void AnalyticsView::FocusSearch() {
 bool AnalyticsView::HandleEscape() {
     if (!visible_) return false;
     if (!host_.state->analyticsSearch.empty()) {
+        KillTimer(host_.hwnd, kIdSearchTimer);
         host_.state->analyticsSearch.clear();
+        ResetSearchAutoExpandForQuery("");
+        hoveredSearchClear_ = false;
         suppressSearchChange_ = true;
         if (editSearch_) SetWindowTextW(editSearch_, L"");
         suppressSearchChange_ = false;
-        Layout(bounds_);
+        RelayoutAndRepaintMaster(true, false);
         RequestDbRefresh();
         return true;
     }
@@ -1422,7 +1727,9 @@ bool AnalyticsView::HandleEscape() {
     if (HasActiveFilterBar()) {
         host_.state->drill.Clear();
         host_.onClearExactTime();
-        Layout(bounds_);
+        hoveredChip_ = -1;
+        hoveredChipClose_ = false;
+        RelayoutAndRepaintMaster(false, false);
         RequestDbRefresh();
         return true;
     }
@@ -1458,20 +1765,20 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         else if (hov) DrawRoundRectAA(g, rcDimBtns_[i], res.Sf(4.0f), ToGpColor(pal.bgHover), Gdiplus::Color(0, 0, 0, 0), 0.0f);
         SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, active ? acc.base : pal.textSecondary);
-        RECT tr = rcDimBtns_[i];
-        DrawTextW(hdc, Localization::TW(kDimLocKeys[dimId]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        RECT tr = { rcDimBtns_[i].left + res.S(2), rcDimBtns_[i].top, rcDimBtns_[i].right - res.S(2), rcDimBtns_[i].bottom };
+        DrawTextW(hdc, Localization::TW(kDimLocKeys[dimId]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     // 2. Tree / Flat
     if (host_.state->analyticsDim == 0 && rcTreeBtn_.right > rcTreeBtn_.left) {
         auto drawMode = [&](const RECT& r, const std::wstring& txt, bool active, bool hov) {
-            COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurfaceAlt);
-            COLORREF bd = active ? acc.base : pal.borderSubtle;
-            DrawRoundRectAA(g, r, res.Sf(5.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
+            COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurface);
+            COLORREF bd = active ? acc.base : pal.borderStrong;
+            DrawRoundRectAA(g, r, res.Sf(6.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
             SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
-            SetTextColor(hdc, active ? acc.base : pal.textSecondary);
-            RECT tr = r;
-            DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SetTextColor(hdc, active ? acc.base : pal.textBody);
+            RECT tr = { r.left + res.S(2), r.top, r.right - res.S(2), r.bottom };
+            DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         };
         drawMode(rcTreeBtn_, Localization::TW("Overview.Mode.Combined"), host_.state->analyticsTreeMode, hoveredMode_ == 0);
         drawMode(rcFlatBtn_, Localization::TW("Overview.Mode.Flat"), !host_.state->analyticsTreeMode, hoveredMode_ == 1);
@@ -1482,13 +1789,13 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         static const wchar_t* kLimitLabels[4] = { L"Top 20 ▾", L"Top 50 ▾", L"Top 100 ▾", nullptr };
         int idx = std::clamp(host_.state->analyticsLimitIdx, 0, 3);
         std::wstring limTxt = idx < 3 ? kLimitLabels[idx] : (Localization::TW("Overview.Limit.All") + L" ▾");
-        DrawRoundRectAA(g, rcLimitBtn_, res.Sf(4.0f),
+        DrawRoundRectAA(g, rcLimitBtn_, res.Sf(6.0f),
             ToGpColor(hoveredLimit_ ? pal.bgHover : pal.bgSurface),
-            ToGpColor(hoveredLimit_ ? pal.borderStrong : pal.borderSubtle), 1.0f);
+            ToGpColor(pal.borderStrong), 1.0f);
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, pal.textBody);
-        RECT tr = rcLimitBtn_;
-        DrawTextW(hdc, limTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        RECT tr = { rcLimitBtn_.left + res.S(2), rcLimitBtn_.top, rcLimitBtn_.right - res.S(2), rcLimitBtn_.bottom };
+        DrawTextW(hdc, limTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     // 4. 搜索框
@@ -2173,6 +2480,10 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
 }
 
 bool AnalyticsView::HandleCommand(WORD id, WORD code, HWND) {
+    if (id == kIdSearchEdit && (code == EN_SETFOCUS || code == EN_KILLFOCUS)) {
+        if (visible_) InvalidateRect(host_.hwnd, &rcSearchBox_, FALSE);
+        return true;
+    }
     if (id == kIdSearchEdit && code == EN_CHANGE && !suppressSearchChange_) {
         wchar_t buf[256]{};
         GetWindowTextW(editSearch_, buf, 256);
@@ -2180,9 +2491,12 @@ bool AnalyticsView::HandleCommand(WORD id, WORD code, HWND) {
         if (next != host_.state->analyticsSearch) {
             bool wasEmpty = host_.state->analyticsSearch.empty();
             host_.state->analyticsSearch = next;
+            ResetSearchAutoExpandForQuery(next);
+            ++refreshGen_;
+            if (latestRefreshGen_) latestRefreshGen_->store(refreshGen_, std::memory_order_relaxed);
             if (wasEmpty != next.empty()) {
-                Layout(bounds_);
-                InvalidateRect(host_.hwnd, &rcSearchBox_, FALSE);
+                if (next.empty()) hoveredSearchClear_ = false;
+                RelayoutAndRepaintMaster(true, false);
             }
             SetTimer(host_.hwnd, kIdSearchTimer, 180, nullptr);
         }
@@ -2201,7 +2515,7 @@ bool AnalyticsView::HandleCtlColorEdit(HDC hdc, HWND ctl, HBRUSH& outBrush) {
 }
 
 void AnalyticsView::ApplyFilterForRow(int rowIdx) {
-    if (IsTreeActive()) {
+    if (dataIsTree_) {
         if (rowIdx < 0 || rowIdx >= static_cast<int>(visibleTreeItems_.size())) return;
         const auto& it = visibleTreeItems_[rowIdx];
         DrillFilter df = host_.state->drill;
@@ -2211,14 +2525,14 @@ void AnalyticsView::ApplyFilterForRow(int rowIdx) {
             else if (!it.destIp.empty()) df.destIp = it.destIp;
         }
         host_.state->drill = df;
-        Layout(bounds_);
+        RelayoutAndRepaintMaster(false, false);
         RequestDbRefresh();
         return;
     }
 
     if (rowIdx < 0 || rowIdx >= static_cast<int>(flatRows_.size())) return;
     const auto& r = flatRows_[rowIdx];
-    int dim = std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1);
+    int dim = std::clamp(dataDim_, 0, kDimBtnCount - 1);
     DrillFilter df = host_.state->drill;
     switch (dim) {
         case 0: df.process = r.name; break;
@@ -2242,7 +2556,7 @@ void AnalyticsView::ApplyFilterForRow(int rowIdx) {
     }
     // 仅叠加筛选条件并保留用户当前所处维度页，不自动跳转至其他维度页
     host_.state->drill = df;
-    Layout(bounds_);
+    RelayoutAndRepaintMaster(false, false);
     RequestDbRefresh();
 }
 
@@ -2258,14 +2572,14 @@ void AnalyticsView::FilterByRelatedItem(int relIdx) {
         df.sourceIp = row.name;
     }
     host_.state->drill = df;
-    Layout(bounds_);
+    RelayoutAndRepaintMaster(false, false);
     RequestDbRefresh();
 }
 
 void AnalyticsView::FilterByOutboundItem(int obIdx) {
     if (!inspector_.valid || obIdx < 0 || obIdx >= static_cast<int>(inspector_.outboundRows.size())) return;
     host_.state->drill.outbound = inspector_.outboundRows[obIdx].name;
-    Layout(bounds_);
+    RelayoutAndRepaintMaster(false, false);
     RequestDbRefresh();
 }
 
@@ -2303,7 +2617,7 @@ RowActionTarget AnalyticsView::BuildRelatedRowTarget(int relIdx) const {
 
 RowActionTarget AnalyticsView::BuildRowTarget(int rowIdx) const {
     RowActionTarget t;
-    if (IsTreeActive()) {
+    if (dataIsTree_) {
         if (rowIdx < 0 || rowIdx >= static_cast<int>(visibleTreeItems_.size())) return t;
         const auto& it = visibleTreeItems_[rowIdx];
         t.process = it.process;
@@ -2326,7 +2640,7 @@ RowActionTarget AnalyticsView::BuildRowTarget(int rowIdx) const {
     }
     if (rowIdx < 0 || rowIdx >= static_cast<int>(flatRows_.size())) return t;
     const auto& r = flatRows_[rowIdx];
-    int dim = std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1);
+    int dim = std::clamp(dataDim_, 0, kDimBtnCount - 1);
     t.preferredDimension = kDimApiKeys[dim];
     t.primaryName = r.name;
 
@@ -2425,7 +2739,7 @@ bool AnalyticsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
         auto* di = reinterpret_cast<const NMLVDISPINFOW*>(hdr);
         int idx = di->item.iItem;
         if (di->item.mask & LVIF_TEXT) {
-            if (IsTreeActive()) {
+            if (dataIsTree_) {
                 if (idx >= 0 && idx < static_cast<int>(visibleTreeItems_.size())) {
                     const auto& it = visibleTreeItems_[idx];
                     switch (di->item.iSubItem) {
@@ -2449,7 +2763,7 @@ bool AnalyticsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
                 }
             } else if (idx >= 0 && idx < static_cast<int>(flatRows_.size())) {
                 const auto& r = flatRows_[idx];
-                int dim = std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1);
+                int dim = std::clamp(dataDim_, 0, kDimBtnCount - 1);
                 switch (di->item.iSubItem) {
                     case 0: dispBuf_ = Utf8ToWide(dim == 6 ? LanDeviceService::FormatClientDisplay(r.name, false) : r.name); break;
                     case 1: dispBuf_ = Utf8ToWide(r.outboundSummary); break;
@@ -2483,7 +2797,7 @@ bool AnalyticsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
         auto* tip = reinterpret_cast<NMLVGETINFOTIPW*>(const_cast<NMHDR*>(hdr));
         int idx = tip->iItem;
         std::string tipText;
-        if (IsTreeActive()) {
+        if (dataIsTree_) {
             if (idx >= 0 && idx < static_cast<int>(visibleTreeItems_.size())) tipText = visibleTreeItems_[idx].outboundTooltip;
         } else if (idx >= 0 && idx < static_cast<int>(flatRows_.size())) {
             tipText = flatRows_[idx].outboundTooltip;
@@ -2506,7 +2820,7 @@ bool AnalyticsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
         }
         VirtualListView::UpdateSortArrows(lv_, s);
         SortCurrentData();
-        if (IsTreeActive()) RebuildVisibleTreeItems();
+        if (dataIsTree_) RebuildVisibleTreeItems();
         SyncListView();
         outResult = 0;
         return true;
@@ -2515,15 +2829,10 @@ bool AnalyticsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
     if (hdr->code == NM_CLICK) {
         auto* nm = reinterpret_cast<const NMITEMACTIVATE*>(hdr);
         int idx = nm->iItem;
-        if (IsTreeActive() && nm->iSubItem == 0 && idx >= 0 && idx < static_cast<int>(visibleTreeItems_.size())) {
+        if (dataIsTree_ && nm->iSubItem == 0 && idx >= 0 && idx < static_cast<int>(visibleTreeItems_.size())) {
             const auto& it = visibleTreeItems_[idx];
             if (it.isParent && it.childCount > 0 && nm->ptAction.x <= host_.res->S(32)) {
-                std::string key = ToLowerAscii(it.process);
-                if (host_.state->expandedProcesses.count(key)) host_.state->expandedProcesses.erase(key);
-                else host_.state->expandedProcesses.insert(key);
-                RebuildVisibleTreeItems();
-                SyncListView();
-                SyncLeftSelectionFromList();
+                ToggleTreeNodeExpanded(it.process);
                 outResult = 0;
                 return true;
             }
@@ -2545,13 +2854,10 @@ bool AnalyticsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
     if (hdr->code == NM_DBLCLK) {
         int sel = ListView_GetNextItem(lv_, -1, LVNI_SELECTED);
         if (sel >= 0) {
-            if (IsTreeActive() && sel < static_cast<int>(visibleTreeItems_.size()) && visibleTreeItems_[sel].isParent) {
-                std::string key = ToLowerAscii(visibleTreeItems_[sel].process);
-                if (host_.state->expandedProcesses.count(key)) host_.state->expandedProcesses.erase(key);
-                else host_.state->expandedProcesses.insert(key);
-                RebuildVisibleTreeItems();
-                SyncListView();
-                SyncLeftSelectionFromList();
+            if (dataIsTree_ && sel < static_cast<int>(visibleTreeItems_.size()) && visibleTreeItems_[sel].isParent) {
+                if (visibleTreeItems_[sel].childCount > 0) {
+                    ToggleTreeNodeExpanded(visibleTreeItems_[sel].process);
+                }
             } else {
                 ApplyFilterForRow(sel);
             }
@@ -2590,7 +2896,7 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
             RECT cellRc{};
             VirtualListView::GetSubItemRectFixed(lv_, idx, cd->iSubItem, cellRc);
 
-            if (IsTreeActive()) {
+            if (dataIsTree_) {
                 if (idx < 0 || idx >= static_cast<int>(visibleTreeItems_.size())) return CDRF_DODEFAULT;
                 const auto& it = visibleTreeItems_[idx];
                 COLORREF bg = selected ? pal.bgRowSelected : (it.isParent ? ((idx % 2 == 1) ? pal.bgRowAlt : pal.bgSurface) : pal.bgChildRow);
@@ -2648,7 +2954,7 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
 
             if (idx < 0 || idx >= static_cast<int>(flatRows_.size())) return CDRF_DODEFAULT;
             const auto& r = flatRows_[idx];
-            int dim = std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1);
+            int dim = std::clamp(dataDim_, 0, kDimBtnCount - 1);
             COLORREF bg = selected ? pal.bgRowSelected : ((idx % 2 == 1) ? pal.bgRowAlt : pal.bgSurface);
 
             if (cd->iSubItem == 0 && (dim == 0 || dim == 6)) {
@@ -2752,8 +3058,10 @@ void AnalyticsView::ShowLimitPopupMenu() {
         int nextIdx = static_cast<int>(cmd - 500);
         if (nextIdx != host_.state->analyticsLimitIdx) {
             host_.state->analyticsLimitIdx = nextIdx;
-            InvalidateRect(host_.hwnd, &rcLimitBtn_, FALSE);
-            RequestDbRefresh();
+            if (visible_ && host_.hwnd && IsWindowVisible(host_.hwnd)) {
+                RedrawWindow(host_.hwnd, &rcLimitBtn_, nullptr, RDW_INVALIDATE | RDW_NOCHILDREN | RDW_UPDATENOW);
+            }
+            RequestMasterTableRefresh();
         }
     }
 }
@@ -2897,10 +3205,14 @@ bool AnalyticsView::HandleLButtonDown(POINT pt) {
             int dimId = kDimBtnOrder[i];
             if (host_.state->analyticsDim != dimId) {
                 host_.state->analyticsDim = dimId;
+                hoveredMode_ = -1;
+                hoveredLimit_ = false;
+                hoveredSearchClear_ = false;
                 // 切换维度页时清空左表选中态，但保持右侧取证检视与去向分布不变，等待用户手动点选
                 ClearLeftSelection();
-                Layout(bounds_);
-                RequestDbRefresh();
+                UpdateColumnHeadersForCurrentDim();
+                RelayoutAndRepaintMaster(false, true);
+                RequestMasterTableRefresh();
             }
             return true;
         }
@@ -2910,15 +3222,17 @@ bool AnalyticsView::HandleLButtonDown(POINT pt) {
         if (PtIn(rcTreeBtn_, pt) && !host_.state->analyticsTreeMode) {
             host_.state->analyticsTreeMode = true;
             ClearLeftSelection();
-            RequestDbRefresh();
-            InvalidateRect(host_.hwnd, &rcMasterCard_, FALSE);
+            UpdateColumnHeadersForCurrentDim();
+            RelayoutAndRepaintMaster(false, true);
+            RequestMasterTableRefresh();
             return true;
         }
         if (PtIn(rcFlatBtn_, pt) && host_.state->analyticsTreeMode) {
             host_.state->analyticsTreeMode = false;
             ClearLeftSelection();
-            RequestDbRefresh();
-            InvalidateRect(host_.hwnd, &rcMasterCard_, FALSE);
+            UpdateColumnHeadersForCurrentDim();
+            RelayoutAndRepaintMaster(false, true);
+            RequestMasterTableRefresh();
             return true;
         }
     }
@@ -2926,11 +3240,14 @@ bool AnalyticsView::HandleLButtonDown(POINT pt) {
     if (PtIn(rcLimitBtn_, pt)) { ShowLimitPopupMenu(); return true; }
 
     if (!host_.state->analyticsSearch.empty() && PtIn(rcSearchClear_, pt)) {
+        KillTimer(host_.hwnd, kIdSearchTimer);
         host_.state->analyticsSearch.clear();
+        ResetSearchAutoExpandForQuery("");
+        hoveredSearchClear_ = false;
         suppressSearchChange_ = true;
         if (editSearch_) SetWindowTextW(editSearch_, L"");
         suppressSearchChange_ = false;
-        Layout(bounds_);
+        RelayoutAndRepaintMaster(true, false);
         RequestDbRefresh();
         return true;
     }
@@ -2940,7 +3257,9 @@ bool AnalyticsView::HandleLButtonDown(POINT pt) {
         if (c.field == "clearAll") {
             host_.state->drill.Clear();
             host_.onClearExactTime();
-            Layout(bounds_);
+            hoveredChip_ = -1;
+            hoveredChipClose_ = false;
+            RelayoutAndRepaintMaster(false, false);
             RequestDbRefresh();
             return true;
         }
@@ -2955,7 +3274,9 @@ bool AnalyticsView::HandleLButtonDown(POINT pt) {
             else if (c.field == "outbound") host_.state->drill.outbound.reset();
             else if (c.field == "sourceIp") host_.state->drill.sourceIp.reset();
             else if (c.field == "inboundPort") host_.state->drill.inboundPort.reset();
-            Layout(bounds_);
+            hoveredChip_ = -1;
+            hoveredChipClose_ = false;
+            RelayoutAndRepaintMaster(false, false);
             RequestDbRefresh();
             return true;
         }

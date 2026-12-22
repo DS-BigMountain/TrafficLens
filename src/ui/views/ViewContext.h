@@ -35,12 +35,14 @@ struct UiSessionState {
     bool overviewShowHosts = false;
 
     // Traffic Audit 状态
-    int analyticsDim = 0; // 0=Process, 1=Host, 2=Ip, 3=Port, 4=Rule, 5=Outbound
+    int analyticsDim = 0; // 0=Process, 1=Host, 2=Ip, 3=Port, 4=Rule, 5=Outbound, 6=Client
     bool analyticsTreeMode = true;
     int analyticsLimitIdx = 1; // 0=20, 1=50, 2=100, 3=All
     std::string analyticsSearch;
     DrillFilter drill;
     std::unordered_set<std::string> expandedProcesses;
+    std::string analyticsAutoExpandSearch;
+    std::unordered_set<std::string> analyticsSearchHandledProcesses;
     SortState analyticsSort{ 2, false };
 
     // Live Traffic 状态

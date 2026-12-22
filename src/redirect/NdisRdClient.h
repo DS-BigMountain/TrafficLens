@@ -4,9 +4,11 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winioctl.h>
+#include <winsvc.h>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -325,6 +327,20 @@ struct UdpHdr {
     uint16_t checksum; // network byte order
 };
 
+struct Ipv6FragHdr {
+    uint8_t  nextHdr;
+    uint8_t  reserved;
+    uint16_t fragOffFlags; // network byte order: 13-bit offset << 3 | 2-bit res | 1-bit M
+    uint32_t identification;
+};
+
+struct Icmpv6PtbHdr {
+    uint8_t  type;     // 2 = Packet Too Big
+    uint8_t  code;     // 0
+    uint16_t checksum; // network byte order
+    uint32_t mtu;      // network byte order
+};
+
 #pragma warning(pop)
 #pragma pack(pop)
 
@@ -333,6 +349,8 @@ static_assert(sizeof(Ipv4Hdr) == 20, "IPv4 header size mismatch");
 static_assert(sizeof(Ipv6Hdr) == 40, "IPv6 header size mismatch");
 static_assert(sizeof(TcpHdr) == 20, "TCP header size mismatch");
 static_assert(sizeof(UdpHdr) == 8, "UDP header size mismatch");
+static_assert(sizeof(Ipv6FragHdr) == 8, "IPv6 fragment header size mismatch");
+static_assert(sizeof(Icmpv6PtbHdr) == 8, "ICMPv6 PTB header size mismatch");
 static_assert(offsetof(IntermediateBuffer, buffer) == 16 + 36, "INTERMEDIATE_BUFFER x64 ABI mismatch");
 
 // =========================================================================
@@ -431,6 +449,29 @@ inline void RecalcTcpUdpChecksumV6(const Ipv6Hdr* ip6, uint8_t* l4, size_t l4Len
     }
 }
 
+inline void RecalcIcmpv6Checksum(const Ipv6Hdr* ip6, uint8_t* icmp, size_t icmpLen) noexcept {
+    reinterpret_cast<Icmpv6PtbHdr*>(icmp)->checksum = 0;
+    uint8_t pseudo[40]{};
+    std::memcpy(pseudo, ip6->srcAddr, 16);
+    std::memcpy(pseudo + 16, ip6->dstAddr, 16);
+    uint32_t lenBe = htonl(static_cast<uint32_t>(icmpLen));
+    std::memcpy(pseudo + 32, &lenBe, 4);
+    pseudo[39] = IPPROTO_ICMPV6;
+    uint32_t sum = ChecksumAccumulate(pseudo, sizeof(pseudo)) + ChecksumAccumulate(icmp, icmpLen);
+    reinterpret_cast<Icmpv6PtbHdr*>(icmp)->checksum = ChecksumFoldNetOrder(sum);
+}
+
+struct DriverServiceInfo {
+    bool installed = false;
+    bool running = false;
+    bool accessDenied = false;
+    DWORD serviceState = 0;
+    DWORD startType = 0;
+    ULONG versionRaw = 0;
+    std::string versionText;
+    std::string detail;
+};
+
 // =========================================================================
 // 线程安全原生 \\.\NDISRD 设备客户端
 // =========================================================================
@@ -442,23 +483,210 @@ public:
     NdisRdClient(const NdisRdClient&) = delete;
     NdisRdClient& operator=(const NdisRdClient&) = delete;
 
+    static std::string FormatDriverVersion(ULONG rawVer) {
+        if (rawVer == 0 || rawVer == 0xFFFFFFFFu) return {};
+        // Windows Packet Filter (ndisrd) 常见版本编码：0x00030602 -> 3.6.2 或 0x00003600 -> 3.6.0
+        uint32_t hi16 = (rawVer >> 16) & 0xFFFFu;
+        uint32_t b1 = (rawVer >> 8) & 0xFFu;
+        uint32_t b0 = rawVer & 0xFFu;
+        char buf[48]{};
+        if (hi16 >= 1 && hi16 <= 99) {
+            std::snprintf(buf, sizeof(buf), "%u.%u.%u", hi16, b1, b0);
+            return buf;
+        }
+        std::snprintf(buf, sizeof(buf), "0x%08lX", static_cast<unsigned long>(rawVer));
+        return buf;
+    }
+
+    static DriverServiceInfo QueryDriverServiceStatus() {
+        DriverServiceInfo info{};
+
+        // 1. 直接尝试打开 \\.\NDISRD 设备并读取驱动版本
+        HANDLE hDev = CreateFileW(L"\\\\.\\NDISRD", 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        if (hDev != INVALID_HANDLE_VALUE) {
+            info.installed = true;
+            info.running = true;
+            info.serviceState = SERVICE_RUNNING;
+
+            ULONG ver = 0xFFFFFFFFu;
+            DWORD bytesRet = 0;
+            HANDLE evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (evt) {
+                OVERLAPPED ov{};
+                ov.hEvent = evt;
+                BOOL ok = ::DeviceIoControl(hDev, kIoctlGetVersion, &ver, sizeof(ver), &ver, sizeof(ver), &bytesRet, &ov);
+                if (!ok && GetLastError() == ERROR_IO_PENDING) {
+                    ok = ::GetOverlappedResult(hDev, &ov, &bytesRet, TRUE);
+                }
+                if (ok && ver != 0xFFFFFFFFu) {
+                    info.versionRaw = ver;
+                    info.versionText = FormatDriverVersion(ver);
+                }
+                CloseHandle(evt);
+            }
+            CloseHandle(hDev);
+        } else {
+            DWORD openErr = GetLastError();
+            if (openErr == ERROR_ACCESS_DENIED) {
+                info.installed = true;
+                info.accessDenied = true;
+            }
+        }
+
+        // 2. 通过服务控制管理器（SCM）精确查询 NDISRD 服务安装与运行态
+        SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        if (hScm) {
+            SC_HANDLE hSvc = OpenServiceW(hScm, L"NDISRD", SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
+            if (!hSvc) {
+                hSvc = OpenServiceW(hScm, L"NDISRD", SERVICE_QUERY_STATUS);
+            }
+            if (hSvc) {
+                info.installed = true;
+                SERVICE_STATUS_PROCESS ssp{};
+                DWORD needed = 0;
+                if (QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO,
+                        reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) {
+                    info.serviceState = ssp.dwCurrentState;
+                    if (ssp.dwCurrentState == SERVICE_RUNNING) {
+                        info.running = true;
+                    } else if (ssp.dwCurrentState == SERVICE_STOPPED) {
+                        info.running = false;
+                        info.detail = "NDISRD service is stopped";
+                    } else if (ssp.dwCurrentState == SERVICE_START_PENDING) {
+                        info.detail = "NDISRD service is starting";
+                    } else if (ssp.dwCurrentState == SERVICE_STOP_PENDING) {
+                        info.running = false;
+                        info.detail = "NDISRD service is stopping";
+                    } else {
+                        info.detail = "NDISRD service state=" + std::to_string(ssp.dwCurrentState);
+                    }
+                }
+
+                DWORD cfgNeeded = 0;
+                QueryServiceConfigW(hSvc, nullptr, 0, &cfgNeeded);
+                if (cfgNeeded > 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+                    std::vector<uint8_t> cfgBuf(cfgNeeded);
+                    auto* qsc = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(cfgBuf.data());
+                    if (QueryServiceConfigW(hSvc, qsc, cfgNeeded, &cfgNeeded)) {
+                        info.startType = qsc->dwStartType;
+                        if (!info.running && qsc->dwStartType == SERVICE_DISABLED) {
+                            info.detail = "NDISRD service is disabled";
+                        }
+                    }
+                }
+                CloseServiceHandle(hSvc);
+            } else {
+                DWORD svcErr = GetLastError();
+                if (svcErr == ERROR_ACCESS_DENIED) {
+                    info.installed = true;
+                    info.accessDenied = true;
+                }
+            }
+            CloseServiceHandle(hScm);
+        }
+
+        // 3. 注册表兜底探测（识别已写入注册表但服务未注册/异常的情况）
+        if (!info.installed) {
+            HKEY hKey = nullptr;
+            if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\NDISRD", 0, KEY_QUERY_VALUE, &hKey) == ERROR_SUCCESS) {
+                RegCloseKey(hKey);
+                info.installed = true;
+                info.running = false;
+                if (info.detail.empty()) {
+                    info.detail = "NDISRD registry entry present but service is unavailable";
+                }
+            } else {
+                info.detail = "NDISRD driver is not installed";
+            }
+        } else if (info.running && info.detail.empty()) {
+            info.detail = info.versionText.empty() ? "Running" : ("Running (" + info.versionText + ")");
+        } else if (info.accessDenied && info.detail.empty()) {
+            info.detail = "Administrator privilege required to access NDISRD";
+        }
+        return info;
+    }
+
+    static bool StartDriverService(std::string& outDetail) {
+        SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        if (!hScm) {
+            outDetail = "OpenSCManager failed (" + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+
+        SC_HANDLE hSvc = OpenServiceW(hScm, L"NDISRD", SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_START | SERVICE_CHANGE_CONFIG);
+        if (!hSvc) {
+            hSvc = OpenServiceW(hScm, L"NDISRD", SERVICE_QUERY_STATUS | SERVICE_START);
+        }
+        if (!hSvc) {
+            DWORD err = GetLastError();
+            CloseServiceHandle(hScm);
+            outDetail = (err == ERROR_SERVICE_DOES_NOT_EXIST)
+                ? "NDISRD service does not exist"
+                : ("OpenService(NDISRD) failed (" + std::to_string(err) + ")");
+            return false;
+        }
+
+        // 若服务处于禁用态，先切换为按需启动
+        DWORD cfgNeeded = 0;
+        QueryServiceConfigW(hSvc, nullptr, 0, &cfgNeeded);
+        if (cfgNeeded > 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+            std::vector<uint8_t> cfgBuf(cfgNeeded);
+            auto* qsc = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(cfgBuf.data());
+            if (QueryServiceConfigW(hSvc, qsc, cfgNeeded, &cfgNeeded) && qsc->dwStartType == SERVICE_DISABLED) {
+                ChangeServiceConfigW(hSvc, SERVICE_NO_CHANGE, SERVICE_DEMAND_START, SERVICE_NO_CHANGE,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            }
+        }
+
+        SERVICE_STATUS_PROCESS ssp{};
+        DWORD needed = 0;
+        if (QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed) &&
+            ssp.dwCurrentState == SERVICE_RUNNING) {
+            CloseServiceHandle(hSvc);
+            CloseServiceHandle(hScm);
+            outDetail = "NDISRD service is already running";
+            return true;
+        }
+
+        BOOL started = StartServiceW(hSvc, 0, nullptr);
+        DWORD startErr = started ? ERROR_SUCCESS : GetLastError();
+        if (!started && startErr != ERROR_SERVICE_ALREADY_RUNNING) {
+            CloseServiceHandle(hSvc);
+            CloseServiceHandle(hScm);
+            outDetail = "StartService(NDISRD) failed (" + std::to_string(startErr) + ")";
+            return false;
+        }
+
+        bool isRunning = (startErr == ERROR_SERVICE_ALREADY_RUNNING);
+        for (int i = 0; i < 35 && !isRunning; ++i) {
+            Sleep(150);
+            if (!QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) {
+                break;
+            }
+            if (ssp.dwCurrentState == SERVICE_RUNNING) {
+                isRunning = true;
+                break;
+            }
+            if (ssp.dwCurrentState == SERVICE_STOPPED) {
+                break;
+            }
+        }
+
+        CloseServiceHandle(hSvc);
+        CloseServiceHandle(hScm);
+
+        if (isRunning) {
+            outDetail = "NDISRD service started";
+            return true;
+        }
+        outDetail = "Timed out waiting for NDISRD service to reach RUNNING state";
+        return false;
+    }
+
     // 探测系统是否已安装 Windows Packet Filter 驱动（标准用户与管理员权限下均准确判定）
     static bool IsDriverInstalled() {
-        HANDLE h = CreateFileW(L"\\\\.\\NDISRD", 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            CloseHandle(h);
-            return true;
-        }
-        if (GetLastError() == ERROR_ACCESS_DENIED) {
-            return true;
-        }
-        HKEY hKey = nullptr;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\NDISRD", 0, KEY_QUERY_VALUE, &hKey) == ERROR_SUCCESS) {
-            RegCloseKey(hKey);
-            return true;
-        }
-        return false;
+        return QueryDriverServiceStatus().installed;
     }
 
     bool Open(DWORD* outLastError = nullptr) {

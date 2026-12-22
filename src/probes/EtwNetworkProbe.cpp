@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <evntrace.h>
 #include <evntcons.h>
+#include <tdh.h>
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -17,10 +18,26 @@ namespace tl {
 namespace {
 
 constexpr wchar_t kPrivateSessionName[] = L"TrafficLens_NetTrace_Session";
+constexpr wchar_t kDnsSessionName[]     = L"TrafficLens_DnsTrace_Session";
 
 // 私有系统追踪会话独立 GUID（绝不复用系统单例 NT Kernel Logger 控制 GUID）
 static constexpr GUID kPrivateSessionGuid = {
     0x4b9e2a11, 0x7c35, 0x48e0, { 0x91, 0xe4, 0x7f, 0x12, 0xd3, 0xc0, 0x88, 0xa1 }
+};
+
+// 独立用户态 DNS-Client 追踪会话 GUID
+static constexpr GUID kDnsSessionGuid = {
+    0x8e2c7d41, 0x3b19, 0x4f02, { 0xa5, 0x62, 0x19, 0x8d, 0x4c, 0x07, 0x5b, 0xe3 }
+};
+
+// Microsoft-Windows-DNS-Client Provider: {1C95126E-7EEA-49A9-A3FE-A378B03DDB4D}
+static constexpr GUID kDnsClientProviderGuid = {
+    0x1c95126e, 0x7eea, 0x49a9, { 0xa3, 0xfe, 0xa3, 0x78, 0xb0, 0x3d, 0xdb, 0x4d }
+};
+
+// Kernel Process MOF Provider: {3d6fa8d0-fe05-11d0-9dda-00c04fd7ba7c}
+static constexpr GUID kProcessGuid = {
+    0x3d6fa8d0, 0xfe05, 0x11d0, { 0x9d, 0xda, 0x00, 0xc0, 0x4f, 0xd7, 0xba, 0x7c }
 };
 
 // TcpIp MOF Provider: {9a280ac0-c8e0-11d1-84e2-00c04fb998a2}
@@ -78,15 +95,234 @@ std::string FormatBinaryIp(const std::array<uint8_t, 16>& bytes, bool isIpv6) {
     }
 }
 
+bool IsZeroIpBytes(const std::array<uint8_t, 16>& ip, bool isIpv6) {
+    size_t n = isIpv6 ? 16 : 4;
+    for (size_t i = 0; i < n; ++i) {
+        if (ip[i] != 0) return false;
+    }
+    return true;
+}
+
+bool ParseProcessMofEvent(
+    const EVENT_RECORD* rec,
+    uint32_t& outPid,
+    uint32_t& outParentPid,
+    std::string& outImageFileName) {
+    outPid = 0;
+    outParentPid = 0;
+    outImageFileName.clear();
+    if (!rec || !rec->UserData || rec->UserDataLength < 8) return false;
+
+    const auto* data = static_cast<const uint8_t*>(rec->UserData);
+    const size_t len = rec->UserDataLength;
+    const uint8_t ver = rec->EventHeader.EventDescriptor.Version;
+    const size_t ptrSize = (rec->EventHeader.Flags & EVENT_HEADER_FLAG_64_BIT_HEADER) ? 8u : 4u;
+
+    size_t pidOff = 0;
+    size_t sidOff = 0;
+    if (ver == 0) {
+        pidOff = 0;
+        sidOff = 8;
+    } else if (ver == 1 || ver == 2) {
+        pidOff = ptrSize;
+        sidOff = ptrSize + 16;
+    } else if (ver == 3) {
+        pidOff = ptrSize;
+        sidOff = 2 * ptrSize + 16;
+    } else {
+        // Process_V4_TypeGroup1 (Windows 10/11): UniqueProcessKey + PID/Parent/Session/Exit + DirectoryTableBase + Flags + UserSID + ImageFileName
+        pidOff = ptrSize;
+        sidOff = 2 * ptrSize + 20;
+    }
+
+    if (pidOff + 8 > len) return false;
+    std::memcpy(&outPid, data + pidOff, 4);
+    std::memcpy(&outParentPid, data + pidOff + 4, 4);
+
+    if (sidOff + 4 <= len) {
+        uint32_t sidMarker = 0;
+        std::memcpy(&sidMarker, data + sidOff, 4);
+        size_t off = sidOff;
+        if (sidMarker == 0) {
+            off += 4;
+        } else {
+            size_t sidStart = off + 2 * ptrSize;
+            if (sidStart + 8 <= len) {
+                uint8_t subAuthCount = data[sidStart + 1];
+                size_t sidLen = 8u + static_cast<size_t>(subAuthCount) * 4u;
+                off = sidStart + sidLen;
+            } else {
+                off = len;
+            }
+        }
+        if (off < len) {
+            size_t end = off;
+            while (end < len && data[end] != 0) ++end;
+            if (end > off) {
+                outImageFileName.assign(reinterpret_cast<const char*>(data + off), end - off);
+            }
+        }
+    }
+    return outPid > 4;
+}
+
+void QueryProcessPathAndCreateTime(uint32_t pid, const std::string& fallbackFileName, std::string& outPath, uint64_t& outCreateTime) {
+    outPath.clear();
+    outCreateTime = 0;
+    if (pid > 4) {
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hProc) {
+            wchar_t pathBuf[1024]{};
+            DWORD sz = static_cast<DWORD>(std::size(pathBuf));
+            if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &sz) && sz > 0) {
+                outPath = WideToUtf8(std::wstring_view(pathBuf, sz));
+            }
+            FILETIME ct{}, et{}, kt{}, ut{};
+            if (GetProcessTimes(hProc, &ct, &et, &kt, &ut)) {
+                ULARGE_INTEGER uli{};
+                uli.LowPart = ct.dwLowDateTime;
+                uli.HighPart = ct.dwHighDateTime;
+                outCreateTime = uli.QuadPart;
+            }
+            CloseHandle(hProc);
+        }
+        if (outPath.empty()) {
+            std::wstring ntResolved = ProcessPathService::QueryPidImagePath(pid);
+            if (!ntResolved.empty()) {
+                outPath = WideToUtf8(ntResolved);
+            }
+        }
+    }
+    if (outPath.empty()) {
+        outPath = fallbackFileName;
+    }
+    if (outCreateTime == 0) {
+        FILETIME ft{};
+        GetSystemTimeAsFileTime(&ft);
+        ULARGE_INTEGER uli{};
+        uli.LowPart = ft.dwLowDateTime;
+        uli.HighPart = ft.dwHighDateTime;
+        outCreateTime = uli.QuadPart;
+    }
+}
+
+struct DynamicTdhApi {
+    using FnGetEventInfo = TDHSTATUS(WINAPI*)(PEVENT_RECORD, ULONG, PTDH_CONTEXT, PTRACE_EVENT_INFO, PULONG);
+    using FnGetPropSize  = TDHSTATUS(WINAPI*)(PEVENT_RECORD, ULONG, PTDH_CONTEXT, ULONG, PPROPERTY_DATA_DESCRIPTOR, PULONG);
+    using FnGetProp      = TDHSTATUS(WINAPI*)(PEVENT_RECORD, ULONG, PTDH_CONTEXT, ULONG, PPROPERTY_DATA_DESCRIPTOR, ULONG, PBYTE);
+
+    HMODULE mod = nullptr;
+    FnGetEventInfo getEventInfo = nullptr;
+    FnGetPropSize  getPropSize = nullptr;
+    FnGetProp      getProp = nullptr;
+
+    DynamicTdhApi() {
+        mod = LoadLibraryW(L"tdh.dll");
+        if (mod) {
+            getEventInfo = reinterpret_cast<FnGetEventInfo>(GetProcAddress(mod, "TdhGetEventInformation"));
+            getPropSize  = reinterpret_cast<FnGetPropSize>(GetProcAddress(mod, "TdhGetPropertySize"));
+            getProp      = reinterpret_cast<FnGetProp>(GetProcAddress(mod, "TdhGetProperty"));
+            if (!Valid()) {
+                FreeLibrary(mod);
+                mod = nullptr;
+                getEventInfo = nullptr;
+                getPropSize = nullptr;
+                getProp = nullptr;
+            }
+        }
+    }
+
+    ~DynamicTdhApi() {
+        if (mod) {
+            FreeLibrary(mod);
+            mod = nullptr;
+        }
+        getEventInfo = nullptr;
+        getPropSize = nullptr;
+        getProp = nullptr;
+    }
+
+    DynamicTdhApi(const DynamicTdhApi&) = delete;
+    DynamicTdhApi& operator=(const DynamicTdhApi&) = delete;
+
+    bool Valid() const { return getEventInfo != nullptr && getPropSize != nullptr && getProp != nullptr; }
+};
+
+const DynamicTdhApi& GetTdhApi() {
+    static DynamicTdhApi api;
+    return api;
+}
+
+bool ReadTdhWStringProperty(const DynamicTdhApi& tdh, PEVENT_RECORD rec, const wchar_t* propName, std::wstring& out) {
+    out.clear();
+    PROPERTY_DATA_DESCRIPTOR desc{};
+    desc.PropertyName = reinterpret_cast<ULONGLONG>(propName);
+    desc.ArrayIndex = ULONG_MAX;
+    ULONG sz = 0;
+    if (tdh.getPropSize(rec, 0, nullptr, 1, &desc, &sz) != ERROR_SUCCESS || sz == 0 || sz > 65536) {
+        return false;
+    }
+    std::vector<uint8_t> buf(sz + sizeof(wchar_t), 0);
+    if (tdh.getProp(rec, 0, nullptr, 1, &desc, sz, buf.data()) != ERROR_SUCCESS) {
+        return false;
+    }
+    const auto* ws = reinterpret_cast<const wchar_t*>(buf.data());
+    size_t maxChars = sz / sizeof(wchar_t);
+    size_t len = wcsnlen(ws, maxChars);
+    out.assign(ws, len);
+    return !out.empty();
+}
+
+bool ReadTdhUInt32Property(const DynamicTdhApi& tdh, PEVENT_RECORD rec, const wchar_t* propName, uint32_t& out) {
+    out = 0;
+    PROPERTY_DATA_DESCRIPTOR desc{};
+    desc.PropertyName = reinterpret_cast<ULONGLONG>(propName);
+    desc.ArrayIndex = ULONG_MAX;
+    ULONG sz = 0;
+    if (tdh.getPropSize(rec, 0, nullptr, 1, &desc, &sz) != ERROR_SUCCESS || (sz != 4 && sz != 8)) {
+        return false;
+    }
+    uint64_t val = 0;
+    if (tdh.getProp(rec, 0, nullptr, 1, &desc, sz, reinterpret_cast<PBYTE>(&val)) != ERROR_SUCCESS) {
+        return false;
+    }
+    out = static_cast<uint32_t>(val & 0xFFFFFFFFu);
+    return true;
+}
+
+bool IsIpLiteralString(const std::string& s) {
+    IN_ADDR v4{};
+    if (inet_pton(AF_INET, s.c_str(), &v4) == 1) return true;
+    IN6_ADDR v6{};
+    return inet_pton(AF_INET6, s.c_str(), &v6) == 1;
+}
+
 } // namespace
 
 EtwNetworkProbe::EtwNetworkProbe(DualDeduplicator& deduplicator, SnapshotCallback callback)
     : deduplicator_(deduplicator),
       callback_(std::move(callback)),
+      selfPid_(static_cast<uint32_t>(GetCurrentProcessId())),
       ring_(kRingCapacity) {
     health_.state = ProbeHealthState::Disabled;
     health_.statusKey = "Status.Disabled";
     statusText_ = Localization::T("Status.Disabled");
+}
+
+void EtwNetworkProbe::SetProcessLifecycleCallbacks(ProcessCreateCallback onCreate, ProcessExitCallback onExit) {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    processCreateCb_ = std::move(onCreate);
+    processExitCb_ = std::move(onExit);
+}
+
+void EtwNetworkProbe::SetDnsResolutionCallback(DnsResolutionCallback cb) {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    dnsResolutionCb_ = std::move(cb);
+}
+
+void EtwNetworkProbe::SetSocketCloseCallback(SocketCloseCallback cb) {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    socketCloseCb_ = std::move(cb);
 }
 
 EtwNetworkProbe::~EtwNetworkProbe() {
@@ -174,8 +410,9 @@ void EtwNetworkProbe::Start() {
 
     running_.store(true);
     traceThread_ = std::thread([this]() { RunSessionWatchdog(); });
+    dnsTraceThread_ = std::thread([this]() { RunDnsSessionLoop(); });
     emitThread_ = std::thread([this]() { EmitLoop(); });
-    Logger::Info("EtwNetworkProbe", "EtwNetworkProbe started (private system logger mode).");
+    Logger::Info("EtwNetworkProbe", "EtwNetworkProbe started (private system logger + DNS-Client trace mode).");
 }
 
 void EtwNetworkProbe::StopCurrentSessionLocked() {
@@ -197,8 +434,27 @@ void EtwNetworkProbe::StopCurrentSessionLocked() {
     sessionActive_.store(false);
 }
 
+void EtwNetworkProbe::StopCurrentDnsSessionLocked() {
+    uint64_t th = dnsTraceHandle_.exchange(0);
+    if (th != 0 && th != INVALID_PROCESSTRACE_HANDLE) {
+        CloseTrace(static_cast<TRACEHANDLE>(th));
+    }
+
+    uint64_t sh = dnsSessionHandle_.exchange(0);
+    if (sh != 0) {
+        EnableTraceEx2(static_cast<TRACEHANDLE>(sh), &kDnsClientProviderGuid, EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0, 0, 0, 0, nullptr);
+        size_t propSize = sizeof(EVENT_TRACE_PROPERTIES) + (wcslen(kDnsSessionName) + 1) * sizeof(wchar_t);
+        std::vector<uint8_t> buf(propSize, 0);
+        auto* props = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(buf.data());
+        props->Wnode.BufferSize = static_cast<ULONG>(propSize);
+        props->Wnode.Guid = kDnsSessionGuid;
+        props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+        ControlTraceW(static_cast<TRACEHANDLE>(sh), kDnsSessionName, props, EVENT_TRACE_CONTROL_STOP);
+    }
+}
+
 void EtwNetworkProbe::Stop() {
-    if (!running_.load() && !traceThread_.joinable() && !emitThread_.joinable()) return;
+    if (!running_.load() && !traceThread_.joinable() && !dnsTraceThread_.joinable() && !emitThread_.joinable()) return;
     stopRequested_.store(true);
     sleepCv_.notify_all();
 
@@ -206,8 +462,13 @@ void EtwNetworkProbe::Stop() {
         std::lock_guard<std::mutex> lock(lifecycleMutex_);
         StopCurrentSessionLocked();
     }
+    {
+        std::lock_guard<std::mutex> lock(dnsLifecycleMutex_);
+        StopCurrentDnsSessionLocked();
+    }
 
     if (traceThread_.joinable()) traceThread_.join();
+    if (dnsTraceThread_.joinable()) dnsTraceThread_.join();
     if (emitThread_.joinable()) emitThread_.join();
     running_.store(false);
 
@@ -236,13 +497,47 @@ void WINAPI EtwNetworkProbe::StaticEventCallback(void* rawRec) {
     if (self->stopRequested_.load(std::memory_order_relaxed)) return;
 
     const GUID& prov = rec->EventHeader.ProviderId;
+    uint8_t op = rec->EventHeader.EventDescriptor.Opcode;
+
+    // 进程生命周期 MOF 事件（Start=1 / DC_Start=3 / End=2）
+    if (IsEqualGUID(prov, kProcessGuid)) {
+        if (op == 1 || op == 3) {
+            ProcessCreateCallback createCb;
+            {
+                std::lock_guard<std::mutex> lock(self->callbackMutex_);
+                createCb = self->processCreateCb_;
+            }
+            if (!createCb) return;
+            uint32_t pid = 0, parentPid = 0;
+            std::string imgFile;
+            if (ParseProcessMofEvent(rec, pid, parentPid, imgFile)) {
+                std::string fullPath;
+                uint64_t createTime = 0;
+                QueryProcessPathAndCreateTime(pid, imgFile, fullPath, createTime);
+                createCb(pid, parentPid, createTime, fullPath);
+            }
+        } else if (op == 2) {
+            ProcessExitCallback exitCb;
+            {
+                std::lock_guard<std::mutex> lock(self->callbackMutex_);
+                exitCb = self->processExitCb_;
+            }
+            if (!exitCb) return;
+            uint32_t pid = 0, parentPid = 0;
+            std::string imgFile;
+            if (ParseProcessMofEvent(rec, pid, parentPid, imgFile)) {
+                exitCb(pid, 0);
+            }
+        }
+        return;
+    }
+
     uint8_t isUdp = 0;
     if (IsEqualGUID(prov, kTcpIpGuid)) isUdp = 0;
     else if (IsEqualGUID(prov, kUdpIpGuid)) isUdp = 1;
     else return;
 
-    uint8_t op = rec->EventHeader.EventDescriptor.Opcode;
-    // IPv4: Send=10, Recv=11; IPv6: Send=26, Recv=27
+    // IPv4: Send=10, Recv=11, Disconnect=13; IPv6: Send=26, Recv=27, Disconnect=29
     if (op == 10 || op == 11) {
         if (rec->UserDataLength < sizeof(KernelNetV4Payload)) return;
         const auto* p = static_cast<const KernelNetV4Payload*>(rec->UserData);
@@ -267,6 +562,163 @@ void WINAPI EtwNetworkProbe::StaticEventCallback(void* rawRec) {
         ev.localPort = ntohs(p->sport);
         ev.flags = static_cast<uint8_t>(1u | (isUdp << 1) | ((op == 26) ? 4 : 0));
         self->PushRawEvent(ev);
+    } else if (op == 13 || op == 29) {
+        bool isIpv6 = (op == 29);
+        uint32_t pid = 0;
+        uint16_t localPort = 0;
+        if (!isIpv6) {
+            if (rec->UserDataLength < sizeof(KernelNetV4Payload)) return;
+            const auto* p = static_cast<const KernelNetV4Payload*>(rec->UserData);
+            if (p->daddr == 0 || IsLoopbackV4(p->daddr)) return;
+            pid = p->pid != 0 ? p->pid : rec->EventHeader.ProcessId;
+            localPort = ntohs(p->sport);
+        } else {
+            if (rec->UserDataLength < sizeof(KernelNetV6Payload)) return;
+            const auto* p = static_cast<const KernelNetV6Payload*>(rec->UserData);
+            if (IsLoopbackV6(p->daddr)) return;
+            pid = p->pid != 0 ? p->pid : rec->EventHeader.ProcessId;
+            localPort = ntohs(p->sport);
+        }
+        if (localPort > 0 && pid != self->selfPid_) {
+            SocketCloseCallback closeCb;
+            {
+                std::lock_guard<std::mutex> lock(self->callbackMutex_);
+                closeCb = self->socketCloseCb_;
+            }
+            if (closeCb) closeCb(isUdp != 0, isIpv6, localPort);
+        }
+    }
+}
+
+void WINAPI EtwNetworkProbe::StaticDnsEventCallback(void* rawRec) {
+    auto* rec = static_cast<EVENT_RECORD*>(rawRec);
+    if (!rec || !rec->UserContext || !rec->UserData) return;
+    auto* self = static_cast<EtwNetworkProbe*>(rec->UserContext);
+    if (self->stopRequested_.load(std::memory_order_relaxed)) return;
+    if (!IsEqualGUID(rec->EventHeader.ProviderId, kDnsClientProviderGuid)) return;
+
+    uint16_t evId = rec->EventHeader.EventDescriptor.Id;
+    if (evId != 3008 && evId != 3020) return;
+
+    DnsResolutionCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(self->callbackMutex_);
+        cb = self->dnsResolutionCb_;
+    }
+    if (!cb) return;
+
+    const DynamicTdhApi& tdh = GetTdhApi();
+    if (!tdh.Valid()) return;
+
+    thread_local std::vector<uint8_t> infoBuf;
+    ULONG infoSize = static_cast<ULONG>(infoBuf.size());
+    if (infoSize < 4096) {
+        infoBuf.resize(4096);
+        infoSize = static_cast<ULONG>(infoBuf.size());
+    }
+    TDHSTATUS st = tdh.getEventInfo(rec, 0, nullptr, reinterpret_cast<PTRACE_EVENT_INFO>(infoBuf.data()), &infoSize);
+    if (st == ERROR_INSUFFICIENT_BUFFER && infoSize > 0 && infoSize <= 1048576) {
+        infoBuf.resize(infoSize);
+        st = tdh.getEventInfo(rec, 0, nullptr, reinterpret_cast<PTRACE_EVENT_INFO>(infoBuf.data()), &infoSize);
+    }
+    if (st != ERROR_SUCCESS) return;
+
+    const auto* info = reinterpret_cast<const TRACE_EVENT_INFO*>(infoBuf.data());
+    const wchar_t* queryNameProp = nullptr;
+    const wchar_t* queryResultsProp = nullptr;
+    const wchar_t* statusProp = nullptr;
+    const wchar_t* clientPidProp = nullptr;
+
+    for (ULONG i = 0; i < info->TopLevelPropertyCount; ++i) {
+        ULONG nameOff = info->EventPropertyInfoArray[i].NameOffset;
+        if (nameOff == 0 || nameOff >= infoSize) continue;
+        const wchar_t* pName = reinterpret_cast<const wchar_t*>(infoBuf.data() + nameOff);
+        if (_wcsicmp(pName, L"QueryName") == 0) {
+            queryNameProp = pName;
+        } else if (_wcsicmp(pName, L"QueryResults") == 0) {
+            queryResultsProp = pName;
+        } else if (_wcsicmp(pName, L"QueryStatus") == 0 || _wcsicmp(pName, L"Status") == 0) {
+            statusProp = pName;
+        } else if (_wcsicmp(pName, L"ClientPID") == 0 || _wcsicmp(pName, L"ClientProcessId") == 0 || _wcsicmp(pName, L"ProcessId") == 0) {
+            clientPidProp = pName;
+        }
+    }
+
+    if (!queryNameProp || !queryResultsProp) return;
+
+    if (statusProp) {
+        uint32_t qStatus = 0;
+        if (ReadTdhUInt32Property(tdh, rec, statusProp, qStatus) && qStatus != 0) {
+            return;
+        }
+    }
+
+    std::wstring wName, wResults;
+    if (!ReadTdhWStringProperty(tdh, rec, queryNameProp, wName) ||
+        !ReadTdhWStringProperty(tdh, rec, queryResultsProp, wResults)) {
+        return;
+    }
+
+    std::string domain = ToLowerAscii(TrimAscii(WideToUtf8(wName)));
+    while (!domain.empty() && domain.back() == '.') domain.pop_back();
+    if (domain.empty() || domain.find('.') == std::string::npos || IsIpLiteralString(domain)) {
+        return;
+    }
+
+    uint32_t pid = rec->EventHeader.ProcessId;
+    if (clientPidProp) {
+        uint32_t cpid = 0;
+        if (ReadTdhUInt32Property(tdh, rec, clientPidProp, cpid) && cpid > 4) {
+            pid = cpid;
+        }
+    }
+
+    std::string resultsUtf8 = WideToUtf8(wResults);
+    size_t pos = 0;
+    while (pos < resultsUtf8.size()) {
+        size_t semi = resultsUtf8.find(';', pos);
+        std::string_view rawTok = (semi == std::string::npos)
+            ? std::string_view(resultsUtf8).substr(pos)
+            : std::string_view(resultsUtf8).substr(pos, semi - pos);
+        pos = (semi == std::string::npos) ? resultsUtf8.size() : (semi + 1);
+
+        std::string tok = TrimAscii(rawTok);
+        if (tok.empty()) continue;
+        if (tok.find(' ') != std::string::npos || tok.find('\t') != std::string::npos) continue;
+        std::string tokLow = ToLowerAscii(tok);
+        if (tokLow.rfind("type:", 0) == 0) continue;
+
+        if (tokLow.rfind("::ffff:", 0) == 0) {
+            tok = tok.substr(7);
+        }
+
+        std::array<uint8_t, 16> ipBytes{};
+        IN_ADDR v4{};
+        if (inet_pton(AF_INET, tok.c_str(), &v4) == 1) {
+            if (v4.S_un.S_addr == 0 || IsLoopbackV4(v4.S_un.S_addr)) continue;
+            std::memcpy(ipBytes.data(), &v4.S_un.S_addr, 4);
+            cb(pid, domain, ipBytes, false);
+            continue;
+        }
+
+        IN6_ADDR v6{};
+        if (inet_pton(AF_INET6, tok.c_str(), &v6) == 1) {
+            bool isV4Mapped = true;
+            for (int i = 0; i < 10; ++i) {
+                if (v6.u.Byte[i] != 0) { isV4Mapped = false; break; }
+            }
+            if (isV4Mapped && v6.u.Byte[10] == 0xFF && v6.u.Byte[11] == 0xFF) {
+                uint32_t mapped4 = 0;
+                std::memcpy(&mapped4, v6.u.Byte + 12, 4);
+                if (mapped4 == 0 || IsLoopbackV4(mapped4)) continue;
+                std::memcpy(ipBytes.data(), &mapped4, 4);
+                cb(pid, domain, ipBytes, false);
+            } else {
+                std::memcpy(ipBytes.data(), v6.u.Byte, 16);
+                if (IsZeroIpBytes(ipBytes, true) || IsLoopbackV6(ipBytes.data())) continue;
+                cb(pid, domain, ipBytes, true);
+            }
+        }
     }
 }
 
@@ -312,7 +764,7 @@ bool EtwNetworkProbe::RunSingleSessionOnce() {
         p->BufferSize = 64;
         p->MinimumBuffers = 8;
         p->MaximumBuffers = 64;
-        p->EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP;
+        p->EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP | EVENT_TRACE_FLAG_PROCESS;
         p->LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
         p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
         return p;
@@ -410,6 +862,105 @@ void EtwNetworkProbe::RunSessionWatchdog() {
     }
 }
 
+void EtwNetworkProbe::RunDnsSessionLoop() {
+    if (!GetTdhApi().Valid()) {
+        Logger::Warn("EtwNetworkProbe", "DNS-Client ETW skipped: tdh.dll unavailable (core network ETW unaffected).");
+        return;
+    }
+
+    size_t propSize = sizeof(EVENT_TRACE_PROPERTIES) + (wcslen(kDnsSessionName) + 1) * sizeof(wchar_t);
+    std::vector<uint8_t> propBuf(propSize, 0);
+    auto initProps = [&]() {
+        std::fill(propBuf.begin(), propBuf.end(), uint8_t{ 0 });
+        auto* p = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(propBuf.data());
+        p->Wnode.BufferSize = static_cast<ULONG>(propSize);
+        p->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        p->Wnode.ClientContext = 1;
+        p->Wnode.Guid = kDnsSessionGuid;
+        p->BufferSize = 32;
+        p->MinimumBuffers = 4;
+        p->MaximumBuffers = 16;
+        p->LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+        p->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+        return p;
+    };
+
+    int backoffSec = 2;
+    while (!stopRequested_.load()) {
+        auto startTime = std::chrono::steady_clock::now();
+
+        // 清理可能由异常退出残留的同名 DNS 追踪会话
+        {
+            auto* stopProps = initProps();
+            ControlTraceW(0, kDnsSessionName, stopProps, EVENT_TRACE_CONTROL_STOP);
+        }
+
+        TRACEHANDLE hSession = 0;
+        TRACEHANDLE hTrace = INVALID_PROCESSTRACE_HANDLE;
+        bool opened = false;
+        {
+            std::lock_guard<std::mutex> lock(dnsLifecycleMutex_);
+            if (stopRequested_.load()) break;
+
+            auto* props = initProps();
+            ULONG st = StartTraceW(&hSession, kDnsSessionName, props);
+            if (st != ERROR_SUCCESS) {
+                Logger::Warn("EtwNetworkProbe", "DNS-Client ETW StartTraceW failed (" + std::to_string(st) + "); continuing without DNS ETW.");
+            } else {
+                dnsSessionHandle_.store(static_cast<uint64_t>(hSession));
+                // 0x8000000000000000ULL 对应 Microsoft-Windows-DNS-Client/Operational 通道（含 Event 3008 / 3020）
+                ULONG enSt = EnableTraceEx2(
+                    hSession,
+                    &kDnsClientProviderGuid,
+                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                    TRACE_LEVEL_INFORMATION,
+                    0x8000000000000000ULL,
+                    0,
+                    0,
+                    nullptr);
+                if (enSt != ERROR_SUCCESS) {
+                    Logger::Warn("EtwNetworkProbe", "DNS-Client ETW EnableTraceEx2 failed (" + std::to_string(enSt) + "); stopping isolated DNS session.");
+                    StopCurrentDnsSessionLocked();
+                } else {
+                    EVENT_TRACE_LOGFILEW logFile{};
+                    logFile.LoggerName = const_cast<LPWSTR>(kDnsSessionName);
+                    logFile.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+                    logFile.EventRecordCallback = reinterpret_cast<PEVENT_RECORD_CALLBACK>(&EtwNetworkProbe::StaticDnsEventCallback);
+                    logFile.Context = this;
+                    hTrace = OpenTraceW(&logFile);
+                    if (hTrace == INVALID_PROCESSTRACE_HANDLE) {
+                        Logger::Warn("EtwNetworkProbe", "DNS-Client ETW OpenTraceW failed (" + std::to_string(GetLastError()) + "); stopping isolated DNS session.");
+                        StopCurrentDnsSessionLocked();
+                    } else {
+                        dnsTraceHandle_.store(static_cast<uint64_t>(hTrace));
+                        opened = true;
+                    }
+                }
+            }
+        }
+
+        if (opened) {
+            Logger::Info("EtwNetworkProbe", "DNS-Client ETW session active (Event 3008/3020).");
+            ProcessTrace(&hTrace, 1, nullptr, nullptr);
+            {
+                std::lock_guard<std::mutex> lock(dnsLifecycleMutex_);
+                StopCurrentDnsSessionLocked();
+            }
+        }
+
+        if (stopRequested_.load()) break;
+        auto ranFor = std::chrono::steady_clock::now() - startTime;
+        if (opened && ranFor > std::chrono::seconds(30)) {
+            backoffSec = 2;
+        } else {
+            backoffSec = std::min(60, backoffSec * 2);
+        }
+
+        std::unique_lock<std::mutex> lock(sleepMutex_);
+        sleepCv_.wait_for(lock, std::chrono::seconds(backoffSec), [this]() { return stopRequested_.load(); });
+    }
+}
+
 void EtwNetworkProbe::EmitLoop() {
     auto lastEmit = std::chrono::steady_clock::now();
     std::unordered_map<BinaryFlowKey, BytePair, BinaryFlowKeyHash> window;
@@ -428,8 +979,9 @@ void EtwNetworkProbe::EmitLoop() {
         uint64_t w = ringWrite_.load(std::memory_order_acquire);
         while (r < w) {
             const RawNetEvent& ev = ring_[static_cast<size_t>(r & kRingMask)];
+            bool isIpv6Ev = (ev.flags & 1u) != 0;
             bool isUdpEv = ((ev.flags >> 1) & 1u) != 0;
-            if (deduplicator_.ShouldExcludeRedirectedLocalPort(isUdpEv, ev.localPort)) {
+            if (deduplicator_.ShouldExcludeRedirectedLocalPort(isUdpEv, isIpv6Ev, ev.localPort)) {
                 ++r;
                 continue;
             }

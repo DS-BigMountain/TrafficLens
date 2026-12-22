@@ -16,42 +16,42 @@
 
 With a proxy enabled, Windows' built-in data usage counter attributes most traffic to the proxy core process, obscuring actual per-application consumption. At the same time, many desktop and CLI tools ignore the system proxy; turning on global TUN mode just for them forces every program—even games or local tools properly matched to DIRECT—through the virtual NIC and proxy core, adding avoidable network overhead and latency.
 
-TrafficLens breaks traffic back down by process, destination address, proxy versus direct routing, and external devices connected via hotspot or shared proxy—and lets you transparently route only selected processes or folders into a local proxy without enabling TUN. All records stay local for on-demand inspection.
+TrafficLens breaks traffic back down by process, destination address, proxy versus direct routing, and external devices connected via hotspot or shared proxy—and lets you transparently route only selected processes or directories into any standard SOCKS5 proxy gateway without enabling TUN. All records stay local for on-demand inspection.
 
 ![Overview](Assets/screenshots/en/overview.png)
 
 ## Traffic Monitoring & Auditing
 
-- Supports both proxy controller API and Windows system-level (ETW) capture. Running both simultaneously triggers automatic deduplication so proxy-core and TUN traffic are not counted twice.
+- Natively supports Windows system-level (ETW) capture (core-agnostic and compatible with all proxy clients) alongside standard external proxy controller APIs (compatible with Clash / Mihomo, sing-box, and other cores exposing an external controller API). Running both simultaneously triggers automatic deduplication so proxy-core and TUN traffic are not counted twice.
 - Tracks external devices independently when sharing a proxy over a mobile hotspot or LAN, without merging them into local host usage.
 - Supports terminating active connections directly; historical traffic can be filtered by process, domain, device, port, and outbound, with inline proxy-to-direct ratios.
 - Allows watch rules on specific ports, subnets, or applications with daily quota or live rate thresholds that trigger system notifications when exceeded.
-- Generates copy-ready routing rules for Clash / Mihomo, sing-box, Surge / Loon, or V2Ray / Xray directly from audit records when misrouted domains are spotted.
-- Keeps all data local with anonymized export, backup, and scheduled cleanup, along with light/dark themes and system tray residency; closing to the tray releases UI resources to keep background memory usage minimal.
+- Generates copy-ready routing rules for Clash / Mihomo, sing-box, Surge / Loon, or V2Ray / Xray directly from audit records when misrouted targets are spotted.
+- Keeps all data local with anonymized export, backup, and scheduled cleanup, along with light/dark themes and system tray residency; closing to the tray releases UI resources to reduce background memory usage.
 
 ## Process Proxy
 
-With TUN mode disabled in your proxy client, transparently route applications or folders that ignore the system proxy into a local SOCKS5 gateway while leaving everything else on native direct connections.
+With TUN mode disabled in your proxy client, transparently route selected applications or directories into any standard SOCKS5 proxy gateway (such as Mihomo / Clash, sing-box, Xray / V2Ray, Hysteria, or Shadowsocks local or LAN SOCKS5 inbounds) while leaving unselected programs on native direct connections.
 
 ![Process Proxy](Assets/screenshots/en/process-proxy.png)
 
-- Matches by process name, full executable path, or directory (recursively) to forward public TCP, UDP, and direct DNS traffic, with child-process inheritance enabled by default—well suited for IDEs, terminals, and CLI toolchains.
-- Automatically detects the local Clash mixed port or connects to any manually specified SOCKS5 endpoint; LAN subnets and the proxy core's own upstream connections are bypassed at the driver level so local access and throughput stay unaffected.
-- Organizes rules into policy groups with independent toggles and JSON import/export; when a group needs a dedicated route in Clash, assign it a custom SOCKS5 port and copy the generated `listeners` snippet directly, or leave the port blank to share the default gateway.
+- Matches by process name, full executable path, or directory (recursively) with both proxy and direct-exclusion rules, forwarding public TCP, UDP, and direct DNS traffic with child-process inheritance enabled by default—well suited for IDEs, terminals, and CLI toolchains.
+- Works with any standard SOCKS5 gateway: automatically detects the inbound port when connected to a proxy controller API, or accepts any manually configured local or LAN SOCKS5 host, port, and authentication credentials. LAN subnets and the proxy core's own upstream connections remain direct so local access and throughput stay unaffected.
+- Organizes rules into policy groups with independent toggles and JSON import/export; assign a dedicated SOCKS5 port per group to bind against multi-inbound routing in your proxy core (includes one-click copy of a common YAML listener snippet and remains compatible with custom inbound definitions in any core), or leave the port blank to share the default gateway.
 - Restores original process attribution for transparently relayed flows without double-counting; right-click any process in Live Traffic or Traffic Audit to add it straight into a policy group.
 
 **Notes**
 
 - **Prerequisites**: Requires the [Windows Packet Filter](https://github.com/wiresock/ndisapi/releases/latest) driver, Administrator privileges, and having TUN mode turned off in the proxy client. The driver is not needed if you only use traffic monitoring and auditing.
-- **Coexistence with System Proxy**: With the Windows system proxy enabled, requests that honor it still go straight to the proxy port while Process Proxy catches the remaining public traffic that bypasses it; with the system proxy disabled, all public traffic from whitelisted processes goes through Process Proxy and every other program stays direct.
-- **Routing Rule Matching**: Relayed connections arrive at Clash from `TrafficLens.exe`, so domain, ruleset, and IP rules work normally (domain sniffing recommended in the proxy core), whereas original process-name/path rules will not match. To bind a policy group to a specific Clash outbound, assign it a dedicated port and add a matching `listeners` entry in Clash.
+- **Coexistence with System Proxy**: With the Windows system proxy enabled, requests that honor it still go straight to the system proxy while Process Proxy catches the remaining public traffic that bypasses it; with the system proxy disabled, all public traffic from whitelisted processes goes through Process Proxy and every other program stays direct.
+- **Routing Rule Matching**: Relayed connections arrive at the proxy gateway from `TrafficLens.exe`, so domain, ruleset, and IP rules work normally (local SNI / Host sniffing is built in, and domain sniffing in the proxy core is also recommended), whereas original process-name/path rules will not match. To bind a policy group to a specific outbound policy, assign it a dedicated SOCKS5 port and configure the corresponding inbound listener and routing rule in the proxy core.
 
 ## Requirements & Usage
 
 - **OS**: Windows 10 / 11 (64-bit). Standalone executable with no external runtime dependencies.
-- **Privileges**: Standard user privileges suffice for proxy traffic capture; Windows ETW capture, Process Proxy, and elevated logon autostart require Administrator privileges.
+- **Privileges**: Standard user privileges suffice for proxy controller API capture; Windows ETW capture, Process Proxy, and elevated logon autostart require Administrator privileges.
 - **Usage**:
-  - Launch `TrafficLens.exe` to automatically connect to the local proxy controller and begin recording. Manual endpoints and capture modes can be configured in **Settings**.
+  - Launch `TrafficLens.exe` to automatically connect to a local proxy controller API and begin recording. Manual controller endpoints or standalone Windows ETW capture mode can be configured in **Settings**.
   - Common actions (filtering, adding to Process Proxy, adding watch rules, generating routing rules, locating executable directories, and closing connections) are available from the list **context menu**.
   - Shortcuts: `Ctrl+1`–`6` switch views, `Ctrl+F` focuses search, `F5` refreshes, `Space` pauses/resumes live flows, and `Esc` clears filters.
 

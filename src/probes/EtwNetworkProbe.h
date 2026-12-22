@@ -23,11 +23,21 @@ namespace tl {
 class EtwNetworkProbe {
 public:
     using SnapshotCallback = std::function<void(ProbeSnapshot)>;
+    using ProcessCreateCallback = std::function<void(
+        uint32_t pid, uint32_t parentPid, uint64_t createTime, const std::string& imagePath)>;
+    using ProcessExitCallback = std::function<void(uint32_t pid, uint64_t createTime)>;
+    using DnsResolutionCallback = std::function<void(
+        uint32_t pid, const std::string& domain, const std::array<uint8_t, 16>& ipBytes, bool isIpv6)>;
+    using SocketCloseCallback = std::function<void(bool isUdp, bool isIpv6, uint16_t localPort)>;
 
     EtwNetworkProbe(DualDeduplicator& deduplicator, SnapshotCallback callback);
     ~EtwNetworkProbe();
 
     static bool IsAdministrator();
+
+    void SetProcessLifecycleCallbacks(ProcessCreateCallback onCreate, ProcessExitCallback onExit);
+    void SetDnsResolutionCallback(DnsResolutionCallback cb);
+    void SetSocketCloseCallback(SocketCloseCallback cb);
 
     void Start();
     void Stop();
@@ -90,6 +100,13 @@ private:
 
     DualDeduplicator& deduplicator_;
     SnapshotCallback callback_;
+    const uint32_t selfPid_;
+
+    mutable std::mutex callbackMutex_;
+    ProcessCreateCallback processCreateCb_;
+    ProcessExitCallback processExitCb_;
+    DnsResolutionCallback dnsResolutionCb_;
+    SocketCloseCallback socketCloseCb_;
 
     std::atomic<bool> running_{ false };
     std::atomic<bool> stopRequested_{ false };
@@ -100,6 +117,12 @@ private:
     std::atomic<uint64_t> traceHandle_{ 0 };
     std::thread traceThread_;
     std::thread emitThread_;
+
+    // 独立容错隔离的 Microsoft-Windows-DNS-Client 用户态 ETW 会话
+    std::mutex dnsLifecycleMutex_;
+    std::atomic<uint64_t> dnsSessionHandle_{ 0 };
+    std::atomic<uint64_t> dnsTraceHandle_{ 0 };
+    std::thread dnsTraceThread_;
 
     std::mutex sleepMutex_;
     std::condition_variable sleepCv_;
@@ -126,12 +149,15 @@ private:
     void RunSessionWatchdog();
     bool RunSingleSessionOnce();
     void StopCurrentSessionLocked();
+    void RunDnsSessionLoop();
+    void StopCurrentDnsSessionLocked();
     void EmitLoop();
     void PushRawEvent(const RawNetEvent& ev) noexcept;
     std::string ResolveProcessName(uint32_t pid);
     void QueryKernelLostEvents();
 
     static void WINAPI StaticEventCallback(void* eventRecord);
+    static void WINAPI StaticDnsEventCallback(void* eventRecord);
 };
 
 } // namespace tl

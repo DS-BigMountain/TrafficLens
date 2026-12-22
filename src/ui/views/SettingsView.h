@@ -29,7 +29,7 @@ public:
     static constexpr int kIdLogList = 2417;
 
     explicit SettingsView(ViewHost& host);
-    ~SettingsView() = default;
+    ~SettingsView();
 
     void CreateControls();
     void SetVisible(bool visible);
@@ -73,6 +73,8 @@ private:
     HWND btnDiagReconnect_ = nullptr;
     HWND btnExportDiag_ = nullptr;
     HWND lvLogs_ = nullptr;
+    HWND tooltip_ = nullptr;
+    bool tooltipToolsAdded_ = false;
 
     // 顶部水平下划线标签页 + 主内容区（消除嵌套双侧边栏）
     RECT rcTabBar_{};
@@ -134,6 +136,8 @@ private:
     bool hoveredPruneDate_ = false;
 
     void UpdateCategoryControlVisibility();
+    void InitTooltip();
+    void SyncTooltips();
     void UpdateManualEditEnableState();
     void SaveGeneralInstant(bool langChanged, bool themeChanged);
     void SaveProbeSettings();

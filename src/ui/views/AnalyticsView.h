@@ -2,6 +2,9 @@
 
 #include "ViewContext.h"
 #include <windows.h>
+#include <atomic>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -181,6 +184,12 @@ private:
     bool hoveredInspClearOb_ = false;
 
     // 数据缓存
+    bool dataIsTree_ = true;
+    int dataDim_ = 0;
+    uint64_t refreshGen_ = 0;
+    std::shared_ptr<std::atomic<uint64_t>> latestRefreshGen_ = std::make_shared<std::atomic<uint64_t>>(0);
+    bool pendingSidePanelRefresh_ = true;
+    bool pendingInspectorFetch_ = false;
     std::vector<AggregateRow> flatRows_;
     int64_t flatMaxTotalBytes_ = 1;
     std::vector<ProcessTreeNode> treeNodes_;
@@ -197,6 +206,12 @@ private:
     int CurrentLimitValue() const;
     std::string CurrentDimensionKey() const;
     bool HasActiveFilterBar() const;
+    void LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& outEditMoved, bool& outLvMoved, bool& outRouteMoved);
+    void RelayoutAndRepaintMaster(bool forceEditRedraw = false, bool forceHeaderRedraw = false);
+    void RequestDbRefreshInternal(bool includeSidePanels);
+    void RequestMasterTableRefresh();
+    void ResetSearchAutoExpandForQuery(const std::string& rawSearch);
+    void ToggleTreeNodeExpanded(const std::string& processName);
 
     const std::vector<AggregateRow>& ActiveRouteRows() const;
     void UpdateColumnHeadersForCurrentDim();

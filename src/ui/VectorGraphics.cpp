@@ -28,23 +28,45 @@ void DrawRoundRectAA(
     Gdiplus::Color fill,
     Gdiplus::Color border,
     float borderWidth) {
-    float x = static_cast<float>(rc.left) + 0.5f;
-    float y = static_cast<float>(rc.top) + 0.5f;
-    float w = static_cast<float>(rc.right - rc.left) - 1.0f;
-    float h = static_cast<float>(rc.bottom - rc.top) - 1.0f;
-    if (w <= 1.0f || h <= 1.0f) return;
+    float rw = static_cast<float>(rc.right - rc.left);
+    float rh = static_cast<float>(rc.bottom - rc.top);
+    if (rw <= 1.0f || rh <= 1.0f) return;
 
-    Gdiplus::GraphicsPath path;
-    AddRoundRectPath(path, x, y, w, h, radius);
-    if (fill.GetAlpha() > 0) {
-        Gdiplus::SolidBrush br(fill);
-        g.FillPath(&br, &path);
+    const Gdiplus::SmoothingMode prevSmooth = g.GetSmoothingMode();
+    const Gdiplus::PixelOffsetMode prevPixel = g.GetPixelOffsetMode();
+    g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+    const bool hasBorder = (borderWidth > 0.0f && border.GetAlpha() > 0);
+    if (!hasBorder) {
+        if (fill.GetAlpha() > 0) {
+            Gdiplus::GraphicsPath path;
+            AddRoundRectPath(path, static_cast<float>(rc.left), static_cast<float>(rc.top), rw, rh, radius);
+            Gdiplus::SolidBrush br(fill);
+            g.FillPath(&br, &path);
+        }
+    } else {
+        // PixelOffsetModeHighQuality 下像素中心位于 (i + 0.5, j + 0.5)，半线宽内缩确保 1px 直线边精确落于单像素中心不发虚
+        float halfPen = borderWidth * 0.5f;
+        float x = static_cast<float>(rc.left) + halfPen;
+        float y = static_cast<float>(rc.top) + halfPen;
+        float w = rw - borderWidth;
+        float h = rh - borderWidth;
+        if (w > 0.5f && h > 0.5f) {
+            float innerR = std::max(0.0f, radius - halfPen);
+            Gdiplus::GraphicsPath path;
+            AddRoundRectPath(path, x, y, w, h, innerR);
+            if (fill.GetAlpha() > 0) {
+                Gdiplus::SolidBrush br(fill);
+                g.FillPath(&br, &path);
+            }
+            Gdiplus::Pen pen(border, borderWidth);
+            g.DrawPath(&pen, &path);
+        }
     }
-    if (borderWidth > 0.0f && border.GetAlpha() > 0) {
-        Gdiplus::Pen pen(border, borderWidth);
-        pen.SetAlignment(Gdiplus::PenAlignmentInset);
-        g.DrawPath(&pen, &path);
-    }
+
+    g.SetSmoothingMode(prevSmooth);
+    g.SetPixelOffsetMode(prevPixel);
 }
 
 void DrawElevatedCard(Gdiplus::Graphics& g, const RECT& rc, float radius) {
@@ -451,34 +473,51 @@ void DrawVectorIcon(
 
 void DrawFluentToggleProgressAA(Gdiplus::Graphics& g, const RECT& rc, float progress01, bool hovered, bool disabled, UINT dpi) {
     const auto& th = ThemeManager::Colors();
-    const auto& acc = ThemeManager::Accent();
     float p = std::clamp(progress01, 0.0f, 1.0f);
     float w = static_cast<float>(rc.right - rc.left);
     float h = static_cast<float>(rc.bottom - rc.top);
     if (w <= 2.0f || h <= 2.0f) return;
+    float sf = static_cast<float>(dpi) / 96.0f;
     float r = h * 0.5f;
 
-    COLORREF offFill = disabled ? th.bgMuted : (hovered ? th.bgHover : th.bgSurfaceAlt);
-    COLORREF onFill  = disabled ? acc.disabled : (hovered ? acc.hover : acc.base);
-    // BlendRgb(a, b, tB) 按 a*(1-t) + b*t 插值：p=0（左/关）为浅灰底，p=1（右/开）为系统蓝底
+    // 现代无描边实心胶囊轨道：关闭态为中性柔和灰，开启态为清透亮蓝，滑块全程保持纯净白色
+    COLORREF offFill = th.isDark
+        ? (disabled ? RGB(45, 54, 70) : (hovered ? RGB(85, 98, 118) : RGB(71, 82, 100)))
+        : (disabled ? RGB(215, 219, 224) : (hovered ? RGB(172, 178, 186) : RGB(188, 193, 200)));
+    COLORREF onFill = th.isDark
+        ? (disabled ? RGB(45, 74, 118) : (hovered ? RGB(82, 148, 252) : RGB(59, 130, 246)))
+        : (disabled ? RGB(163, 194, 251) : (hovered ? RGB(38, 106, 232) : RGB(56, 123, 246)));
     COLORREF trackFill = BlendRgb(offFill, onFill, static_cast<double>(p));
-    COLORREF offBorder = disabled ? th.borderSubtle : th.borderStrong;
-    COLORREF trackBorder = BlendRgb(offBorder, onFill, static_cast<double>(p));
-    float borderW = (p > 0.85f) ? 0.0f : 1.0f;
-    DrawRoundRectAA(g, rc, r, ToGpColor(trackFill), ToGpColor(trackBorder), borderW);
 
-    float pad = std::clamp(h * 0.19f, 2.2f, static_cast<float>(MulDiv(4, static_cast<int>(dpi), 96)));
+    const Gdiplus::SmoothingMode prevSmooth = g.GetSmoothingMode();
+    const Gdiplus::PixelOffsetMode prevPixel = g.GetPixelOffsetMode();
+    g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+
+    {
+        Gdiplus::GraphicsPath trackPath;
+        AddRoundRectPath(trackPath, static_cast<float>(rc.left), static_cast<float>(rc.top), w, h, r);
+        Gdiplus::SolidBrush tb(ToGpColor(trackFill));
+        g.FillPath(&tb, &trackPath);
+    }
+
+    float pad = std::clamp(h * 0.115f, 1.8f * sf, 2.5f * sf);
     float knobD = std::max(6.0f, h - pad * 2.0f);
     float leftX  = static_cast<float>(rc.left) + pad;
     float rightX = std::max(leftX, static_cast<float>(rc.right) - pad - knobD);
     float kx = leftX + (rightX - leftX) * p;
     float ky = static_cast<float>(rc.top) + (h - knobD) * 0.5f;
 
-    COLORREF offKnob = disabled ? th.textMuted : th.textSecondary;
-    COLORREF onKnob  = RGB(255, 255, 255);
-    COLORREF knobCol = BlendRgb(offKnob, onKnob, static_cast<double>(p));
+    // 极轻柔底部微阴影，提升纯白滑块在浅灰/亮蓝轨道上的立体层次
+    Gdiplus::SolidBrush shadowBr(Gdiplus::Color(disabled ? 14 : 28, 15, 23, 42));
+    g.FillEllipse(&shadowBr, kx, ky + 0.6f * sf, knobD, knobD);
+
+    COLORREF knobCol = disabled ? (th.isDark ? RGB(203, 213, 225) : RGB(248, 250, 252)) : RGB(255, 255, 255);
     Gdiplus::SolidBrush kb(ToGpColor(knobCol));
     g.FillEllipse(&kb, kx, ky, knobD, knobD);
+
+    g.SetSmoothingMode(prevSmooth);
+    g.SetPixelOffsetMode(prevPixel);
 }
 
 void DrawFluentToggleAA(Gdiplus::Graphics& g, const RECT& rc, bool checked, bool hovered, UINT dpi) {
@@ -512,8 +551,9 @@ void DrawModernInputBoxAA(Gdiplus::Graphics& g, const RECT& rc, bool focused, bo
     const auto& acc = ThemeManager::Accent();
     float sf = static_cast<float>(dpi) / 96.0f;
     COLORREF fill = disabled ? th.bgMuted : th.bgSurface;
-    COLORREF border = disabled ? th.borderSubtle : (focused ? acc.base : th.borderStrong);
-    DrawRoundRectAA(g, rc, 4.0f * sf, ToGpColor(fill), ToGpColor(border), focused ? 1.4f : 1.0f);
+    COLORREF normalBorder = th.isDark ? th.borderStrong : RGB(196, 201, 208);
+    COLORREF border = disabled ? th.borderSubtle : (focused ? acc.base : normalBorder);
+    DrawRoundRectAA(g, rc, 6.0f * sf, ToGpColor(fill), ToGpColor(border), focused ? std::max(1.5f, 1.5f * sf) : 1.0f);
 }
 
 void DrawTrafficPillAA(HDC hdc, const RECT& cellRc, const std::string& type, HFONT badgeFont, UINT dpi) {
@@ -1003,8 +1043,11 @@ void DrawModernButtonGdiPlus(
         border = (pressed || hovered) ? th.borderSubtle : parentBg;
         fg     = disabled ? th.textMuted : th.textSecondary;
     } else {
-        fill   = disabled ? th.bgMuted : (pressed ? th.bgPressed : (hovered ? th.bgHover : th.bgSurface));
-        border = disabled ? th.borderSubtle : th.borderStrong;
+        COLORREF secBorder = th.isDark ? th.borderStrong : RGB(198, 204, 212);
+        COLORREF secHoverBorder = th.isDark ? RGB(88, 104, 128) : RGB(172, 180, 192);
+        COLORREF secHoverFill = th.isDark ? th.bgHover : RGB(246, 248, 251);
+        fill   = disabled ? th.bgMuted : (pressed ? th.bgPressed : (hovered ? secHoverFill : th.bgSurface));
+        border = disabled ? th.borderSubtle : (hovered || pressed ? secHoverBorder : secBorder);
         fg     = disabled ? th.textMuted : th.textPrimary;
     }
 
@@ -1024,7 +1067,7 @@ void DrawModernButtonGdiPlus(
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
         RECT btnRc{ 0, 0, w, h };
-        DrawRoundRectAA(g, btnRc, 5.0f * sf, ToGpColor(fill), ToGpColor(border), kind == ModernButtonKind::Primary ? 0.0f : 1.0f);
+        DrawRoundRectAA(g, btnRc, 6.0f * sf, ToGpColor(fill), ToGpColor(border), kind == ModernButtonKind::Primary ? 0.0f : 1.0f);
 
         if (drawIconOnly) {
             DrawVectorIcon(g, icon, iconX, iconY, iconSz, fg, 1.65f * sf);

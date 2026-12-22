@@ -164,12 +164,12 @@ void LiveConnectionsView::Layout(const RECT& rc) {
     int segGap = res.S(3);
     int x = dockLeft + dockPad;
     HDC hdc = GetDC(host_.hwnd);
-    HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontSmall) : nullptr;
+    HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontSmallBold ? res.fontSmallBold : res.fontSmall) : nullptr;
     for (int i = 0; i < 6; ++i) {
         std::wstring lbl = Localization::TW(kFilterLocKeys[i]);
         SIZE sz{ res.S(50), res.S(16) };
         if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
-        int bw = std::max<int>(res.S(52), static_cast<int>(sz.cx) + res.S(22));
+        int bw = std::max<int>(res.S(54), static_cast<int>(sz.cx) + res.S(24));
         rcFilterBtns_[i] = { x, topY + dockPad, x + bw, topY + ctlH - dockPad };
         x += bw + segGap;
     }
@@ -193,11 +193,11 @@ void LiveConnectionsView::Layout(const RECT& rc) {
     rcSearchClear_ = { rcSearchBox_.right - res.S(6) - clearSz, rcSearchBox_.top + (ctlH - clearSz) / 2, rcSearchBox_.right - res.S(6), rcSearchBox_.top + (ctlH + clearSz) / 2 };
 
     if (editSearch_) {
-        int editH = res.S(18);
-        int editRight = host_.state->liveSearch.empty() ? (rcSearchBox_.right - res.S(8)) : (rcSearchClear_.left - res.S(4));
+        int editH = res.S(20);
+        int editRight = host_.state->liveSearch.empty() ? (rcSearchBox_.right - res.S(10)) : (rcSearchClear_.left - res.S(4));
         VirtualListView::SetChildRect(editSearch_,
             rcSearchBox_.left + res.S(28),
-            rcSearchBox_.top + (ctlH - editH) / 2 + res.S(1),
+            rcSearchBox_.top + (ctlH - editH) / 2,
             std::max<int>(30, static_cast<int>(editRight - (rcSearchBox_.left + res.S(28)))),
             editH);
     }
@@ -424,9 +424,9 @@ void LiveConnectionsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     // 暂停/继续按钮 + 活跃数（纯文字居中胶囊按钮）
     bool paused = host_.state->livePaused;
     COLORREF pBg = paused ? acc.base : (hoveredPause_ ? pal.bgHover : pal.bgSurface);
-    COLORREF pBd = paused ? acc.base : (hoveredPause_ ? pal.borderStrong : pal.borderSubtle);
+    COLORREF pBd = paused ? acc.base : pal.borderStrong;
     COLORREF pFg = paused ? RGB(255, 255, 255) : pal.textPrimary;
-    DrawRoundRectAA(g, rcPauseBtn_, res.Sf(5.0f), ToGpColor(pBg), ToGpColor(pBd), 1.0f);
+    DrawRoundRectAA(g, rcPauseBtn_, res.Sf(6.0f), ToGpColor(pBg), ToGpColor(pBd), paused ? 0.0f : 1.0f);
     SelectObject(hdc, res.fontSmall);
     SetTextColor(hdc, pFg);
     RECT pTr = rcPauseBtn_;
@@ -476,6 +476,10 @@ void LiveConnectionsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
 }
 
 bool LiveConnectionsView::HandleCommand(WORD id, WORD code, HWND) {
+    if (id == kIdSearchEdit && (code == EN_SETFOCUS || code == EN_KILLFOCUS)) {
+        if (visible_) InvalidateRect(host_.hwnd, &rcSearchBox_, FALSE);
+        return true;
+    }
     if (id == kIdSearchEdit && code == EN_CHANGE && !suppressSearchChange_) {
         wchar_t buf[256]{};
         GetWindowTextW(editSearch_, buf, 256);
@@ -739,6 +743,10 @@ bool LiveConnectionsView::HandleLButtonDown(POINT pt) {
         ApplyFilterAndSort();
         SyncListView();
         InvalidateRect(host_.hwnd, &rcTableCard_, FALSE);
+        return true;
+    }
+    if (editSearch_ && PtIn(rcSearchBox_, pt)) {
+        SetFocus(editSearch_);
         return true;
     }
     return false;

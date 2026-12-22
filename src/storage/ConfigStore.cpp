@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 
 namespace fs = std::filesystem;
 
@@ -223,6 +224,34 @@ bool ConfigStore::ParseConfigJson(const std::string& text, AppConfig& cfg, bool&
             modified = true;
         }
         if (auto* f = pp->Find("BypassLan", true)) ppc.bypassLan = f->AsBool(true);
+        if (auto* f = pp->Find("FailPolicy", true)) {
+            if (f->IsString()) {
+                std::string s = ToLowerAscii(TrimAscii(f->AsString()));
+                if (s == "failopen" || s == "fail_open" || s == "fail-open" || s == "open") {
+                    ppc.failPolicy = ProcessProxyFailPolicy::FailOpen;
+                } else {
+                    ppc.failPolicy = ProcessProxyFailPolicy::FailClosed;
+                }
+            } else {
+                int fp = static_cast<int>(f->AsInt64(0));
+                if (fp >= 0 && fp <= 1) ppc.failPolicy = static_cast<ProcessProxyFailPolicy>(fp);
+            }
+        }
+        if (auto* f = pp->Find("EnableLocalSniff", true)) ppc.enableLocalSniff = f->AsBool(true);
+        if (auto* f = pp->Find("DnsUpstream", true)) {
+            std::string dns = TrimAscii(f->AsString("1.1.1.1"));
+            ppc.dnsUpstream = dns.empty() ? "1.1.1.1" : std::move(dns);
+        }
+        if (auto* cArr = pp->Find("CustomBypassCidrs", true); cArr && cArr->IsArray()) {
+            std::unordered_set<std::string> seenCidrs;
+            for (const auto& item : cArr->AsArray()) {
+                std::string cidr = TrimAscii(item.AsString());
+                if (cidr.empty()) continue;
+                if (seenCidrs.insert(ToLowerAscii(cidr)).second) {
+                    ppc.customBypassCidrs.push_back(std::move(cidr));
+                }
+            }
+        }
         if (auto* gArr = pp->Find("Groups", true); gArr && gArr->IsArray()) {
             for (const auto& item : gArr->AsArray()) {
                 if (!item.IsObject()) continue;
@@ -251,6 +280,19 @@ bool ConfigStore::ParseConfigJson(const std::string& text, AppConfig& cfg, bool&
                 if (auto* f = item.Find("MatchMode", true)) {
                     int m = static_cast<int>(f->AsInt64(0));
                     if (m >= 0 && m <= 2) r.matchMode = static_cast<ProcessProxyMatchMode>(m);
+                }
+                if (auto* f = item.Find("Action", true)) {
+                    if (f->IsString()) {
+                        std::string aStr = ToLowerAscii(TrimAscii(f->AsString()));
+                        if (aStr == "direct" || aStr == "exclude" || aStr == "bypass") {
+                            r.action = ProcessProxyRuleAction::Direct;
+                        } else {
+                            r.action = ProcessProxyRuleAction::Proxy;
+                        }
+                    } else {
+                        int act = static_cast<int>(f->AsInt64(0));
+                        if (act >= 0 && act <= 1) r.action = static_cast<ProcessProxyRuleAction>(act);
+                    }
                 }
                 if (auto* f = item.Find("ProxyTcp", true)) r.proxyTcp = f->AsBool(true);
                 if (auto* f = item.Find("ProxyUdp", true)) r.proxyUdp = f->AsBool(true);
@@ -360,6 +402,24 @@ std::string ConfigStore::SerializeConfigJson(const AppConfig& config, bool inclu
             else pp.Set("SocksPass", ppc.socksPass);
         }
         pp.Set("BypassLan", ppc.bypassLan);
+        pp.Set("FailPolicy", static_cast<int>(ppc.failPolicy));
+        pp.Set("EnableLocalSniff", ppc.enableLocalSniff);
+        {
+            std::string dns = TrimAscii(ppc.dnsUpstream);
+            pp.Set("DnsUpstream", dns.empty() ? std::string("1.1.1.1") : dns);
+        }
+        {
+            JsonValue cidrArr = JsonValue::MakeArray();
+            std::unordered_set<std::string> seenCidrs;
+            for (const auto& rawCidr : ppc.customBypassCidrs) {
+                std::string cidr = TrimAscii(rawCidr);
+                if (cidr.empty()) continue;
+                if (seenCidrs.insert(ToLowerAscii(cidr)).second) {
+                    cidrArr.PushBack(std::move(cidr));
+                }
+            }
+            pp.Set("CustomBypassCidrs", std::move(cidrArr));
+        }
         JsonValue ppGroups = JsonValue::MakeArray();
         for (const auto& g : ppc.groups) {
             JsonValue gObj = JsonValue::MakeObject();
@@ -381,6 +441,7 @@ std::string ConfigStore::SerializeConfigJson(const AppConfig& config, bool inclu
             item.Set("GroupId", r.groupId);
             item.Set("Target", r.target);
             item.Set("MatchMode", static_cast<int>(r.matchMode));
+            item.Set("Action", static_cast<int>(r.action));
             item.Set("ProxyTcp", r.proxyTcp);
             item.Set("ProxyUdp", r.proxyUdp);
             item.Set("ProxyDns", r.proxyDns);

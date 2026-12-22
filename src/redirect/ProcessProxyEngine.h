@@ -18,20 +18,23 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace tl {
 
 // 基于 Windows Packet Filter (ndisrd.sys) 原生 IOCTL 的进程级透明 SOCKS5 转发引擎：
-// 1. 仅开启出站隧道（MSTCP_FLAG_SENT_TUNNEL）+ 局域网内核静态放行表（STATIC_FILTER_TABLE），
+// 1. 仅开启出站隧道（MSTCP_FLAG_SENT_TUNNEL）+ 局域网/自定义网段内核静态放行表（STATIC_FILTER_TABLE），
 //    使未选中进程的全部公网下行流量与局域网非 DNS 流量在驱动内核态直接零拷贝放行；
-// 2. 命中白名单的进程/目录 TCP 经本地双栈反射中继走 RFC 1928 SOCKS5 CONNECT，UDP 走 SOCKS5 UDP ASSOCIATE；
-// 3. 维护中继出站源端口 -> 原始业务进程归属表，供 ProxyApiProbe 精确还原 Clash 流量归属并避免 ETW 重复计费。
+// 2. 命中代理规则的进程/目录 TCP 经双栈反射中继（支持首包本地 SNI/Host 嗅探与 DNS 反查）走 RFC 1928 SOCKS5 CONNECT，
+//    UDP 走 SOCKS5 UDP ASSOCIATE（支持 MTU 分片与 VLAN 保留）；支持显式 Direct 排除规则；
+// 3. 维护协议隔离的源端口归属表（含关闭延迟宽限窗）与分规则/分组遥测，供 ProxyApiProbe 与 DualDeduplicator 精确联动。
 class ProcessProxyEngine {
 public:
     explicit ProcessProxyEngine(DualDeduplicator& deduplicator);
     ~ProcessProxyEngine();
 
+    // 既有兼容接口
     void ApplyConfig(const ProcessProxyConfig& cfg, const std::vector<std::string>& excludedCoreProcesses);
     void UpdateProxyRuntimeInfo(const ProxyRuntimeInfo& info);
     void Stop();
@@ -40,30 +43,116 @@ public:
     bool IsRunning() const { return running_.load(std::memory_order_relaxed); }
     ProcessProxyStats GetStats() const;
 
-    // 供 ProxyApiProbe 在解析 Clash /connections 时按本地 sourcePort 还原真实业务进程
+    // 阶段二冻结契约接口
+    void UpdateClashCoreInfo(const ClashCoreInfo& info);
+
+    // 供 ProxyApiProbe 在解析 Clash /connections 时按协议 + 本地 sourcePort 还原真实业务进程
+    bool ResolveRelaySourcePort(bool isUdp, uint16_t localPortHostOrder, std::string& outProcess, std::string& outPath) const;
     bool ResolveRelaySourcePort(uint16_t localPortHostOrder, std::string& outProcess, std::string& outPath) const;
 
-    // 供 DualDeduplicator 判定当前 ETW 流量是否已被透明转发引擎接管
+    // 供 DualDeduplicator 判定当前 ETW 流量是否已被透明转发引擎接管（精确区分协议与地址族）
+    bool IsRedirectedLocalPort(bool isUdp, bool isIpv6, uint16_t localPortHostOrder) const;
     bool IsRedirectedLocalPort(bool isUdp, uint16_t localPortHostOrder) const;
 
-    // 主动探测 Clash 本地 SOCKS5 网关（验证握手及 UDP ASSOCIATE 可用性）
+    // ETW 事件驱动注入接口（DNS 映射、进程生命周期树、端口关闭即时失效）
+    void RecordDnsResolution(uint32_t pid, const std::string& domain, const std::array<uint8_t, 16>& ipBytes, bool isIpv6);
+    void OnProcessCreated(uint32_t pid, uint32_t parentPid, uint64_t createTime, const std::string& imagePath);
+    void OnProcessExited(uint32_t pid, uint64_t createTime = 0);
+    void OnSocketClosed(bool isUdp, bool isIpv6, uint16_t localPortHostOrder);
+
+    // 按规则/分组遥测快照、单端口 SOCKS5 探活及驱动服务运维
+    ProcessProxyTelemetrySnapshot GetRuleTelemetrySnapshot() const;
+
     static std::pair<bool, std::string> TestSocks5Gateway(
         const std::string& host,
         int port,
         const std::string& user = {},
         const std::string& pass = {});
 
+    static ProcessProxyPortProbeResult ProbeGatewayPort(
+        const std::string& host,
+        int port,
+        const std::string& user = {},
+        const std::string& pass = {},
+        int timeoutMs = 3000);
+
+    static ProcessProxyDriverStatus QueryDriverStatus();
+    static bool AttemptStartDriverService(std::string& outDetail);
+
 private:
     enum class FrameAction : int {
         ToAdapter = 0, // 未选中流量：原样批量发往物理网卡
         ToMstcp = 1,   // 反射流量：改写 MAC/IP/Port 后注入系统 TCP/IP 协议栈
-        Consumed = 2   // 已由用户态消费（如被接管的 UDP 报文或丢弃的孤立中继包）
+        Consumed = 2   // 已由用户态消费（如被接管的 UDP 报文或按 Fail-Closed 策略丢弃的包）
+    };
+
+    struct LocalEndpointKey {
+        bool isIpv6 = false;
+        std::array<uint8_t, 16> localIp{};
+        uint16_t localPort = 0; // host order
+
+        bool operator==(const LocalEndpointKey& o) const noexcept {
+            return isIpv6 == o.isIpv6 && localPort == o.localPort &&
+                   std::memcmp(localIp.data(), o.localIp.data(), isIpv6 ? 16 : 4) == 0;
+        }
+    };
+
+    struct LocalEndpointKeyHash {
+        size_t operator()(const LocalEndpointKey& k) const noexcept {
+            uint64_t h = k.isIpv6 ? 0x9e3779b97f4a7c15ULL : 0x517cc1b727220a95ULL;
+            auto mix = [&](uint64_t v) {
+                h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            };
+            mix(static_cast<uint64_t>(k.localPort));
+            uint64_t lo = 0, hi = 0;
+            std::memcpy(&lo, k.localIp.data(), 8);
+            mix(lo);
+            if (k.isIpv6) {
+                std::memcpy(&hi, k.localIp.data() + 8, 8);
+                mix(hi);
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+
+    struct IpCacheKey {
+        uint32_t pid = 0; // 0 表示全局反查条目
+        bool isIpv6 = false;
+        std::array<uint8_t, 16> ip{};
+
+        bool operator==(const IpCacheKey& o) const noexcept {
+            return pid == o.pid && isIpv6 == o.isIpv6 &&
+                   std::memcmp(ip.data(), o.ip.data(), isIpv6 ? 16 : 4) == 0;
+        }
+    };
+
+    struct IpCacheKeyHash {
+        size_t operator()(const IpCacheKey& k) const noexcept {
+            uint64_t h = static_cast<uint64_t>(k.pid) * 11400714819323198485ULL;
+            auto mix = [&](uint64_t v) {
+                h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            };
+            mix(k.isIpv6 ? 1ULL : 0ULL);
+            uint64_t lo = 0, hi = 0;
+            std::memcpy(&lo, k.ip.data(), 8);
+            mix(lo);
+            if (k.isIpv6) {
+                std::memcpy(&hi, k.ip.data() + 8, 8);
+                mix(hi);
+            }
+            return static_cast<size_t>(h);
+        }
     };
 
     struct CompiledRule {
-        std::string targetLower;
-        std::string dirPrefixLower;
+        std::string ruleId;
+        std::string groupId;
+        ProcessProxyRuleAction action = ProcessProxyRuleAction::Proxy;
         ProcessProxyMatchMode mode = ProcessProxyMatchMode::ProcessName;
+        std::wstring targetRawW;
+        std::wstring targetFinalW;
+        std::wstring stemW;
+        bool hasWildcard = false;
         bool proxyTcp = true;
         bool proxyUdp = true;
         bool proxyDns = true;
@@ -78,6 +167,9 @@ private:
         bool proxyUdp = false;
         bool proxyDns = false;
         uint16_t targetSocksPort = 0;
+        uint64_t createTime = 0;
+        std::string ruleId;
+        std::string groupId;
         std::string processName;
         std::string processPath;
         uint64_t ruleGen = 0;
@@ -91,31 +183,39 @@ private:
         bool proxyUdp = false;
         bool proxyDns = false;
         uint16_t targetSocksPort = 0;
+        uint64_t createTime = 0;
+        std::string ruleId;
+        std::string groupId;
     };
 
-    struct ProxyBypassEndpoint {
-        bool isIpv6 = false;
-        uint8_t protocol = IPPROTO_TCP;
-        std::array<uint8_t, 16> dstIp{};
-        uint16_t dstPort = 0; // host order
+    struct ProcessTreeEntry {
+        uint32_t pid = 0;
+        uint32_t parentPid = 0;
+        uint64_t createTime = 0;
+        std::string name;
+        std::string path;
+        bool alive = true;
+        std::chrono::steady_clock::time_point exitedAt{};
+    };
 
-        bool operator==(const ProxyBypassEndpoint& o) const noexcept {
-            return isIpv6 == o.isIpv6 && protocol == o.protocol && dstPort == o.dstPort &&
-                   std::memcmp(dstIp.data(), o.dstIp.data(), isIpv6 ? 16 : 4) == 0;
-        }
+    struct DnsCacheEntry {
+        std::string domain;
+        std::chrono::steady_clock::time_point expireAt{};
     };
 
     struct UdpBypassCacheEntry {
         uint64_t ruleGen = 0;
-        std::chrono::steady_clock::time_point expireAt;
+        uint32_t portEpoch = 0;
+        std::chrono::steady_clock::time_point expireAt{};
     };
 
     struct BoundAdapter {
         HANDLE handle = nullptr;
         HANDLE packetEvent = nullptr;
         std::array<uint8_t, 6> localMac{};
+        uint16_t mtu = 1500;
         std::string name;
-        std::unordered_map<uint32_t, UdpBypassCacheEntry> udpBypassCache; // 线程独占，零锁负缓存
+        std::unordered_map<LocalEndpointKey, UdpBypassCacheEntry, LocalEndpointKeyHash> udpBypassCache; // 线程独占，零锁负缓存
         std::thread worker;
     };
 
@@ -127,6 +227,8 @@ private:
         uint16_t origDstPort = 0; // host order
         uint16_t socksPortOverride = 0; // 0 = 全局网关端口；>0 = 策略分组专属端口
         uint32_t pid = 0;
+        std::string ruleId;
+        std::string groupId;
         std::string processName;
         std::string processPath;
         bool accepted = false;
@@ -134,9 +236,46 @@ private:
         std::chrono::steady_clock::time_point lastActivity;
     };
 
+    struct TcpHandshakeTask {
+        SOCKET clientSock = INVALID_SOCKET;
+        bool isIpv6 = false;
+        std::array<uint8_t, 16> localIp{};
+        std::array<uint8_t, 16> peerIp{};
+        uint16_t clientPort = 0;
+    };
+
+    struct TcpPumpConn {
+        SOCKET clientSock = INVALID_SOCKET;
+        SOCKET proxySock = INVALID_SOCKET;
+        LocalEndpointKey natKey{};
+        uint16_t relayLocalPort = 0;
+        std::string ruleId;
+        std::string groupId;
+        std::vector<uint8_t> c2pBuf;
+        std::vector<uint8_t> p2cBuf;
+        size_t c2pOff = 0;
+        size_t c2pLen = 0;
+        size_t p2cOff = 0;
+        size_t p2cLen = 0;
+        bool clientEof = false;
+        bool proxyEof = false;
+        bool proxyShutSend = false;
+        bool clientShutSend = false;
+        std::chrono::steady_clock::time_point lastActivity;
+    };
+
+    struct TcpPumpShard {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::deque<std::unique_ptr<TcpPumpConn>> incoming;
+        std::thread worker;
+    };
+
     struct AttributionEntry {
         std::string processName;
         std::string processPath;
+        bool closing = false;
+        std::chrono::steady_clock::time_point expireAt{};
     };
 
     struct PendingUdpPacket {
@@ -146,9 +285,13 @@ private:
     };
 
     struct UdpSession {
-        uint32_t key = 0;
+        LocalEndpointKey key{};
         bool isIpv6 = false;
         HANDLE adapterHandle = nullptr;
+        uint16_t adapterMtu = 1500;
+        uint32_t oobTag8021q = 0;
+        bool hasInlineVlan = false;
+        uint16_t inlineVlanTci = 0;
         std::array<uint8_t, 6> localMac{};
         std::array<uint8_t, 6> gatewayMac{};
         std::array<uint8_t, 16> origSrcIp{};
@@ -156,6 +299,9 @@ private:
         uint16_t socksPortOverride = 0; // 0 = 全局网关端口；>0 = 策略分组专属端口
         uint64_t ruleGen = 0;
         uint32_t pid = 0;
+        uint64_t createTime = 0;
+        std::string ruleId;
+        std::string groupId;
         std::string processName;
         std::string processPath;
 
@@ -167,15 +313,37 @@ private:
         int clashRelayAddrLen = 0;
         bool ready = false;
         bool failed = false;
+        bool closed = false;
+        bool activeCounted = false;
         std::array<uint8_t, 16> lastDstIp{};
         uint16_t lastDstPort = 0;
+        // DNS 重写映射（rewrittenIp:rewrittenPort -> origDnsIp:53）及域名到目标 IP 映射（修复 ATYP=0x03 多目标回包）
+        bool hasDnsRewrite = false;
+        bool dnsRewriteIpv6 = false;
+        std::array<uint8_t, 16> dnsOrigIp{};
+        std::array<uint8_t, 16> dnsRewrittenIp{};
+        uint16_t dnsRewrittenPort = 53;
+        std::unordered_map<std::string, std::array<uint8_t, 16>> domainToOrigIp;
         std::deque<PendingUdpPacket> pendingQueue;
         std::chrono::steady_clock::time_point lastActivity;
+        std::chrono::steady_clock::time_point lastPidVerify;
     };
 
-    static uint32_t MakePortKey(bool isIpv6OrUdp, uint16_t portHostOrder) {
-        return (isIpv6OrUdp ? 0x10000u : 0u) | static_cast<uint32_t>(portHostOrder);
+    struct SysProcMiniInfo {
+        uint32_t parentPid = 0;
+        uint64_t createTime = 0;
+    };
+
+    static uint32_t MakeProtoPortKey(bool isUdp, uint16_t portHostOrder) noexcept {
+        return (isUdp ? 0x10000u : 0u) | static_cast<uint32_t>(portHostOrder);
     }
+
+    static constexpr size_t kUdpSetupWorkerCount = 4;
+    static constexpr size_t kTcpHandshakeWorkerCount = 16;
+    static constexpr size_t kTcpPumpShardCount = 8;
+    static constexpr int kMaxActiveTcpFlows = 1024;
+    static constexpr size_t kMaxPendingHandshakes = 512;
+    static constexpr size_t kMaxPendingUdpSetups = 512;
 
     DualDeduplicator& deduplicator_;
     const uint32_t selfPid_;
@@ -184,12 +352,19 @@ private:
     mutable std::mutex configMutex_;
     ProcessProxyConfig config_{};
     ProxyRuntimeInfo runtimeInfo_{};
+    ClashCoreInfo clashCoreInfo_{};
     std::vector<CompiledRule> compiledRules_;
     std::unordered_set<std::string> excludedCoreNames_;
     std::atomic<uint64_t> ruleGeneration_{ 1 };
 
     std::atomic<bool> running_{ false };
     std::atomic<bool> stopRequested_{ false };
+    std::atomic<bool> destroying_{ false };
+    std::atomic<bool> waitingForAdapter_{ false };
+    std::atomic<bool> ipv6RelayActive_{ false };
+    std::atomic<bool> gatewayHealthy_{ false };
+    std::atomic<bool> failOpenActive_{ false };
+    std::atomic<int> consecutiveGlobalFailures_{ 0 };
 
     // 状态与遥测统计
     mutable std::mutex statusMutex_;
@@ -199,33 +374,42 @@ private:
     std::string activeSocksHost_ = "127.0.0.1";
     int activeSocksPort_ = 0;
     bool gatewayAutoDetected_ = false;
+    std::string lastRelayError_;
+    std::vector<std::string> unhealthyGroupIds_;
+    std::unordered_set<uint16_t> unhealthyPorts_;
 
     std::atomic<int> activeTcpFlows_{ 0 };
     std::atomic<int> activeUdpSessions_{ 0 };
     std::atomic<uint64_t> totalRedirectedTcp_{ 0 };
     std::atomic<uint64_t> totalRedirectedUdp_{ 0 };
+    std::atomic<uint64_t> relayFailCount_{ 0 };
     std::atomic<int64_t> redirectedUpBytes_{ 0 };
     std::atomic<int64_t> redirectedDownBytes_{ 0 };
     std::atomic<uint16_t> ipv4IdSeq_{ 1 };
+    std::atomic<uint32_t> ipv6FragIdSeq_{ 1 };
 
-    // NDISRD 驱动客户端与绑定网卡
+    mutable std::mutex telemetryMutex_;
+    std::unordered_map<std::string, ProcessProxyRuleTelemetry> ruleTelemetry_;
+    std::unordered_map<std::string, ProcessProxyRuleTelemetry> groupTelemetry_;
+    std::chrono::steady_clock::time_point lastWarnLogTime_{};
+
+    // 驱动客户端与绑定网卡
     ndisrd::NdisRdClient ndis_;
     HANDLE stopEvent_ = nullptr;
     HANDLE adapterChangeEvent_ = nullptr;
     std::vector<std::unique_ptr<BoundAdapter>> boundAdapters_;
     std::atomic<bool> rebindRequested_{ false };
-    std::atomic<bool> filterTableDirty_{ false };
+    std::atomic<bool> healthProbeRequested_{ false };
     std::atomic<bool> hasCompiledRules_{ false };
 
-    // L1 缓存驻留的无锁端口位图（64KB，bit0=IPv4, bit1=IPv6），未选中存量流 2ns 零锁直通
+    // L1 缓存驻留的无锁端口位图（64KB，bit0=IPv4, bit1=IPv6）及端口代际号（用于 OnSocketClosed 零锁失效）
     std::array<std::atomic<uint8_t>, 65536> redirectedTcpPorts_{};
     std::array<std::atomic<uint8_t>, 65536> redirectedUdpPorts_{};
+    std::array<std::atomic<uint32_t>, 65536> udpPortEpoch_{};
 
-    // 代理内核（Clash/Mihomo）已探测远端节点与出站端口，直接下发至内核 STATIC_FILTER_TABLE 零拷贝放行
-    mutable std::mutex proxyBypassMutex_;
-    std::vector<ProxyBypassEndpoint> proxyBypassEndpoints_;
-    std::vector<uint16_t> proxyBypassUdpSrcPorts_;
-    std::vector<uint16_t> proxyBypassTcpSrcPorts_;
+    // 动态发现的本地 SOCKS5 网关监听 PID（含主网关与各策略分组专属端口）防环路集合
+    mutable std::mutex corePidMutex_;
+    std::unordered_set<uint32_t> gatewayCorePids_;
 
     SOCKET listenTcpV4_ = INVALID_SOCKET;
     SOCKET listenTcpV6_ = INVALID_SOCKET;
@@ -235,12 +419,25 @@ private:
 
     std::thread acceptThreadV4_;
     std::thread acceptThreadV6_;
+    std::vector<std::thread> tcpHandshakeThreads_;
+    std::array<TcpPumpShard, kTcpPumpShardCount> tcpPumpShards_;
+    std::atomic<size_t> nextPumpShard_{ 0 };
+    std::vector<std::thread> udpSetupThreads_;
     std::thread udpIoThread_;
-    std::thread udpSetupThread_;
     std::thread gcThread_;
     std::thread adapterWatchThread_;
 
-    // IP Helper 端口归属快照缓存（按协议族拆分，避免 IPv4 包触发多余 IPv6 表查询）
+    // 常驻监管线程（负责网卡重绑、WaitingForAdapter 指数退避恢复与上游周期探活，彻底消除 detached 线程）
+    std::mutex supervisorMutex_;
+    std::condition_variable supervisorCv_;
+    std::thread supervisorThread_;
+
+    // TCP 握手任务队列
+    std::mutex tcpHandshakeMutex_;
+    std::condition_variable tcpHandshakeCv_;
+    std::deque<TcpHandshakeTask> tcpHandshakeQueue_;
+
+    // IP Helper 端口归属快照缓存（按协议族拆分）
     mutable std::mutex portCacheMutex_;
     std::unordered_map<uint16_t, uint32_t> tcp4PortPidCache_;
     std::unordered_map<uint16_t, uint32_t> tcp6PortPidCache_;
@@ -252,17 +449,37 @@ private:
     std::chrono::steady_clock::time_point lastUdp4Refresh_{};
     std::chrono::steady_clock::time_point lastUdp6Refresh_{};
 
+    // 免句柄进程路径与系统进程表缓存
+    mutable std::mutex dosMapMutex_;
+    std::vector<std::pair<std::wstring, std::wstring>> dosDeviceMap_;
+    std::chrono::steady_clock::time_point lastDosMapRefresh_{};
+
+    mutable std::mutex sysProcMutex_;
+    std::unordered_map<uint32_t, SysProcMiniInfo> sysProcSnapshot_;
+    std::chrono::steady_clock::time_point lastSysProcRefresh_{};
+
+    mutable std::mutex pathCanonMutex_;
+    std::unordered_map<std::wstring, std::pair<std::wstring, std::wstring>> pathCanonCache_;
+
+    // ETW 驱动内存进程树（克服短命启动器退出断链与 PID 复用）
+    mutable std::shared_mutex processTreeMutex_;
+    std::unordered_map<uint32_t, ProcessTreeEntry> processTree_;
+
+    // DNS(IP -> Domain) 反查缓存（支持进程级与全局回退）
+    mutable std::shared_mutex dnsCacheMutex_;
+    std::unordered_map<IpCacheKey, DnsCacheEntry, IpCacheKeyHash> dnsCache_;
+
     mutable std::mutex pidCacheMutex_;
     std::unordered_map<uint32_t, PidDecision> pidCache_;
 
     mutable std::shared_mutex tcpNatMutex_;
-    std::unordered_map<uint32_t, TcpNatEntry> tcpNatMap_;
+    std::unordered_map<LocalEndpointKey, TcpNatEntry, LocalEndpointKeyHash> tcpNatMap_;
 
     mutable std::shared_mutex attributionMutex_;
-    std::unordered_map<uint16_t, AttributionEntry> relayAttributionMap_;
+    std::unordered_map<uint32_t, AttributionEntry> relayAttributionMap_;
 
     mutable std::mutex udpMutex_;
-    std::unordered_map<uint32_t, std::shared_ptr<UdpSession>> udpSessions_;
+    std::unordered_map<LocalEndpointKey, std::shared_ptr<UdpSession>, LocalEndpointKeyHash> udpSessions_;
     std::deque<std::shared_ptr<UdpSession>> udpSetupQueue_;
     std::condition_variable udpSetupCv_;
 
@@ -271,43 +488,74 @@ private:
 
     std::mutex relaySocketsMutex_;
     std::unordered_set<SOCKET> activeRelaySockets_;
-    std::atomic<int> liveRelayWorkers_{ 0 };
 
+    // 配置编译、网关解析与驱动过滤表
     void CompileRulesLocked();
-    std::pair<std::string, int> ResolveEffectiveGatewayLocked(bool& outAutoDetected) const;
+    std::pair<std::string, int> ResolveEffectiveGatewayLocked(bool& outAutoDetected, std::string* outError = nullptr) const;
     void SetState(ProcessProxyState st, const std::string& key, const std::string& detail = {});
     bool StartLocked();
     void StopLocked();
 
-    std::vector<ndisrd::StaticFilter> BuildStaticFilterTable(uint16_t portV4, uint16_t portV6, bool bypassLan) const;
+    std::vector<ndisrd::StaticFilter> BuildStaticFilterTable(uint16_t portV4, uint16_t portV6, bool bypassLan, bool forcePassAll) const;
     void PushStaticFilterTableNow();
-    bool DiscoverProxyCoreBypassLocked();
-    void RecordProxyCoreBypassEndpoint(bool isIpv6, uint8_t proto, const std::array<uint8_t, 16>& dstIp, uint16_t dstPort, uint16_t srcPort);
+    void RefreshGatewayCorePids();
+    void RunHealthProbeAsyncSafe();
+    void OnUpstreamSuccess();
+    void OnUpstreamFailure(uint16_t port, const std::string& ruleId, const std::string& groupId, const std::string& err);
+    bool IsPortCircuitOpen(uint16_t port) const;
+
     void InstallScopedFirewallRule(uint16_t portV4, uint16_t portV6);
-    void RemoveScopedFirewallRule();
+    void RemoveScopedFirewallRule(bool forceRemove = false);
 
     // 工作线程循环
+    void SupervisorLoop();
     void AdapterDivertLoop(BoundAdapter* adapter);
     void AdapterWatchLoop();
     void AcceptLoop(bool isIpv6);
-    void HandleTcpRelayConnection(SOCKET clientSock, bool isIpv6, uint16_t clientPort);
-    void UdpSetupLoop();
+    void TcpHandshakeWorkerLoop();
+    void HandleTcpRelayHandshake(const TcpHandshakeTask& task);
+    void TcpPumpShardLoop(size_t shardIdx);
+    void FinalizeTcpPumpConn(TcpPumpConn& conn);
+    void UdpSetupWorkerLoop();
     void UdpIoLoop();
     void MaintenanceGcLoop();
 
-    // 进程与规则判定
+    // 进程、路径规范化与规则判定
+    std::wstring ConvertNtDevicePathToDos(const std::wstring& ntPath);
+    std::pair<std::wstring, std::wstring> GetCanonicalPathVariants(const std::wstring& rawPath);
+    bool QueryProcessInfoHandleFree(uint32_t pid, std::string& outName, std::string& outPath, uint32_t& outParentPid, uint64_t& outCreateTime);
+    void RefreshSysProcSnapshotLocked();
     uint32_t LookupSocketPid(bool isUdp, bool isIpv6, uint16_t localPortHostOrder);
     void RefreshIpHelperCacheLocked(bool isUdp, bool isIpv6);
     PidQuickResult EvaluatePidQuick(uint32_t pid, std::string* outProcName = nullptr, std::string* outProcPath = nullptr);
-    bool IsKnownProxyCorePid(uint32_t pid);
-    bool MatchRulesForProcess(
-        const std::string& procNameLower,
-        const std::string& fullPathLower,
-        bool isAncestorCheck,
-        bool& outTcp,
-        bool& outUdp,
-        bool& outDns,
-        uint16_t& outTargetSocksPort) const;
+    bool IsGatewayCorePid(uint32_t pid) const;
+
+    struct RuleMatchOutcome {
+        bool explicitlyDirect = false;
+        bool matchedProxy = false;
+        bool proxyTcp = false;
+        bool proxyUdp = false;
+        bool proxyDns = false;
+        uint16_t targetSocksPort = 0;
+        std::string ruleId;
+        std::string groupId;
+    };
+
+    RuleMatchOutcome MatchRulesForProcess(
+        const std::wstring& procNameW,
+        const std::wstring& pathRawW,
+        const std::wstring& pathFinalW,
+        bool isAncestorCheck) const;
+
+    // 域名与 DNS 辅助
+    std::string LookupDnsDomain(uint32_t pid, bool isIpv6, const std::array<uint8_t, 16>& ipBytes) const;
+    void ParseAndCacheDnsResponse(uint32_t pid, const uint8_t* payload, size_t len);
+    bool ResolveDnsRewriteTarget(bool origIsIpv6, bool& outTargetIsIpv6, std::array<uint8_t, 16>& outIp, uint16_t& outPort) const;
+
+    // 分规则遥测记录
+    void RecordRuleHit(const std::string& ruleId, const std::string& groupId, const std::string& procName);
+    void RecordRuleActiveDelta(const std::string& ruleId, const std::string& groupId, int delta);
+    void RecordRuleFail(const std::string& ruleId, const std::string& groupId, const std::string& err);
 
     // 二层帧分类与重写
     FrameAction ProcessOutboundFrame(BoundAdapter* adapter, ndisrd::IntermediateBuffer& ibuf);
@@ -321,7 +569,10 @@ private:
         size_t l4Len);
     FrameAction ProcessOutboundUdpFrame(
         BoundAdapter* adapter,
+        const ndisrd::IntermediateBuffer& ibuf,
         ndisrd::EthHdr* eth,
+        bool hasInlineVlan,
+        uint16_t inlineVlanTci,
         bool isIpv6,
         ndisrd::Ipv4Hdr* ip4,
         ndisrd::Ipv6Hdr* ip6,
@@ -329,17 +580,23 @@ private:
         const uint8_t* payload,
         size_t payloadLen);
 
-    bool SendUdpViaSocks5(const std::shared_ptr<UdpSession>& sess, const std::array<uint8_t, 16>& dstIp, uint16_t dstPort, const uint8_t* payload, size_t payloadLen);
+    bool SendUdpViaSocks5(
+        const std::shared_ptr<UdpSession>& sess,
+        bool targetIsIpv6,
+        const std::array<uint8_t, 16>& dstIp,
+        uint16_t dstPort,
+        const uint8_t* payload,
+        size_t payloadLen);
     void InjectInboundUdpReply(const std::shared_ptr<UdpSession>& sess, const uint8_t* socksPacket, size_t len);
     void CloseUdpSessionSockets(const std::shared_ptr<UdpSession>& sess);
 
-    void RegisterAttribution(uint16_t localPort, const std::string& proc, const std::string& path);
-    void UnregisterAttribution(uint16_t localPort);
+    void RegisterAttribution(bool isUdp, uint16_t localPort, const std::string& proc, const std::string& path);
+    void UnregisterAttribution(bool isUdp, uint16_t localPort);
     void TrackRelaySocket(SOCKET s);
     void UntrackRelaySocket(SOCKET s);
 
-    // RFC 1928 / RFC 1929 SOCKS5 客户端原语
-    static SOCKET ConnectTcpWithTimeout(const std::string& host, int port, int timeoutMs, const std::atomic<bool>& stopFlag);
+    // RFC 1928 / RFC 1929 SOCKS5 客户端原语与本地协议嗅探
+    static SOCKET ConnectTcpWithTimeout(const std::string& host, int port, int timeoutMs, const std::atomic<bool>& stopFlag, std::string* outErr = nullptr);
     static bool SendAllBlocking(SOCKET s, const uint8_t* data, size_t len, const std::atomic<bool>& stopFlag);
     static bool RecvExactBlocking(SOCKET s, uint8_t* buf, size_t len, int timeoutMs, const std::atomic<bool>& stopFlag);
     static bool PerformSocks5Handshake(
@@ -348,6 +605,8 @@ private:
         const std::string& pass,
         const std::atomic<bool>& stopFlag,
         std::string& outErr);
+    static std::string ExtractTlsSni(const uint8_t* data, size_t len);
+    static std::string ExtractHttpHost(const uint8_t* data, size_t len);
 };
 
 } // namespace tl

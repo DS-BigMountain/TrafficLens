@@ -7,6 +7,7 @@
 #include "../widgets/CalendarPopup.h"
 #include <commdlg.h>
 #include <shellapi.h>
+#include <uxtheme.h>
 #include <algorithm>
 
 namespace tl {
@@ -58,6 +59,72 @@ SettingsView::SettingsView(ViewHost& host) : host_(host) {
     pruneDate_ = LocalDateFromOffsetDays(-30);
 }
 
+SettingsView::~SettingsView() {
+    if (tooltip_ && IsWindow(tooltip_)) {
+        DestroyWindow(tooltip_);
+    }
+    tooltip_ = nullptr;
+}
+
+void SettingsView::InitTooltip() {
+    if (tooltip_ || !host_.hwnd) return;
+    tooltip_ = CreateWindowExW(
+        WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        host_.hwnd, nullptr, host_.hInst, nullptr);
+    if (!tooltip_) return;
+    SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, host_.res->S(340));
+    SendMessageW(tooltip_, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
+    SendMessageW(tooltip_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 12000);
+    SendMessageW(tooltip_, TTM_SETDELAYTIME, TTDT_RESHOW, 150);
+    SetWindowTheme(tooltip_, ThemeManager::IsDark() ? L"DarkMode_Explorer" : L"", nullptr);
+    SendMessageW(tooltip_, TTM_ACTIVATE, visible_ ? TRUE : FALSE, 0);
+}
+
+void SettingsView::SyncTooltips() {
+    if (!tooltip_ || !IsWindow(tooltip_) || !host_.hwnd) return;
+    auto& res = *host_.res;
+    SendMessageW(tooltip_, TTM_SETMAXTIPWIDTH, 0, res.S(340));
+    SetWindowTheme(tooltip_, ThemeManager::IsDark() ? L"DarkMode_Explorer" : L"", nullptr);
+    SendMessageW(tooltip_, TTM_ACTIVATE, visible_ ? TRUE : FALSE, 0);
+
+    int cat = visible_ ? std::clamp(host_.state->settingsCategory, 0, 3) : -1;
+    int rightEdge = rcPanel_.right - res.S(20);
+
+    auto upsertRectTool = [&](UINT_PTR id, const RECT& r, const char* locKey) {
+        std::wstring text = Localization::TW(locKey);
+        TTTOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.uFlags = TTF_SUBCLASS;
+        ti.hwnd = host_.hwnd;
+        ti.uId = id;
+        ti.rect = r;
+        ti.lpszText = const_cast<LPWSTR>(text.c_str());
+        if (tooltipToolsAdded_) {
+            SendMessageW(tooltip_, TTM_NEWTOOLRECTW, 0, reinterpret_cast<LPARAM>(&ti));
+            SendMessageW(tooltip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+        } else {
+            SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        }
+    };
+
+    auto rowRect = [&](const RECT& tglRc) -> RECT {
+        return RECT{ tglRc.left, tglRc.top - res.S(4), std::max<LONG>(tglRc.right, rightEdge), tglRc.bottom + res.S(4) };
+    };
+
+    constexpr UINT_PTR kTipElevAuto  = 201;
+    constexpr UINT_PTR kTipWs        = 202;
+    constexpr UINT_PTR kTipDualDedup = 203;
+    constexpr UINT_PTR kTipIgnoreLan = 204;
+
+    upsertRectTool(kTipElevAuto,  (cat == 0) ? rowRect(rcTglElevAuto_)  : RECT{}, "Settings.Tip.ElevatedAutostart");
+    upsertRectTool(kTipWs,        (cat == 1) ? rowRect(rcTglWs_)        : RECT{}, "Settings.Tip.UseWebSocket");
+    upsertRectTool(kTipDualDedup, (cat == 1) ? rowRect(rcTglDedup_)     : RECT{}, "Settings.Tip.DualDedup");
+    upsertRectTool(kTipIgnoreLan, (cat == 1) ? rowRect(rcTglIgnoreLan_) : RECT{}, "Settings.Tip.IgnoreLan");
+    tooltipToolsAdded_ = true;
+}
+
 void SettingsView::CreateControls() {
     auto& res = *host_.res;
     auto mkBtn = [&](int id, const char* key) {
@@ -106,6 +173,7 @@ void SettingsView::CreateControls() {
         { Localization::TW("Col.LogMessage"), res.S(660), LVCFMT_LEFT }
     });
 
+    InitTooltip();
     LoadFromConfig();
 }
 
@@ -138,15 +206,20 @@ void SettingsView::SetVisible(bool visible) {
         RefreshStatsAndLogs();
     }
     UpdateCategoryControlVisibility();
+    if (tooltip_ && !visible) SendMessageW(tooltip_, TTM_POP, 0, 0);
+    SyncTooltips();
 }
 
 void SettingsView::SelectCategory(int category) {
+    if (tooltip_) SendMessageW(tooltip_, TTM_POP, 0, 0);
     host_.state->settingsCategory = std::clamp(category, 0, 3);
     UpdateCategoryControlVisibility();
     if (visible_) {
         Layout(bounds_);
         RefreshStatsAndLogs();
         InvalidateRect(host_.hwnd, &bounds_, FALSE);
+    } else {
+        SyncTooltips();
     }
 }
 
@@ -213,6 +286,8 @@ void SettingsView::ApplyThemeAndLanguage() {
     if (visible_) {
         Layout(bounds_);
         InvalidateRect(host_.hwnd, &bounds_, FALSE);
+    } else {
+        SyncTooltips();
     }
 }
 
@@ -262,17 +337,15 @@ void SettingsView::Layout(const RECT& rc) {
     int tx = rc.left;
     HDC hdc = GetDC(host_.hwnd);
     HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontMedium) : nullptr;
-    for (int i = 0; i < 4; ++i) {
-        std::wstring lbl = Localization::TW(kCatKeys[i]);
-        SIZE sz{ res.S(80), res.S(18) };
+    auto measureMedW = [&](const std::wstring& lbl, int minW, int padTotal) {
+        SIZE sz{ minW, res.S(18) };
         if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
-        int tw = static_cast<int>(sz.cx) + res.S(24);
+        return std::max<int>(minW, static_cast<int>(sz.cx) + padTotal);
+    };
+    for (int i = 0; i < 4; ++i) {
+        int tw = measureMedW(Localization::TW(kCatKeys[i]), res.S(76), res.S(24));
         rcCatBtns_[i] = { tx, rc.top, tx + tw, rc.top + tabH };
         tx += tw + res.S(6);
-    }
-    if (hdc) {
-        if (oldF) SelectObject(hdc, oldF);
-        ReleaseDC(host_.hwnd, hdc);
     }
 
     rcPanel_ = { rc.left, rcTabBar_.bottom + res.S(12), rc.right, rc.bottom };
@@ -290,12 +363,16 @@ void SettingsView::Layout(const RECT& rc) {
         int c1H = res.S(136);
         rcCardDisplay_ = { rcPanel_.left, y, rcPanel_.right, y + c1H };
         int pillH = res.S(30);
-        int pillW = res.S(98);
+        int pillW = std::max<int>(res.S(98), std::max(measureMedW(L"简体中文", res.S(72), res.S(24)), measureMedW(L"English", res.S(72), res.S(24))));
         int ry = y + res.S(46);
         rcLangBtns_[0] = { ctlX, ry, ctlX + pillW, ry + pillH };
         rcLangBtns_[1] = { ctlX + pillW + res.S(8), ry, ctlX + pillW * 2 + res.S(8), ry + pillH };
         ry += res.S(44);
-        int tW = res.S(92);
+        int tW = std::max<int>(res.S(92), std::max({
+            measureMedW(Localization::TW("Settings.Theme.System"), res.S(72), res.S(24)),
+            measureMedW(Localization::TW("Settings.Theme.Light"), res.S(72), res.S(24)),
+            measureMedW(Localization::TW("Settings.Theme.Dark"), res.S(72), res.S(24))
+        }));
         for (int i = 0; i < 3; ++i) {
             rcThemeBtns_[i] = { ctlX + i * (tW + res.S(8)), ry, ctlX + i * (tW + res.S(8)) + tW, ry + pillH };
         }
@@ -304,7 +381,7 @@ void SettingsView::Layout(const RECT& rc) {
         int c2H = res.S(200);
         rcCardBehavior_ = { rcPanel_.left, y, rcPanel_.right, y + c2H };
         int ty = y + res.S(46);
-        int tglW = res.S(40);
+        int tglW = res.S(38);
         int tglH = res.S(20);
         rcTglMinTray_  = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(36);
         rcTglRemWin_   = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(36);
@@ -323,13 +400,19 @@ void SettingsView::Layout(const RECT& rc) {
     {
         int y = rcPanel_.top + res.S(52);
         int pillH = res.S(30);
-        int pW = res.S(94);
+        int pW = std::max<int>(res.S(96), std::max({
+            measureMedW(Localization::TW("Settings.Probe.ProxyShort"), res.S(72), res.S(24)),
+            measureMedW(Localization::TW("Settings.Probe.EtwShort"), res.S(72), res.S(24)),
+            measureMedW(Localization::TW("Settings.Probe.DualShort"), res.S(72), res.S(24))
+        }));
         for (int i = 0; i < 3; ++i) {
             rcProbeBtns_[i] = { ctlX + i * (pW + res.S(8)), y, ctlX + i * (pW + res.S(8)) + pW, y + pillH };
         }
 
         y += res.S(46);
-        int eW = res.S(155);
+        int eW0 = measureMedW(Localization::TW("Settings.AutoPipe"), res.S(132), res.S(26));
+        int eW1 = measureMedW(Localization::TW("Settings.ManualTcp"), res.S(132), res.S(26));
+        int eW = std::max<int>(res.S(155), std::max(eW0, eW1));
         rcEndpointBtns_[0] = { ctlX, y, ctlX + eW, y + pillH };
         rcEndpointBtns_[1] = { ctlX + eW + res.S(8), y, ctlX + eW * 2 + res.S(8), y + pillH };
 
@@ -342,23 +425,24 @@ void SettingsView::Layout(const RECT& rc) {
         rcSecretBox_ = { rcPortBox_.right + res.S(8), y, rcPortBox_.right + res.S(8) + secW, y + pillH };
         rcSecretEye_ = { rcSecretBox_.right - res.S(26), y + res.S(4), rcSecretBox_.right - res.S(4), y + pillH - res.S(4) };
 
-        int editH = res.S(18);
-        int editOff = (pillH - editH) / 2 + res.S(1);
-        if (editHost_) VirtualListView::SetChildRect(editHost_, rcHostBox_.left + res.S(8), y + editOff, hostW - res.S(16), editH);
-        if (editPort_) VirtualListView::SetChildRect(editPort_, rcPortBox_.left + res.S(8), y + editOff, portW - res.S(16), editH);
-        if (editSecret_) VirtualListView::SetChildRect(editSecret_, rcSecretBox_.left + res.S(8), y + editOff, std::max<int>(40, secW - res.S(36)), editH);
+        int editH = res.S(20);
+        int editOff = (pillH - editH) / 2;
+        if (editHost_) VirtualListView::SetChildRect(editHost_, rcHostBox_.left + res.S(10), y + editOff, hostW - res.S(20), editH);
+        if (editPort_) VirtualListView::SetChildRect(editPort_, rcPortBox_.left + res.S(10), y + editOff, portW - res.S(20), editH);
+        if (editSecret_) VirtualListView::SetChildRect(editSecret_, rcSecretBox_.left + res.S(10), y + editOff, std::max<int>(40, secW - res.S(40)), editH);
 
         y += res.S(42);
         if (btnTestConn_) VirtualListView::SetChildRect(btnTestConn_, ctlX, y, res.S(120), res.S(32));
 
         y += res.S(44);
-        int tglW = res.S(40);
+        int tglW = res.S(38);
         int tglH = res.S(20);
         rcTglWs_        = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(36);
         rcTglDedup_     = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(36);
         rcTglIgnoreLan_ = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(40);
 
         int ppW = res.S(92);
+        for (int i = 0; i < 3; ++i) ppW = std::max<int>(ppW, measureMedW(kPollPresets[i].label, res.S(76), res.S(24)));
         for (int i = 0; i < 3; ++i) {
             rcPollBtns_[i] = { ctlX + i * (ppW + res.S(8)), y, ctlX + i * (ppW + res.S(8)) + ppW, y + pillH };
         }
@@ -374,10 +458,16 @@ void SettingsView::Layout(const RECT& rc) {
         rcDbStatsBox_ = { px, y, pr, y + res.S(76) };
         y = rcDbStatsBox_.bottom + res.S(20);
 
-        int pW = res.S(68);
         int pH = res.S(30);
+        int pX = ctlX;
         for (int i = 0; i < 6; ++i) {
-            rcPrunePills_[i] = { ctlX + i * (pW + res.S(6)), y, ctlX + i * (pW + res.S(6)) + pW, y + pH };
+            int pW = std::max<int>(res.S(68), measureMedW(Localization::TW(kAutoPruneKeys[i]), res.S(56), res.S(20)));
+            rcPrunePills_[i] = { pX, y, pX + pW, y + pH };
+            pX += pW + res.S(6);
+        }
+        if (hdc) {
+            if (oldF) SelectObject(hdc, oldF);
+            ReleaseDC(host_.hwnd, hdc);
         }
 
         y += res.S(50);
@@ -424,6 +514,7 @@ void SettingsView::Layout(const RECT& rc) {
             }, lvW, res.dpi);
         }
     }
+    SyncTooltips();
 }
 
 void SettingsView::SaveGeneralInstant(bool langChanged, bool themeChanged) {
@@ -750,13 +841,13 @@ void SettingsView::PaintGeneralPanel(HDC hdc, Gdiplus::Graphics& g) {
 
     auto drawOption = [&](const RECT& r, const std::wstring& txt, bool active, int pid) {
         bool hov = (hoveredPill_ == pid);
-        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurfaceAlt);
-        COLORREF bd = active ? acc.base : (hov ? pal.borderStrong : pal.borderSubtle);
-        DrawRoundRectAA(g, r, res.Sf(5.0f), ToGpColor(bg), ToGpColor(bd), active ? 1.35f : 1.0f);
+        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurface);
+        COLORREF bd = active ? acc.base : pal.borderStrong;
+        DrawRoundRectAA(g, r, res.Sf(6.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
         HGDIOBJ f = SelectObject(hdc, active ? res.fontMedium : res.fontRegular);
-        SetTextColor(hdc, active ? acc.base : pal.textSecondary);
-        RECT tr = r;
-        DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(hdc, active ? acc.base : pal.textBody);
+        RECT tr{ r.left + res.S(6), r.top, r.right - res.S(6), r.bottom };
+        DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(hdc, f);
     };
 
@@ -828,13 +919,13 @@ void SettingsView::PaintProbesPanel(HDC hdc, Gdiplus::Graphics& g) {
     auto drawOption = [&](const RECT& r, const std::wstring& txt, bool active, int pid) {
         const auto& acc = ThemeManager::Accent();
         bool hov = (hoveredPill_ == pid);
-        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurfaceAlt);
-        COLORREF bd = active ? acc.base : (hov ? pal.borderStrong : pal.borderSubtle);
-        DrawRoundRectAA(g, r, res.Sf(5.0f), ToGpColor(bg), ToGpColor(bd), active ? 1.35f : 1.0f);
+        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurface);
+        COLORREF bd = active ? acc.base : pal.borderStrong;
+        DrawRoundRectAA(g, r, res.Sf(6.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
         SelectObject(hdc, active ? res.fontMedium : res.fontRegular);
-        SetTextColor(hdc, active ? acc.base : pal.textSecondary);
-        RECT tr = r;
-        DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(hdc, active ? acc.base : pal.textBody);
+        RECT tr{ r.left + res.S(6), r.top, r.right - res.S(6), r.bottom };
+        DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     };
 
     drawLabel(rcProbeBtns_[0].top, "Settings.ProbeMode");
@@ -938,19 +1029,19 @@ void SettingsView::PaintStoragePanel(HDC hdc, Gdiplus::Graphics& g) {
     for (int i = 0; i < 6; ++i) {
         bool active = (draft_.autoPruneDays == kAutoPruneDays[i]);
         bool hov = (hoveredPill_ == 30 + i);
-        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurfaceAlt);
-        COLORREF bd = active ? acc.base : (hov ? pal.borderStrong : pal.borderSubtle);
-        DrawRoundRectAA(g, rcPrunePills_[i], res.Sf(5.0f), ToGpColor(bg), ToGpColor(bd), active ? 1.35f : 1.0f);
+        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurface);
+        COLORREF bd = active ? acc.base : pal.borderStrong;
+        DrawRoundRectAA(g, rcPrunePills_[i], res.Sf(6.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
         SelectObject(hdc, active ? res.fontMedium : res.fontRegular);
-        SetTextColor(hdc, active ? acc.base : pal.textSecondary);
-        RECT tr = rcPrunePills_[i];
-        DrawTextW(hdc, Localization::TW(kAutoPruneKeys[i]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(hdc, active ? acc.base : pal.textBody);
+        RECT tr{ rcPrunePills_[i].left + res.S(4), rcPrunePills_[i].top, rcPrunePills_[i].right - res.S(4), rcPrunePills_[i].bottom };
+        DrawTextW(hdc, Localization::TW(kAutoPruneKeys[i]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     drawLabel(rcPruneDateBox_.top, "Settings.ManualPruneLabel");
-    DrawRoundRectAA(g, rcPruneDateBox_, res.Sf(4.0f),
+    DrawRoundRectAA(g, rcPruneDateBox_, res.Sf(6.0f),
         ToGpColor(hoveredPruneDate_ ? pal.bgHover : pal.bgSurface),
-        ToGpColor(hoveredPruneDate_ ? pal.borderStrong : pal.borderSubtle), 1.0f);
+        ToGpColor(pal.borderStrong), 1.0f);
     DrawVectorIcon(g, VectorIconId::Calendar,
         static_cast<float>(rcPruneDateBox_.left + res.S(10)),
         static_cast<float>(rcPruneDateBox_.top + (rcPruneDateBox_.bottom - rcPruneDateBox_.top - res.S(14)) / 2),
@@ -1006,10 +1097,16 @@ void SettingsView::PaintDiagnosticsPanel(HDC hdc, Gdiplus::Graphics& g) {
 }
 
 bool SettingsView::HandleCommand(WORD id, WORD code, HWND) {
-    if ((id == kIdEditHost || id == kIdEditPort || id == kIdEditSecret) && code == EN_CHANGE && !suppressEditChange_) {
-        probeDirty_ = true;
-        if (visible_) InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
-        return true;
+    if (id == kIdEditHost || id == kIdEditPort || id == kIdEditSecret) {
+        if (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
+            if (visible_) InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+            return true;
+        }
+        if (code == EN_CHANGE && !suppressEditChange_) {
+            probeDirty_ = true;
+            if (visible_) InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+            return true;
+        }
     }
     if (code != BN_CLICKED) return false;
 
@@ -1175,6 +1272,7 @@ void SettingsView::HandleMouseLeave() {
 
 bool SettingsView::HandleLButtonDown(POINT pt) {
     if (!visible_) return false;
+    if (tooltip_) SendMessageW(tooltip_, TTM_POP, 0, 0);
     for (int i = 0; i < 4; ++i) {
         if (PtIn(rcCatBtns_[i], pt)) { SelectCategory(i); return true; }
     }
@@ -1237,6 +1335,11 @@ bool SettingsView::HandleLButtonDown(POINT pt) {
             }
             InvalidateRect(host_.hwnd, &rcSecretBox_, FALSE);
             return true;
+        }
+        if (draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp) {
+            if (editHost_ && PtIn(rcHostBox_, pt)) { SetFocus(editHost_); return true; }
+            if (editPort_ && PtIn(rcPortBox_, pt)) { SetFocus(editPort_); return true; }
+            if (editSecret_ && PtIn(rcSecretBox_, pt)) { SetFocus(editSecret_); return true; }
         }
         if (PtIn(rcTglWs_, pt))        { draft_.useWebSocketProxy = !draft_.useWebSocketProxy; probeDirty_ = true; InvalidateRect(host_.hwnd, &rcPanel_, FALSE); return true; }
         if (PtIn(rcTglDedup_, pt))     { draft_.dualDeduplicate = !draft_.dualDeduplicate; probeDirty_ = true; InvalidateRect(host_.hwnd, &rcPanel_, FALSE); return true; }

@@ -31,22 +31,22 @@ void DualDeduplicator::SetSelfRelayPid(uint32_t pid) {
     selfRelayPid_.store(pid, std::memory_order_relaxed);
 }
 
-void DualDeduplicator::SetRedirectedPortPredicate(std::function<bool(bool isUdp, uint16_t localPort)> predicate) {
+void DualDeduplicator::SetRedirectedPortPredicate(RedirectedPortPredicate predicate) {
     std::lock_guard<std::mutex> lock(mutex_);
     redirectedPortPred_ = std::move(predicate);
 }
 
-bool DualDeduplicator::ShouldExcludeRedirectedLocalPort(bool isUdp, uint16_t localPort) const {
+bool DualDeduplicator::ShouldExcludeRedirectedLocalPort(bool isUdp, bool isIpv6, uint16_t localPort) const {
     if (localPort == 0) return false;
     if (!dedupEnabled_.load(std::memory_order_relaxed) || !proxyConnected_.load(std::memory_order_relaxed)) {
         return false;
     }
-    std::function<bool(bool, uint16_t)> pred;
+    RedirectedPortPredicate pred;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         pred = redirectedPortPred_;
     }
-    return pred ? pred(isUdp, localPort) : false;
+    return pred ? pred(isUdp, isIpv6, localPort) : false;
 }
 
 void DualDeduplicator::SetProxyConnected(bool connected) {

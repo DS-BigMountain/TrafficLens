@@ -14,21 +14,21 @@ ThemeColors g_colors{};
 SystemAccent g_accent{};
 bool g_initialized = false;
 
-// Windows 原生 Fluent 蓝强调体系：沉稳中性岩灰画布 + Windows 系统标准蓝（#0067C0 / #0078D4）+ 辅助青绿数据色
+// 现代明亮蓝强调体系：柔和中性浅灰画布 + 清透亮蓝（#387BF6 / #3B82F6）+ 辅助青绿数据色
 SystemAccent ComputeRestrainedAccent(bool dark) {
     SystemAccent out;
     if (!dark) {
-        out.base     = ThemePalette::WinDefaultAccent; // #0067C0 Windows 11 系统标准强调蓝
-        out.hover    = RGB(0, 92, 173);                // #005CAD
-        out.pressed  = RGB(0, 78, 148);                // #004E94
-        out.soft     = RGB(235, 243, 250);             // #EBF3FA 低饱和系统蓝选中底纹
-        out.disabled = RGB(166, 197, 224);             // #A6C5E0
+        out.base     = RGB(56, 123, 246);              // #387BF6 清爽明快强调蓝
+        out.hover    = RGB(38, 106, 232);              // #266AE8
+        out.pressed  = RGB(29, 91, 212);               // #1D5BD4
+        out.soft     = RGB(238, 244, 255);             // #EEF4FF 通透浅蓝选中底纹
+        out.disabled = RGB(163, 194, 251);             // #A3C2FB
     } else {
-        out.base     = RGB(0, 120, 212);               // #0078D4 Windows 经典深色主按钮蓝（高对比白字）
-        out.hover    = RGB(26, 136, 220);              // #1A88DC
-        out.pressed  = RGB(0, 103, 192);               // #0067C0
-        out.soft     = RGB(20, 41, 61);                // #14293D 深色系统蓝选中底纹
-        out.disabled = RGB(42, 74, 104);               // #2A4A68
+        out.base     = RGB(59, 130, 246);              // #3B82F6 深色高对比亮蓝
+        out.hover    = RGB(82, 148, 252);              // #5294FC
+        out.pressed  = RGB(37, 99, 235);               // #2563EB
+        out.soft     = RGB(24, 44, 78);                // #182C4E 深色亮蓝选中底纹
+        out.disabled = RGB(45, 74, 118);               // #2D4A76
     }
     return out;
 }
@@ -46,10 +46,10 @@ ThemeColors BuildPalette(bool dark) {
         c.bgPressed     = RGB(226, 232, 240); // #E2E8F0
         c.bgRowAlt      = RGB(250, 251, 253); // #FAFBFD
         c.bgChildRow    = RGB(247, 249, 252); // #F7F9FC
-        c.bgRowSelected = RGB(235, 243, 250); // #EBF3FA Windows 系统蓝行选区
+        c.bgRowSelected = RGB(238, 244, 255); // #EEF4FF 通透亮蓝行选区
 
-        c.borderSubtle  = RGB(226, 232, 240); // #E2E8F0
-        c.borderStrong  = RGB(203, 213, 225); // #CBD5E1
+        c.borderSubtle  = RGB(222, 227, 234); // #DEE3EA 柔和卡片分隔线
+        c.borderStrong  = RGB(196, 201, 208); // #C4C9D0 锐利中性灰输入/按钮边框
         c.hairline      = RGB(238, 242, 246); // #EEF2F6
 
         c.textPrimary   = RGB(15, 23, 42);    // #0F172A Slate-900
@@ -57,11 +57,11 @@ ThemeColors BuildPalette(bool dark) {
         c.textSecondary = RGB(100, 116, 139); // #64748B Slate-500
         c.textMuted     = RGB(148, 163, 184); // #94A3B8 Slate-400
 
-        c.inkStrong     = RGB(0, 103, 192);   // #0067C0 主强调色（进度条/指示条/关键读数）
+        c.inkStrong     = RGB(56, 123, 246);  // #387BF6 主强调色（进度条/指示条/关键读数）
         c.inkMedium     = RGB(13, 148, 136);  // 辅助青绿色（出站/直连/上行）
         c.pillBg        = RGB(241, 245, 249);
-        c.pillStrongBg  = RGB(235, 243, 250);
-        c.pillBorder    = RGB(213, 223, 236);
+        c.pillStrongBg  = RGB(238, 244, 255);
+        c.pillBorder    = RGB(198, 204, 212);
         c.pillFg        = RGB(51, 65, 85);
 
         // 克制语义状态色
@@ -78,8 +78,8 @@ ThemeColors BuildPalette(bool dark) {
         c.warnSoft      = RGB(255, 251, 235);
         c.warnBorder    = RGB(245, 214, 154);
 
-        // 现代双色+中性灰数据可视化阶调（代理系统蓝 / 直连青绿 / 系统冷灰 / 拦截玫瑰红）
-        c.seriesProxy   = RGB(0, 120, 212);   // #0078D4 Windows 系统蓝
+        // 现代双色+中性灰数据可视化阶调（代理亮蓝 / 直连青绿 / 系统冷灰 / 拦截玫瑰红）
+        c.seriesProxy   = RGB(56, 123, 246);  // #387BF6
         c.seriesDirect  = RGB(13, 148, 136);  // #0D9488
         c.seriesSystem  = RGB(148, 163, 184); // #94A3B8
         c.seriesReject  = RGB(225, 29, 72);   // #E11D48
@@ -95,8 +95,8 @@ ThemeColors BuildPalette(bool dark) {
         c.bgChildRow    = RGB(17, 22, 32);    // #111620
         c.bgRowSelected = RGB(22, 45, 68);    // #162D44 深色系统蓝行选区
 
-        c.borderSubtle  = RGB(35, 44, 61);    // #232C3D
-        c.borderStrong  = RGB(52, 65, 86);    // #344156
+        c.borderSubtle  = RGB(38, 48, 66);    // #263042
+        c.borderStrong  = RGB(66, 80, 104);   // #425068 深色锐利中性灰边框
         c.hairline      = RGB(28, 36, 51);    // #1C2433
 
         c.textPrimary   = RGB(241, 245, 249); // #F1F5F9
@@ -104,11 +104,11 @@ ThemeColors BuildPalette(bool dark) {
         c.textSecondary = RGB(139, 155, 178); // #8B9BB2
         c.textMuted     = RGB(94, 110, 133);  // #5E6E85
 
-        c.inkStrong     = RGB(76, 166, 232);  // #4CA6E8
+        c.inkStrong     = RGB(96, 165, 250);  // #60A5FA
         c.inkMedium     = RGB(45, 212, 191);  // #2DD4BF
         c.pillBg        = RGB(28, 36, 51);
-        c.pillStrongBg  = RGB(20, 41, 61);
-        c.pillBorder    = RGB(48, 62, 86);
+        c.pillStrongBg  = RGB(24, 44, 78);
+        c.pillBorder    = RGB(58, 72, 96);
         c.pillFg        = RGB(214, 224, 238);
 
         c.dangerFg      = RGB(248, 113, 113); // #F87171
@@ -124,7 +124,7 @@ ThemeColors BuildPalette(bool dark) {
         c.warnSoft      = RGB(48, 38, 22);
         c.warnBorder    = RGB(92, 72, 38);
 
-        c.seriesProxy   = RGB(58, 150, 221);  // #3A96DD Windows 深色蓝
+        c.seriesProxy   = RGB(59, 130, 246);  // #3B82F6 深色亮蓝
         c.seriesDirect  = RGB(45, 212, 191);  // #2DD4BF
         c.seriesSystem  = RGB(88, 103, 126);  // #58677E
         c.seriesReject  = RGB(251, 113, 133); // #FB7185
