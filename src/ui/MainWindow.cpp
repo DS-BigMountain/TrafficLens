@@ -558,7 +558,8 @@ void MainWindow::LayoutAll() {
                 { "ALL", "Toolbar.Scope.All" },
                 { "PROXY", "Toolbar.Scope.Proxy" },
                 { "DIRECT", "Toolbar.Scope.Direct" },
-                { "REJECT", "Toolbar.Scope.Reject" }
+                { "REJECT", "Toolbar.Scope.Reject" },
+                { "ERROR", "Toolbar.Scope.Error" }
             };
         } else {
             defs = {
@@ -566,7 +567,8 @@ void MainWindow::LayoutAll() {
                 { "PROXY", "Toolbar.Scope.Proxy" },
                 { "DIRECT", "Toolbar.Scope.Direct" },
                 { "SYSTEM", "Toolbar.Scope.System" },
-                { "REJECT", "Toolbar.Scope.Reject" }
+                { "REJECT", "Toolbar.Scope.Reject" },
+                { "ERROR", "Toolbar.Scope.Error" }
             };
         }
 
@@ -940,6 +942,7 @@ void MainWindow::PaintContextHeader(HDC hdc, Gdiplus::Graphics& g) {
             else if (EqualsIgnoreCase(sb.scope, "DIRECT")) activeFg = pal.seriesDirect;
             else if (EqualsIgnoreCase(sb.scope, "SYSTEM")) activeFg = pal.seriesSystem;
             else if (EqualsIgnoreCase(sb.scope, "REJECT")) activeFg = pal.seriesReject;
+            else if (EqualsIgnoreCase(sb.scope, "ERROR")) activeFg = pal.dangerFg;
 
             SelectObject(hdc, active ? res_.fontSmallBold : res_.fontSmall);
             SetTextColor(hdc, active ? activeFg : pal.textSecondary);

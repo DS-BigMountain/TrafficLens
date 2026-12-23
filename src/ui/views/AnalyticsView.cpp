@@ -72,7 +72,9 @@ RouteBadgeInfo BuildRouteBadge(
     int64_t rejectB,
     const std::string& primaryOutbound,
     const std::string& outboundSummary,
-    const ThemeColors& pal) {
+    const ThemeColors& pal,
+    int64_t connCount = 0,
+    int64_t failCount = 0) {
     RouteBadgeInfo info;
     int64_t tot = proxyB + directB + systemB + rejectB;
     bool hasProxy = proxyB > 0;
@@ -80,7 +82,38 @@ RouteBadgeInfo BuildRouteBadge(
     bool hasReject = rejectB > 0;
     bool hasSystem = systemB > 0;
 
+    auto appendFailSuffix = [&]() {
+        if (failCount > 0) {
+            info.text += L" · " + Localization::F1W("Audit.FailBadgeShort", std::to_wstring(failCount));
+        }
+    };
+
     if (tot <= 0) {
+        std::string ob = !primaryOutbound.empty() ? primaryOutbound : outboundSummary;
+        if (failCount > 0) {
+            info.dotColor = pal.dangerFg;
+            info.textColor = pal.dangerFg;
+            info.text = Localization::TW("Toolbar.Scope.Error") + (ob.empty() ? L"" : (L" · " + Utf8ToWide(ob)));
+            return info;
+        }
+        if (connCount > 0 && !ob.empty()) {
+            int kind = ClassifyOutboundKind(ob);
+            info.dotColor = OutboundSemanticColor(ob, pal);
+            if (kind == 3) {
+                info.textColor = pal.seriesReject;
+                info.text = Localization::TW("Toolbar.Scope.Reject");
+            } else if (kind == 1) {
+                info.textColor = pal.seriesDirect;
+                info.text = Localization::TW("Toolbar.Scope.Direct") + L" · DIRECT";
+            } else if (kind == 2) {
+                info.textColor = pal.textSecondary;
+                info.text = Localization::TW("Toolbar.Scope.System") + L" · ETW";
+            } else {
+                info.textColor = pal.seriesProxy;
+                info.text = Localization::TW("Toolbar.Scope.Proxy") + L" · " + Utf8ToWide(ob);
+            }
+            return info;
+        }
         if (!primaryOutbound.empty()) {
             info.dotColor = OutboundSemanticColor(primaryOutbound, pal);
             info.textColor = pal.textBody;
@@ -107,6 +140,7 @@ RouteBadgeInfo BuildRouteBadge(
             info.text = Localization::TW("Toolbar.Scope.Direct") + L" " + std::to_wstring(dPct) + L"% · " +
                         Localization::TW("Toolbar.Scope.Proxy") + L" " + std::to_wstring(pPct) + L"%";
         }
+        appendFailSuffix();
         return info;
     }
 
@@ -115,30 +149,94 @@ RouteBadgeInfo BuildRouteBadge(
         info.textColor = pal.seriesProxy;
         std::string ob = !primaryOutbound.empty() ? primaryOutbound : outboundSummary;
         info.text = Localization::TW("Toolbar.Scope.Proxy") + (ob.empty() ? L"" : (L" · " + Utf8ToWide(ob)));
+        appendFailSuffix();
         return info;
     }
     if (hasDirect) {
         info.dotColor = pal.seriesDirect;
         info.textColor = pal.seriesDirect;
         info.text = Localization::TW("Toolbar.Scope.Direct") + L" · DIRECT";
+        appendFailSuffix();
         return info;
     }
     if (hasReject) {
         info.dotColor = pal.seriesReject;
         info.textColor = pal.seriesReject;
         info.text = Localization::TW("Toolbar.Scope.Reject");
+        appendFailSuffix();
         return info;
     }
     if (hasSystem) {
         info.dotColor = pal.seriesSystem;
         info.textColor = pal.textSecondary;
         info.text = Localization::TW("Toolbar.Scope.System") + L" · ETW";
+        appendFailSuffix();
         return info;
     }
     info.dotColor = pal.textMuted;
     info.textColor = pal.textSecondary;
     info.text = Utf8ToWide(outboundSummary);
+    appendFailSuffix();
     return info;
+}
+
+std::wstring FormatUsageOrEventLabelW(int64_t totalBytes, int64_t connCount, int64_t failCount) {
+    if (totalBytes > 0) return FormatBytesW(totalBytes);
+    if (failCount > 0) return Localization::F1W("Audit.FailCountFmt", std::to_wstring(failCount));
+    if (connCount > 0) return Localization::F1W("Audit.ConnCountFmt", std::to_wstring(connCount));
+    return FormatBytesW(0);
+}
+
+std::wstring FormatEventTimeShortW(int64_t epochSec, bool hourlyOnly = false) {
+    if (epochSec <= 0) return L"-";
+    SYSTEMTIME st = UtcEpochToLocalSystemTime(epochSec);
+    wchar_t buf[32];
+    if (hourlyOnly) {
+        std::swprintf(buf, 32, L"%02u-%02u %02u:00", st.wMonth, st.wDay, st.wHour);
+    } else {
+        std::swprintf(buf, 32, L"%02u-%02u %02u:%02u:%02u", st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    }
+    return buf;
+}
+
+void DrawEventCountBarCell(
+    HDC hdc,
+    const RECT& rc,
+    double ratio,
+    COLORREF barColor,
+    COLORREF textColor,
+    const std::wstring& valueText,
+    HFONT font,
+    UINT dpi) {
+    const auto& pal = ThemeManager::Colors();
+    int padX = MulDiv(8, static_cast<int>(dpi), 96);
+    int valW = MulDiv(78, static_cast<int>(dpi), 96);
+    int barH = MulDiv(6, static_cast<int>(dpi), 96);
+    int trackLeft = rc.left + padX;
+    int trackRight = std::max<int>(trackLeft + MulDiv(24, static_cast<int>(dpi), 96), static_cast<int>(rc.right) - padX - valW - MulDiv(8, static_cast<int>(dpi), 96));
+    int trackW = trackRight - trackLeft;
+    int trackY = rc.top + (rc.bottom - rc.top - barH) / 2;
+
+    {
+        Gdiplus::Graphics g(hdc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        RECT trackRc = { trackLeft, trackY, trackRight, trackY + barH };
+        DrawRoundRectAA(g, trackRc, static_cast<float>(barH) * 0.5f, ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+
+        int fillW = static_cast<int>(std::round(trackW * std::clamp(ratio, 0.0, 1.0)));
+        if (fillW > 0) {
+            fillW = std::max(MulDiv(4, static_cast<int>(dpi), 96), std::min(trackW, fillW));
+            RECT seg = { trackLeft, trackY, trackLeft + fillW, trackY + barH };
+            DrawRoundRectAA(g, seg, static_cast<float>(barH) * 0.5f, ToGpColor(barColor), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+        }
+    }
+
+    HGDIOBJ oldF = SelectObject(hdc, font);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, textColor);
+    RECT valRc = { trackRight + MulDiv(6, static_cast<int>(dpi), 96), rc.top, rc.right - padX, rc.bottom };
+    DrawTextW(hdc, valueText.c_str(), -1, &valRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(hdc, oldF);
 }
 
 void DrawStackedUsageBarCell(
@@ -991,6 +1089,7 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
         std::optional<AggregateRow> inspSummary;
         double inspShare = 0.0;
         std::vector<AggregateRow> inspIn, inspOb, inspRel;
+        std::vector<ConnectionEventRow> inspEvents;
 
         if (includeSidePanels) {
             // 去向与策略分布：有被检视/选中实体时同步展示该实体的出站策略与目标域名分布
@@ -1017,6 +1116,8 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                         agg.directBytes += sr.directBytes;
                         agg.systemBytes += sr.systemBytes;
                         agg.rejectBytes += sr.rejectBytes;
+                        agg.connCount += sr.connCount;
+                        agg.failCount += sr.failCount;
                     }
                     int64_t denom = 0;
                     if (inspFromChip || drill.IsEmpty()) {
@@ -1043,6 +1144,8 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                 if (!inspSelOb.empty()) relDrill.outbound = inspSelOb;
                 inspRel = host_.coordinator->QueryTopByDimensionMerged(inspRelDim, startEp, endEp, scope, {}, relDrill, 20);
                 if (isStale()) return;
+                inspEvents = host_.coordinator->QueryConnectionEventsMerged(startEp, endEp, scope, {}, relDrill, 30);
+                if (isStale()) return;
             }
         }
 
@@ -1052,7 +1155,7 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
             host_.postToUi([this, reqGen, includeSidePanels, dim, treeMode, nodes = std::move(nodes),
                 outbounds = std::move(outbounds), hosts = std::move(hosts),
                 search, hasInsp, inspKey, inspSummary, inspShare,
-                inspIn = std::move(inspIn), inspOb = std::move(inspOb), inspRel = std::move(inspRel)]() mutable {
+                inspIn = std::move(inspIn), inspOb = std::move(inspOb), inspRel = std::move(inspRel), inspEvents = std::move(inspEvents)]() mutable {
                 if (reqGen != refreshGen_) return;
                 if (treeMode != IsTreeActive() || dim != std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1)) return;
                 if (ToLowerAscii(TrimAscii(search)) != ToLowerAscii(TrimAscii(host_.state->analyticsSearch))) return;
@@ -1104,15 +1207,19 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                             inspector_.directBytes = inspSummary->directBytes;
                             inspector_.systemBytes = inspSummary->systemBytes;
                             inspector_.rejectBytes = inspSummary->rejectBytes;
+                            inspector_.connCount = inspSummary->connCount;
+                            inspector_.failCount = inspSummary->failCount;
                             inspector_.sharePercent = inspShare;
                         } else {
                             inspector_.totalBytes = inspector_.downloadBytes = inspector_.uploadBytes = 0;
                             inspector_.proxyBytes = inspector_.directBytes = inspector_.systemBytes = inspector_.rejectBytes = 0;
+                            inspector_.connCount = inspector_.failCount = 0;
                             inspector_.sharePercent = 0.0;
                         }
                         inspector_.inboundRows = std::move(inspIn);
                         inspector_.outboundRows = std::move(inspOb);
                         inspector_.relatedRows = std::move(inspRel);
+                        inspector_.recentEvents = std::move(inspEvents);
                         if (selectedInspRelated_ >= static_cast<int>(inspector_.relatedRows.size())) selectedInspRelated_ = -1;
                         ClampInspectorScroll();
                     }
@@ -1134,7 +1241,7 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
             host_.postToUi([this, reqGen, includeSidePanels, dim, treeMode, search, rows = std::move(rows),
                 outbounds = std::move(outbounds), hosts = std::move(hosts),
                 hasInsp, inspKey, inspSummary, inspShare,
-                inspIn = std::move(inspIn), inspOb = std::move(inspOb), inspRel = std::move(inspRel)]() mutable {
+                inspIn = std::move(inspIn), inspOb = std::move(inspOb), inspRel = std::move(inspRel), inspEvents = std::move(inspEvents)]() mutable {
                 if (reqGen != refreshGen_) return;
                 if (treeMode != IsTreeActive() || dim != std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1)) return;
                 if (ToLowerAscii(TrimAscii(search)) != ToLowerAscii(TrimAscii(host_.state->analyticsSearch))) return;
@@ -1143,7 +1250,11 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                 dataDim_ = dim;
                 flatRows_ = std::move(rows);
                 flatMaxTotalBytes_ = 1;
-                for (const auto& r : flatRows_) flatMaxTotalBytes_ = std::max(flatMaxTotalBytes_, r.TotalBytes());
+                flatMaxEventCount_ = 1;
+                for (const auto& r : flatRows_) {
+                    flatMaxTotalBytes_ = std::max(flatMaxTotalBytes_, r.TotalBytes());
+                    flatMaxEventCount_ = std::max(flatMaxEventCount_, std::max(r.failCount, r.connCount));
+                }
                 treeNodes_.clear();
                 visibleTreeItems_.clear();
 
@@ -1168,15 +1279,19 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                             inspector_.directBytes = inspSummary->directBytes;
                             inspector_.systemBytes = inspSummary->systemBytes;
                             inspector_.rejectBytes = inspSummary->rejectBytes;
+                            inspector_.connCount = inspSummary->connCount;
+                            inspector_.failCount = inspSummary->failCount;
                             inspector_.sharePercent = inspShare;
                         } else {
                             inspector_.totalBytes = inspector_.downloadBytes = inspector_.uploadBytes = 0;
                             inspector_.proxyBytes = inspector_.directBytes = inspector_.systemBytes = inspector_.rejectBytes = 0;
+                            inspector_.connCount = inspector_.failCount = 0;
                             inspector_.sharePercent = 0.0;
                         }
                         inspector_.inboundRows = std::move(inspIn);
                         inspector_.outboundRows = std::move(inspOb);
                         inspector_.relatedRows = std::move(inspRel);
+                        inspector_.recentEvents = std::move(inspEvents);
                         if (selectedInspRelated_ >= static_cast<int>(inspector_.relatedRows.size())) selectedInspRelated_ = -1;
                         ClampInspectorScroll();
                     }
@@ -1225,6 +1340,8 @@ void AnalyticsView::InspectLeftRow(int rowIdx) {
         row.directBytes = it.directBytes;
         row.systemBytes = it.systemBytes;
         row.rejectBytes = it.rejectBytes;
+        row.connCount = it.connCount;
+        row.failCount = it.failCount;
         row.sharePercent = it.sharePercent;
         DrillFilter df = host_.state->drill;
         if (it.isParent) {
@@ -1412,6 +1529,8 @@ void AnalyticsView::InspectEntity(
         data.directBytes = knownRow->directBytes;
         data.systemBytes = knownRow->systemBytes;
         data.rejectBytes = knownRow->rejectBytes;
+        data.connCount = knownRow->connCount;
+        data.failCount = knownRow->failCount;
         data.sharePercent = knownRow->sharePercent;
     } else if (sameEntity) {
         data.totalBytes = inspector_.totalBytes;
@@ -1421,6 +1540,8 @@ void AnalyticsView::InspectEntity(
         data.directBytes = inspector_.directBytes;
         data.systemBytes = inspector_.systemBytes;
         data.rejectBytes = inspector_.rejectBytes;
+        data.connCount = inspector_.connCount;
+        data.failCount = inspector_.failCount;
         data.sharePercent = inspector_.sharePercent;
     }
 
@@ -1429,6 +1550,7 @@ void AnalyticsView::InspectEntity(
         data.inboundRows = inspector_.inboundRows;
         data.outboundRows = inspector_.outboundRows;
         data.relatedRows = inspector_.relatedRows;
+        data.recentEvents = inspector_.recentEvents;
     } else {
         inspScrollY_ = 0;
         selectedInspRelated_ = -1;
@@ -1489,6 +1611,8 @@ void AnalyticsView::FetchInspectorAndRouteAsync(bool needSummary) {
                     agg.directBytes += sr.directBytes;
                     agg.systemBytes += sr.systemBytes;
                     agg.rejectBytes += sr.rejectBytes;
+                    agg.connCount += sr.connCount;
+                    agg.failCount += sr.failCount;
                 }
                 int64_t denom = 0;
                 if (fromChip || globalDrill.IsEmpty()) {
@@ -1514,10 +1638,11 @@ void AnalyticsView::FetchInspectorAndRouteAsync(bool needSummary) {
         DrillFilter relDrill = entityDrill;
         if (!selOb.empty()) relDrill.outbound = selOb;
         auto relRows = host_.coordinator->QueryTopByDimensionMerged(relDim, startEp, endEp, scope, {}, relDrill, 20);
+        auto evRows = host_.coordinator->QueryConnectionEventsMerged(startEp, endEp, scope, {}, relDrill, 30);
 
         host_.postToUi([this, expectKey, needSummary, summaryRow, sharePct,
             routeOutbounds = std::move(routeOutbounds), routeHosts = std::move(routeHosts),
-            obRows = std::move(obRows), inRows = std::move(inRows), relRows = std::move(relRows)]() mutable {
+            obRows = std::move(obRows), inRows = std::move(inRows), relRows = std::move(relRows), evRows = std::move(evRows)]() mutable {
             if (!inspector_.valid || inspector_.key != expectKey) return;
             pendingInspectorFetch_ = false;
             if (needSummary) {
@@ -1529,16 +1654,20 @@ void AnalyticsView::FetchInspectorAndRouteAsync(bool needSummary) {
                     inspector_.directBytes = summaryRow->directBytes;
                     inspector_.systemBytes = summaryRow->systemBytes;
                     inspector_.rejectBytes = summaryRow->rejectBytes;
+                    inspector_.connCount = summaryRow->connCount;
+                    inspector_.failCount = summaryRow->failCount;
                     inspector_.sharePercent = sharePct;
                 } else {
                     inspector_.totalBytes = inspector_.downloadBytes = inspector_.uploadBytes = 0;
                     inspector_.proxyBytes = inspector_.directBytes = inspector_.systemBytes = inspector_.rejectBytes = 0;
+                    inspector_.connCount = inspector_.failCount = 0;
                     inspector_.sharePercent = 0.0;
                 }
             }
             inspector_.outboundRows = std::move(obRows);
             inspector_.inboundRows = std::move(inRows);
             inspector_.relatedRows = std::move(relRows);
+            inspector_.recentEvents = std::move(evRows);
             if (selectedInspRelated_ >= static_cast<int>(inspector_.relatedRows.size())) selectedInspRelated_ = -1;
             ClampInspectorScroll();
 
@@ -1571,10 +1700,12 @@ void AnalyticsView::FetchInspectorRelatedAsync() {
     host_.runner->Post(TaskLane::Query, [this, startEp, endEp, scope, expectKey, relDrill, relDim, token]() {
         if (!token || !token->IsAlive()) return;
         auto relRows = host_.coordinator->QueryTopByDimensionMerged(relDim, startEp, endEp, scope, {}, relDrill, 20);
-        host_.postToUi([this, expectKey, relRows = std::move(relRows)]() mutable {
+        auto evRows = host_.coordinator->QueryConnectionEventsMerged(startEp, endEp, scope, {}, relDrill, 30);
+        host_.postToUi([this, expectKey, relRows = std::move(relRows), evRows = std::move(evRows)]() mutable {
             if (!inspector_.valid || inspector_.key != expectKey) return;
             pendingInspectorFetch_ = false;
             inspector_.relatedRows = std::move(relRows);
+            inspector_.recentEvents = std::move(evRows);
             selectedInspRelated_ = -1;
             ClampInspectorScroll();
             if (visible_) InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
@@ -1592,14 +1723,28 @@ void AnalyticsView::SortCurrentData() {
     const auto& s = host_.state->analyticsSort;
     int col = (s.column < 0 || s.column > 5) ? 2 : s.column;
     bool asc = s.ascending;
+    bool isErrorScope = EqualsIgnoreCase(host_.state->scope, "ERROR");
+
+    auto cmpMetric = [isErrorScope](int64_t bytesA, int64_t bytesB, int64_t connA, int64_t connB, int64_t failA, int64_t failB) -> int {
+        if (isErrorScope) {
+            if (failA != failB) return failA < failB ? -1 : 1;
+            if (bytesA != bytesB) return bytesA < bytesB ? -1 : 1;
+            if (connA != connB) return connA < connB ? -1 : 1;
+            return 0;
+        }
+        if (bytesA != bytesB) return bytesA < bytesB ? -1 : 1;
+        if (failA != failB) return failA < failB ? -1 : 1;
+        if (connA != connB) return connA < connB ? -1 : 1;
+        return 0;
+    };
 
     if (dataIsTree_) {
-        std::sort(treeNodes_.begin(), treeNodes_.end(), [col, asc](const ProcessTreeNode& a, const ProcessTreeNode& b) {
+        std::sort(treeNodes_.begin(), treeNodes_.end(), [col, asc, cmpMetric](const ProcessTreeNode& a, const ProcessTreeNode& b) {
             int cmp = 0;
             switch (col) {
                 case 0: cmp = _stricmp(a.process.c_str(), b.process.c_str()); break;
                 case 1: cmp = _stricmp(a.outboundSummary.c_str(), b.outboundSummary.c_str()); break;
-                case 2: cmp = (a.TotalBytes() < b.TotalBytes()) ? -1 : (a.TotalBytes() > b.TotalBytes() ? 1 : 0); break;
+                case 2: cmp = cmpMetric(a.TotalBytes(), b.TotalBytes(), a.connCount, b.connCount, a.failCount, b.failCount); break;
                 case 3: cmp = (a.sharePercent < b.sharePercent) ? -1 : (a.sharePercent > b.sharePercent ? 1 : 0); break;
                 case 4: cmp = (a.downloadBytes < b.downloadBytes) ? -1 : (a.downloadBytes > b.downloadBytes ? 1 : 0); break;
                 case 5: cmp = (a.uploadBytes < b.uploadBytes) ? -1 : (a.uploadBytes > b.uploadBytes ? 1 : 0); break;
@@ -1609,12 +1754,12 @@ void AnalyticsView::SortCurrentData() {
             return asc ? (cmp < 0) : (cmp > 0);
         });
     } else {
-        std::sort(flatRows_.begin(), flatRows_.end(), [col, asc](const AggregateRow& a, const AggregateRow& b) {
+        std::sort(flatRows_.begin(), flatRows_.end(), [col, asc, cmpMetric](const AggregateRow& a, const AggregateRow& b) {
             int cmp = 0;
             switch (col) {
                 case 0: cmp = _stricmp(a.name.c_str(), b.name.c_str()); break;
                 case 1: cmp = _stricmp(a.outboundSummary.c_str(), b.outboundSummary.c_str()); break;
-                case 2: cmp = (a.TotalBytes() < b.TotalBytes()) ? -1 : (a.TotalBytes() > b.TotalBytes() ? 1 : 0); break;
+                case 2: cmp = cmpMetric(a.TotalBytes(), b.TotalBytes(), a.connCount, b.connCount, a.failCount, b.failCount); break;
                 case 3: cmp = (a.sharePercent < b.sharePercent) ? -1 : (a.sharePercent > b.sharePercent ? 1 : 0); break;
                 case 4: cmp = (a.downloadBytes < b.downloadBytes) ? -1 : (a.downloadBytes > b.downloadBytes ? 1 : 0); break;
                 case 5: cmp = (a.uploadBytes < b.uploadBytes) ? -1 : (a.uploadBytes > b.uploadBytes ? 1 : 0); break;
@@ -1641,6 +1786,8 @@ void AnalyticsView::RebuildVisibleTreeItems() {
         parent.directBytes = node.directBytes;
         parent.systemBytes = node.systemBytes;
         parent.rejectBytes = node.rejectBytes;
+        parent.connCount = node.connCount;
+        parent.failCount = node.failCount;
         parent.sharePercent = node.sharePercent;
         parent.childCount = static_cast<int>(node.children.size());
         visibleTreeItems_.push_back(std::move(parent));
@@ -1663,6 +1810,8 @@ void AnalyticsView::RebuildVisibleTreeItems() {
                 child.directBytes = c.directBytes;
                 child.systemBytes = c.systemBytes;
                 child.rejectBytes = c.rejectBytes;
+                child.connCount = c.connCount;
+                child.failCount = c.failCount;
                 child.sharePercent = c.sharePercent;
                 visibleTreeItems_.push_back(std::move(child));
             }
@@ -2157,7 +2306,20 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
     SetTextColor(hdc, pal.seriesDirect);
     RECT ur = { x + barW / 2, y, r, y + res.S(18) };
     DrawTextW(hdc, (L"↑ " + FormatBytesW(inspector_.uploadBytes)).c_str(), -1, &ur, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    y += res.S(24);
+    y += res.S(22);
+
+    if (inspector_.connCount > 0 || inspector_.failCount > 0) {
+        SelectObject(hdc, inspector_.failCount > 0 ? res.fontSmallBold : res.fontSmall);
+        SetTextColor(hdc, inspector_.failCount > 0 ? pal.dangerFg : pal.textSecondary);
+        std::wstring cmText = inspector_.failCount > 0
+            ? Localization::F2W("Inspector.ConnMetrics", std::to_wstring(std::max(inspector_.connCount, inspector_.failCount)), std::to_wstring(inspector_.failCount))
+            : Localization::F1W("Inspector.ConnMetricsOnly", std::to_wstring(inspector_.connCount));
+        RECT cmRc = { x, y, r, y + res.S(18) };
+        DrawTextW(hdc, cmText.c_str(), -1, &cmRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        y += res.S(22);
+    } else {
+        y += res.S(2);
+    }
 
     // 摘要下方全部空间归属可滚动取证细分视口（操作按钮已迁移至左半区底部）
     g.DrawLine(&sepPen, static_cast<float>(x), static_cast<float>(y), static_cast<float>(r), static_cast<float>(y));
@@ -2168,14 +2330,25 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
     int vpH = std::max(0, static_cast<int>(rcInspScrollArea_.bottom - rcInspScrollArea_.top));
 
     // =========================================================================
-    // 中间可滚动主体区：接入端口 + 完整出站分布（点击联动）+ 融合去向的主要目标
+    // 中间可滚动主体区：异常与拦截记录 + 接入端口 + 完整出站分布 + 主要目标
     // =========================================================================
     if (vpH > res.S(24)) {
         int contentR = r - res.S(6); // 为右侧 4px 细滚动条预留间距
         int cardPadX = res.S(10);
 
+        auto eventCardHeight = [&](const ConnectionEventRow& ev) {
+            bool isErr = (ev.eventKind == "DIAL_ERROR" || ev.eventKind == "RELAY_ERROR");
+            return isErr ? res.S(82) : res.S(64);
+        };
+
         // 先计算总内容高度以准确约束 inspScrollY_
         int calcH = res.S(6);
+        if (!inspector_.recentEvents.empty()) {
+            calcH += res.S(26) + res.S(16);
+            for (const auto& ev : inspector_.recentEvents) {
+                calcH += eventCardHeight(ev) + res.S(6);
+            }
+        }
         bool showInbounds = false;
         for (const auto& ir : inspector_.inboundRows) {
             if (ir.name != "<direct/legacy>") { showInbounds = true; break; }
@@ -2221,6 +2394,134 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
             rcInspScrollArea_.bottom - rcInspScrollArea_.top));
 
         int cy = rcInspScrollArea_.top + res.S(6) - inspScrollY_;
+
+        // --- 模块 0：连接时间线（精确到秒的正常连接、亚秒短连、拦截与失败记录；旧数据自动回退小时时段） ---
+        if (!inspector_.recentEvents.empty()) {
+            SelectObject(hdc, res.fontSmallBold);
+            SetTextColor(hdc, EqualsIgnoreCase(host_.state->scope, "ERROR") ? pal.dangerFg : pal.textSecondary);
+            std::wstring evHdr = Localization::TW("Inspector.ConnectionTimeline") + L" (" + std::to_wstring(inspector_.recentEvents.size()) + L")";
+            RECT eh = { x, cy, contentR, cy + res.S(20) };
+            DrawTextW(hdc, evHdr.c_str(), -1, &eh, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            cy += res.S(26);
+
+            for (const auto& ev : inspector_.recentEvents) {
+                bool isErr = (ev.eventKind == "DIAL_ERROR" || ev.eventKind == "RELAY_ERROR");
+                bool isRej = (ev.eventKind == "REJECT");
+                bool isHist = (ev.eventKind == "HOURLY_HIST");
+                int cardH = eventCardHeight(ev);
+                RECT cardRc = { x, cy, contentR, cy + cardH };
+                if (cardRc.bottom >= rcInspScrollArea_.top && cardRc.top <= rcInspScrollArea_.bottom) {
+                    COLORREF cardBg = isErr ? pal.dangerSoft : pal.bgSurfaceAlt;
+                    COLORREF cardBd = isErr ? pal.dangerBorder : pal.hairline;
+                    DrawRoundRectAA(g, cardRc, res.Sf(5.0f), ToGpColor(cardBg), ToGpColor(cardBd), 1.0f);
+
+                    int innerL = cardRc.left + cardPadX;
+                    int innerR = cardRc.right - cardPadX;
+
+                    // 第 1 行：精确时间戳（左）+ 状态徽标（中）+ 协议标签（右）
+                    std::wstring tsTxt = FormatEventTimeShortW(ev.timestampEpoch, isHist);
+                    SelectObject(hdc, res.fontMono ? res.fontMono : res.fontSmall);
+                    SIZE tsz{};
+                    GetTextExtentPoint32W(hdc, tsTxt.c_str(), static_cast<int>(tsTxt.size()), &tsz);
+                    int tsW = static_cast<int>(tsz.cx) + res.S(4);
+                    SetTextColor(hdc, pal.textPrimary);
+                    RECT tsRc = { innerL, cy + res.S(6), innerL + tsW, cy + res.S(23) };
+                    DrawTextW(hdc, tsTxt.c_str(), -1, &tsRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                    std::wstring kindTxt;
+                    COLORREF badgeBg = pal.seriesProxy;
+                    COLORREF badgeFg = RGB(255, 255, 255);
+                    if (ev.eventKind == "DIAL_ERROR") {
+                        kindTxt = Localization::TW("Event.Kind.DialError");
+                        badgeBg = pal.dangerFg;
+                    } else if (ev.eventKind == "RELAY_ERROR") {
+                        kindTxt = Localization::TW("Event.Kind.RelayError");
+                        badgeBg = pal.dangerFg;
+                    } else if (isRej) {
+                        kindTxt = Localization::TW("Event.Kind.Reject");
+                        badgeBg = pal.seriesReject;
+                    } else if (isHist) {
+                        kindTxt = Localization::TW("Event.Kind.HourlyHist");
+                        badgeBg = pal.bgDockTrack;
+                        badgeFg = pal.textSecondary;
+                    } else {
+                        if (EqualsIgnoreCase(ev.trafficType, "DIRECT")) {
+                            kindTxt = Localization::TW("Toolbar.Scope.Direct");
+                            badgeBg = pal.seriesDirect;
+                        } else if (EqualsIgnoreCase(ev.trafficType, "SYSTEM")) {
+                            kindTxt = Localization::TW("Toolbar.Scope.System");
+                            badgeBg = pal.seriesSystem;
+                        } else if (EqualsIgnoreCase(ev.trafficType, "REJECT")) {
+                            kindTxt = Localization::TW("Toolbar.Scope.Reject");
+                            badgeBg = pal.seriesReject;
+                        } else {
+                            kindTxt = Localization::TW("Toolbar.Scope.Proxy");
+                            badgeBg = pal.seriesProxy;
+                        }
+                    }
+
+                    SelectObject(hdc, res.fontBadge);
+                    SIZE ksz{};
+                    GetTextExtentPoint32W(hdc, kindTxt.c_str(), static_cast<int>(kindTxt.size()), &ksz);
+                    int badgeW = static_cast<int>(ksz.cx) + res.S(12);
+                    int badgeL = tsRc.right + res.S(6);
+                    RECT bRc = { badgeL, cy + res.S(6), std::min<int>(innerR - res.S(32), badgeL + badgeW), cy + res.S(22) };
+                    if (bRc.right > bRc.left + res.S(14)) {
+                        DrawRoundRectAA(g, bRc, res.Sf(3.0f), ToGpColor(badgeBg), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+                        SetTextColor(hdc, badgeFg);
+                        DrawTextW(hdc, kindTxt.c_str(), -1, &bRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    }
+
+                    std::wstring protoTxt = L"[" + Utf8ToWide(ev.protocol.empty() ? "TCP" : ev.protocol) + L"]";
+                    SelectObject(hdc, res.fontSmall);
+                    SetTextColor(hdc, pal.textMuted);
+                    RECT pRc = { innerR - res.S(46), cy + res.S(6), innerR, cy + res.S(23) };
+                    DrawTextW(hdc, protoTxt.c_str(), -1, &pRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+                    // 第 2 行：来源进程/设备 → 目标域名:端口 (解析 IP)
+                    std::string srcLabel = ev.process;
+                    if (srcLabel.empty() || srcLabel == "<system/unknown>") {
+                        ClientKind ck = LanDeviceService::ClassifyClient(ev.sourceIp);
+                        if (ck != ClientKind::Local) srcLabel = LanDeviceService::FormatClientDisplay(ev.sourceIp, false);
+                        else srcLabel = "<system/unknown>";
+                    } else if (LanDeviceService::IsRemoteProcessTag(srcLabel)) {
+                        srcLabel = LanDeviceService::FormatClientDisplay(LanDeviceService::ExtractIpFromRemoteProcessTag(srcLabel), false);
+                    }
+                    std::string dstLabel = ev.host.empty() ? ev.destIp : ev.host;
+                    if (ev.destPort > 0) dstLabel += ":" + std::to_string(ev.destPort);
+                    if (!ev.destIp.empty() && !ev.host.empty() && !EqualsIgnoreCase(ev.destIp, ev.host)) {
+                        dstLabel += " (" + ev.destIp + ")";
+                    }
+                    std::string flowLine = srcLabel + " → " + dstLabel;
+                    SelectObject(hdc, res.fontSmall);
+                    SetTextColor(hdc, pal.textPrimary);
+                    RECT fRc = { innerL, cy + res.S(25), innerR, cy + res.S(42) };
+                    DrawTextW(hdc, Utf8ToWide(flowLine).c_str(), -1, &fRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                    // 第 3 行：命中规则 → 出站策略（附接入方式或历史时段字节摘要）
+                    std::string routeLine = ev.rule + " → " + ev.outbound;
+                    if (!isErr && !isRej && !ev.errorReason.empty()) {
+                        routeLine += " · " + ev.errorReason;
+                    }
+                    SelectObject(hdc, res.fontSmall);
+                    SetTextColor(hdc, isRej ? pal.seriesReject : pal.textSecondary);
+                    RECT mRc = { innerL, cy + res.S(43), innerR, cy + res.S(60) };
+                    DrawTextW(hdc, Utf8ToWide(routeLine).c_str(), -1, &mRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                    // 第 4 行（仅异常记录）：原始错误原因
+                    if (isErr && !ev.errorReason.empty()) {
+                        SelectObject(hdc, res.fontSmall);
+                        SetTextColor(hdc, pal.dangerFg);
+                        RECT eRc = { innerL, cy + res.S(61), innerR, cy + res.S(78) };
+                        DrawTextW(hdc, Utf8ToWide(ev.errorReason).c_str(), -1, &eRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    }
+                }
+                cy += cardH + res.S(6);
+            }
+            cy += res.S(6);
+            g.DrawLine(&sepPen, static_cast<float>(x), static_cast<float>(cy), static_cast<float>(contentR), static_cast<float>(cy));
+            cy += res.S(10);
+        }
 
         // --- 模块 1：接入方式与端口 ---
         if (showInbounds) {
@@ -2278,7 +2579,12 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
             }
             cy += res.S(28);
 
-            int64_t maxOb = std::max<int64_t>(1, inspector_.outboundRows[0].TotalBytes());
+            int64_t maxOb = 1;
+            int64_t maxObCnt = 1;
+            for (const auto& r0 : inspector_.outboundRows) {
+                maxOb = std::max(maxOb, r0.TotalBytes());
+                maxObCnt = std::max(maxObCnt, std::max(r0.failCount, r0.connCount));
+            }
             for (size_t i = 0; i < inspector_.outboundRows.size(); ++i) {
                 const auto& ob = inspector_.outboundRows[i];
                 RECT rowRc = { x, cy, contentR, cy + res.S(54) };
@@ -2326,8 +2632,10 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                     DrawTextW(hdc, Utf8ToWide(ob.name).c_str(), -1, &nr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
                     SelectObject(hdc, res.fontSmall);
-                    SetTextColor(hdc, pal.textSecondary);
-                    std::wstring vt = FormatSharePercentW(ob.sharePercent) + L" · " + FormatBytesW(ob.TotalBytes());
+                    SetTextColor(hdc, (ob.TotalBytes() <= 0 && ob.failCount > 0) ? pal.dangerFg : pal.textSecondary);
+                    std::wstring vt = (ob.TotalBytes() > 0)
+                        ? (FormatSharePercentW(ob.sharePercent) + L" · " + FormatBytesW(ob.TotalBytes()))
+                        : FormatUsageOrEventLabelW(0, ob.connCount, ob.failCount);
                     RECT vr = { nr.right + res.S(4), cy + res.S(6), innerR, cy + res.S(24) };
                     if (vr.right > vr.left + res.S(20)) {
                         DrawTextW(hdc, vt.c_str(), -1, &vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -2336,12 +2644,16 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                     // 第 2 行：进度条（左侧）+ 内联「按此筛选」胶囊按钮（悬浮/选中时右侧呈现）
                     int barRight = showBtn ? std::max<int>(innerL + res.S(24), btnRc.left - res.S(10)) : innerR;
                     int barSpan = std::max<int>(1, barRight - innerL);
-                    int obW = static_cast<int>(std::round(barSpan * (static_cast<double>(ob.TotalBytes()) / static_cast<double>(maxOb))));
+                    double obRatio = (ob.TotalBytes() > 0)
+                        ? (static_cast<double>(ob.TotalBytes()) / static_cast<double>(maxOb))
+                        : (static_cast<double>(ob.failCount > 0 ? ob.failCount : ob.connCount) / static_cast<double>(maxObCnt));
+                    int obW = static_cast<int>(std::round(barSpan * std::clamp(obRatio, 0.0, 1.0)));
                     RECT oTrack = { innerL, cy + res.S(36), barRight, cy + res.S(40) };
                     DrawRoundRectAA(g, oTrack, res.Sf(2.0f), ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
                     if (obW > 0) {
+                        COLORREF obBarCol = (ob.TotalBytes() <= 0 && ob.failCount > 0) ? pal.dangerFg : semCol;
                         RECT oFill = { innerL, cy + res.S(36), std::min<int>(barRight, innerL + std::max<int>(res.S(4), obW)), cy + res.S(40) };
-                        DrawRoundRectAA(g, oFill, res.Sf(2.0f), ToGpColor(semCol), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+                        DrawRoundRectAA(g, oFill, res.Sf(2.0f), ToGpColor(obBarCol), Gdiplus::Color(0, 0, 0, 0), 0.0f);
                     }
 
                     if (showBtn) {
@@ -2367,7 +2679,12 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
             DrawTextW(hdc, relHdr.c_str(), -1, &rl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             cy += res.S(26);
 
-            int64_t maxRel = std::max<int64_t>(1, inspector_.relatedRows[0].TotalBytes());
+            int64_t maxRel = 1;
+            int64_t maxRelCnt = 1;
+            for (const auto& r0 : inspector_.relatedRows) {
+                maxRel = std::max(maxRel, r0.TotalBytes());
+                maxRelCnt = std::max(maxRelCnt, std::max(r0.failCount, r0.connCount));
+            }
             for (size_t i = 0; i < inspector_.relatedRows.size(); ++i) {
                 const auto& row = inspector_.relatedRows[i];
                 RECT rowRc = { x, cy, contentR, cy + res.S(66) };
@@ -2415,12 +2732,12 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                     SelectObject(hdc, res.fontSmall);
                     SetTextColor(hdc, pal.textSecondary);
                     RECT vr = { innerR - res.S(82), cy + res.S(7), innerR, cy + res.S(27) };
-                    DrawTextW(hdc, FormatBytesW(row.TotalBytes()).c_str(), -1, &vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    DrawTextW(hdc, FormatUsageOrEventLabelW(row.TotalBytes(), row.connCount, row.failCount).c_str(), -1, &vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
                     // 第 2 行：直连 / 代理分流节点徽标 + 右侧内联「按此筛选」按钮
                     RouteBadgeInfo rb = BuildRouteBadge(
                         row.proxyBytes, row.directBytes, row.systemBytes, row.rejectBytes,
-                        row.primaryOutbound, row.outboundSummary, pal);
+                        row.primaryOutbound, row.outboundSummary, pal, row.connCount, row.failCount);
                     int dSz = res.S(7);
                     Gdiplus::SolidBrush dBr(ToGpColor(rb.dotColor));
                     g.FillEllipse(&dBr, innerL, cy + res.S(31) + (res.S(18) - dSz) / 2, dSz, dSz);
@@ -2435,7 +2752,10 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                     }
 
                     // 底部直连/代理融合分段进度条
-                    int rw = static_cast<int>(std::round(innerW * (static_cast<double>(row.TotalBytes()) / static_cast<double>(maxRel))));
+                    double relRatio = (row.TotalBytes() > 0)
+                        ? (static_cast<double>(row.TotalBytes()) / static_cast<double>(maxRel))
+                        : (static_cast<double>(row.failCount > 0 ? row.failCount : row.connCount) / static_cast<double>(maxRelCnt));
+                    int rw = static_cast<int>(std::round(innerW * std::clamp(relRatio, 0.0, 1.0)));
                     RECT rTrack = { innerL, cy + res.S(57), innerR, cy + res.S(60) };
                     DrawRoundRectAA(g, rTrack, res.Sf(1.5f), ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
                     if (rw > 0) {
@@ -2685,7 +3005,7 @@ bool AnalyticsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
                 const auto& r = rows[idx];
                 switch (di->item.iSubItem) {
                     case 0: dispBuf_ = Utf8ToWide(r.name); break;
-                    case 1: dispBuf_ = FormatBytesW(r.TotalBytes()); break;
+                    case 1: dispBuf_ = FormatUsageOrEventLabelW(r.TotalBytes(), r.connCount, r.failCount); break;
                     case 2: dispBuf_ = FormatSharePercentW(r.sharePercent); break;
                     default: dispBuf_.clear(); break;
                 }
@@ -2753,7 +3073,7 @@ bool AnalyticsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
                             break;
                         }
                         case 1: dispBuf_ = Utf8ToWide(it.outbound); break;
-                        case 2: dispBuf_ = FormatBytesW(it.TotalBytes()); break;
+                        case 2: dispBuf_ = FormatUsageOrEventLabelW(it.TotalBytes(), it.connCount, it.failCount); break;
                         case 3: dispBuf_ = FormatSharePercentW(it.sharePercent); break;
                         case 4: dispBuf_ = FormatBytesW(it.downloadBytes); break;
                         case 5: dispBuf_ = FormatBytesW(it.uploadBytes); break;
@@ -2767,7 +3087,7 @@ bool AnalyticsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
                 switch (di->item.iSubItem) {
                     case 0: dispBuf_ = Utf8ToWide(dim == 6 ? LanDeviceService::FormatClientDisplay(r.name, false) : r.name); break;
                     case 1: dispBuf_ = Utf8ToWide(r.outboundSummary); break;
-                    case 2: dispBuf_ = FormatBytesW(r.TotalBytes()); break;
+                    case 2: dispBuf_ = FormatUsageOrEventLabelW(r.TotalBytes(), r.connCount, r.failCount); break;
                     case 3: dispBuf_ = FormatSharePercentW(r.sharePercent); break;
                     case 4: dispBuf_ = FormatBytesW(r.downloadBytes); break;
                     case 5: dispBuf_ = FormatBytesW(r.uploadBytes); break;
@@ -2933,18 +3253,30 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                     VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                     RouteBadgeInfo rb = BuildRouteBadge(
                         it.proxyBytes, it.directBytes, it.systemBytes, it.rejectBytes,
-                        it.primaryOutbound, it.outbound, pal);
+                        it.primaryOutbound, it.outbound, pal, it.connCount, it.failCount);
                     DrawRouteBadgeCell(cd->nmcd.hdc, cellRc, rb, host_.res->fontSmall, host_.res->dpi);
                     VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                     return CDRF_SKIPDEFAULT;
                 }
                 if (cd->iSubItem == 2) {
                     VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
-                    int64_t maxVal = treeNodes_.empty() ? 1 : std::max<int64_t>(1, treeNodes_[0].TotalBytes());
-                    double ratio = static_cast<double>(it.TotalBytes()) / static_cast<double>(maxVal);
-                    DrawStackedUsageBarCell(cd->nmcd.hdc, cellRc, ratio,
-                        it.proxyBytes, it.directBytes, it.systemBytes, it.rejectBytes,
-                        FormatBytesW(it.TotalBytes()), host_.res->fontRegular, host_.res->dpi);
+                    if (it.TotalBytes() > 0) {
+                        int64_t maxVal = 1;
+                        for (const auto& tn : treeNodes_) maxVal = std::max(maxVal, tn.TotalBytes());
+                        double ratio = static_cast<double>(it.TotalBytes()) / static_cast<double>(maxVal);
+                        DrawStackedUsageBarCell(cd->nmcd.hdc, cellRc, ratio,
+                            it.proxyBytes, it.directBytes, it.systemBytes, it.rejectBytes,
+                            FormatBytesW(it.TotalBytes()), host_.res->fontRegular, host_.res->dpi);
+                    } else {
+                        int64_t maxEvt = 1;
+                        for (const auto& tn : treeNodes_) maxEvt = std::max(maxEvt, std::max(tn.failCount, tn.connCount));
+                        int64_t curEvt = it.failCount > 0 ? it.failCount : it.connCount;
+                        double ratio = static_cast<double>(curEvt) / static_cast<double>(maxEvt);
+                        COLORREF barCol = (it.failCount > 0) ? pal.dangerFg : OutboundSemanticColor(it.primaryOutbound.empty() ? it.outbound : it.primaryOutbound, pal);
+                        COLORREF txtCol = (it.failCount > 0) ? pal.dangerFg : pal.textPrimary;
+                        DrawEventCountBarCell(cd->nmcd.hdc, cellRc, ratio, barCol, txtCol,
+                            FormatUsageOrEventLabelW(0, it.connCount, it.failCount), host_.res->fontRegular, host_.res->dpi);
+                    }
                     VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                     return CDRF_SKIPDEFAULT;
                 }
@@ -2986,18 +3318,28 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                 VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                 RouteBadgeInfo rb = BuildRouteBadge(
                     r.proxyBytes, r.directBytes, r.systemBytes, r.rejectBytes,
-                    r.primaryOutbound, r.outboundSummary, pal);
+                    r.primaryOutbound, r.outboundSummary, pal, r.connCount, r.failCount);
                 DrawRouteBadgeCell(cd->nmcd.hdc, cellRc, rb, host_.res->fontSmall, host_.res->dpi);
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
             if (cd->iSubItem == 2) {
                 VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
-                int64_t maxVal = std::max<int64_t>(1, flatMaxTotalBytes_);
-                double ratio = static_cast<double>(r.TotalBytes()) / static_cast<double>(maxVal);
-                DrawStackedUsageBarCell(cd->nmcd.hdc, cellRc, ratio,
-                    r.proxyBytes, r.directBytes, r.systemBytes, r.rejectBytes,
-                    FormatBytesW(r.TotalBytes()), host_.res->fontRegular, host_.res->dpi);
+                if (r.TotalBytes() > 0) {
+                    int64_t maxVal = std::max<int64_t>(1, flatMaxTotalBytes_);
+                    double ratio = static_cast<double>(r.TotalBytes()) / static_cast<double>(maxVal);
+                    DrawStackedUsageBarCell(cd->nmcd.hdc, cellRc, ratio,
+                        r.proxyBytes, r.directBytes, r.systemBytes, r.rejectBytes,
+                        FormatBytesW(r.TotalBytes()), host_.res->fontRegular, host_.res->dpi);
+                } else {
+                    int64_t maxEvt = std::max<int64_t>(1, flatMaxEventCount_);
+                    int64_t curEvt = r.failCount > 0 ? r.failCount : r.connCount;
+                    double ratio = static_cast<double>(curEvt) / static_cast<double>(maxEvt);
+                    COLORREF barCol = (r.failCount > 0) ? pal.dangerFg : OutboundSemanticColor(r.primaryOutbound.empty() ? r.outboundSummary : r.primaryOutbound, pal);
+                    COLORREF txtCol = (r.failCount > 0) ? pal.dangerFg : pal.textPrimary;
+                    DrawEventCountBarCell(cd->nmcd.hdc, cellRc, ratio, barCol, txtCol,
+                        FormatUsageOrEventLabelW(0, r.connCount, r.failCount), host_.res->fontRegular, host_.res->dpi);
+                }
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
@@ -3026,11 +3368,23 @@ LRESULT AnalyticsView::OnRouteCustomDraw(NMLVCUSTOMDRAW* cd) {
 
             if (cd->iSubItem == 1) {
                 VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
-                int64_t maxVal = rows.empty() ? 1 : std::max<int64_t>(1, rows[0].TotalBytes());
-                double ratio = static_cast<double>(r.TotalBytes()) / static_cast<double>(maxVal);
-                DrawStackedUsageBarCell(cd->nmcd.hdc, cellRc, ratio,
-                    r.proxyBytes, r.directBytes, r.systemBytes, r.rejectBytes,
-                    FormatBytesW(r.TotalBytes()), host_.res->fontRegular, host_.res->dpi);
+                if (r.TotalBytes() > 0) {
+                    int64_t maxVal = 1;
+                    for (const auto& rr : rows) maxVal = std::max(maxVal, rr.TotalBytes());
+                    double ratio = static_cast<double>(r.TotalBytes()) / static_cast<double>(maxVal);
+                    DrawStackedUsageBarCell(cd->nmcd.hdc, cellRc, ratio,
+                        r.proxyBytes, r.directBytes, r.systemBytes, r.rejectBytes,
+                        FormatBytesW(r.TotalBytes()), host_.res->fontRegular, host_.res->dpi);
+                } else {
+                    int64_t maxEvt = 1;
+                    for (const auto& rr : rows) maxEvt = std::max(maxEvt, std::max(rr.failCount, rr.connCount));
+                    int64_t curEvt = r.failCount > 0 ? r.failCount : r.connCount;
+                    double ratio = static_cast<double>(curEvt) / static_cast<double>(maxEvt);
+                    COLORREF barCol = (r.failCount > 0) ? pal.dangerFg : OutboundSemanticColor(r.primaryOutbound.empty() ? r.name : r.primaryOutbound, pal);
+                    COLORREF txtCol = (r.failCount > 0) ? pal.dangerFg : pal.textPrimary;
+                    DrawEventCountBarCell(cd->nmcd.hdc, cellRc, ratio, barCol, txtCol,
+                        FormatUsageOrEventLabelW(0, r.connCount, r.failCount), host_.res->fontRegular, host_.res->dpi);
+                }
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }

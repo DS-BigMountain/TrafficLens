@@ -519,7 +519,7 @@ struct ExpDlgState {
         bool hasProxy = (probeMode == ProbeMode::ProxyOnly || probeMode == ProbeMode::Dual);
         bool hasEtw = (probeMode == ProbeMode::EtwOnly || probeMode == ProbeMode::Dual);
         std::vector<std::string> s = { "ALL" };
-        if (hasProxy) { s.push_back("PROXY"); s.push_back("DIRECT"); }
+        if (hasProxy) { s.push_back("PROXY"); s.push_back("DIRECT"); s.push_back("REJECT"); s.push_back("ERROR"); }
         if (hasEtw) s.push_back("SYSTEM");
         return s;
     }
@@ -671,6 +671,8 @@ struct ExpDlgState {
                     if (h.tag == "PROXY") return Localization::TW("Toolbar.Scope.Proxy");
                     if (h.tag == "DIRECT") return Localization::TW("Toolbar.Scope.Direct");
                     if (h.tag == "SYSTEM") return Localization::TW("Toolbar.Scope.System");
+                    if (h.tag == "REJECT") return Localization::TW("Toolbar.Scope.Reject");
+                    if (h.tag == "ERROR") return Localization::TW("Toolbar.Scope.Error");
                     return Localization::TW("Toolbar.Scope.All");
                 });
 

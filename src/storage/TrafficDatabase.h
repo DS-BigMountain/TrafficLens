@@ -25,8 +25,25 @@ public:
     bool RecoveredFromCorruption() const { return recoveredFromCorruption_; }
 
     bool FlushBatch(
-        const std::unordered_map<TrafficBucketKey, BytePair, TrafficBucketKeyHash>& batch,
+        const std::unordered_map<TrafficBucketKey, TrafficMetrics, TrafficBucketKeyHash>& batch,
+        const std::vector<ConnectionEventRow>& events,
         const std::string& nowText);
+
+    std::vector<ConnectionEventRow> QueryConnectionEventsEpoch(
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope,
+        const std::string& searchKeyword = {},
+        const DrillFilter& drill = {},
+        int limit = 50) const;
+
+    // 针对尚未留存秒级事件明细的历史小时桶，返回按小时倒序的活跃时段回退记录
+    std::vector<ConnectionEventRow> QueryHourlyFallbackEventsEpoch(
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope,
+        const DrillFilter& drill = {},
+        int limit = 15) const;
 
     void CheckpointWal(bool truncate = false);
 
@@ -151,6 +168,7 @@ private:
     void CreateV3TablesLocked();
     void MigrateFromV1IfNeededLocked();
     void MigrateFromV2IfNeededLocked();
+    void MigrateToV4IfNeededLocked();
     void LoadDimCachesLocked();
     int64_t GetOrCreateDimIdLocked(
         const char* table,
@@ -159,6 +177,8 @@ private:
 
     static int SourceToId(const std::string& s);
     static const char* IdToSource(int id);
+    static int EventKindToId(const std::string& k);
+    static const char* IdToEventKind(int id);
     static int TypeToId(const std::string& t);
     static const char* IdToType(int id);
     static int ProtoToId(const std::string& p);

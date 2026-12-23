@@ -453,6 +453,9 @@ struct ProbeHealth {
     int activeFlows = 0;
     uint64_t droppedEvents = 0;
     bool usingWebSocket = false;
+    bool logsStreamConnected = false;
+    uint64_t parsedLogEvents = 0;
+    uint64_t parsedLogErrors = 0;
     int64_t lastSuccessEpochMs = 0;
 };
 
@@ -922,6 +925,13 @@ struct BytePair {
     int64_t down = 0;
 };
 
+struct TrafficMetrics {
+    int64_t up = 0;
+    int64_t down = 0;
+    int64_t connCount = 0;
+    int64_t failCount = 0;
+};
+
 struct TrafficDelta {
     int64_t hourEpoch = 0;
     std::string hourBucket;
@@ -939,6 +949,25 @@ struct TrafficDelta {
     std::string inboundType;
     int64_t uploadBytes = 0;
     int64_t downloadBytes = 0;
+    int64_t connCount = 0;
+    int64_t failCount = 0;
+};
+
+struct ConnectionEventRow {
+    int64_t id = 0;
+    int64_t timestampEpoch = 0;
+    std::string source;      // "proxy_log" | "process_proxy"
+    std::string eventKind;   // "DIAL_ERROR" | "REJECT" | "RELAY_ERROR"
+    std::string trafficType; // "PROXY" | "DIRECT" | "REJECT" | "SYSTEM"
+    std::string process;
+    std::string host;
+    std::string destIp;
+    int destPort = 0;
+    std::string protocol;
+    std::string rule;
+    std::string outbound;
+    std::string sourceIp;
+    std::string errorReason;
 };
 
 struct LiveConnectionRow {
@@ -995,6 +1024,7 @@ struct ProbeSnapshot {
     int64_t excludedEtwBytes = 0;
     std::vector<LiveConnectionRow> liveConnections;
     std::vector<TrafficDelta> deltas;
+    std::vector<ConnectionEventRow> events;
 };
 
 // 多维交叉下钻筛选上下文
@@ -1049,6 +1079,8 @@ struct AggregateRow {
     int64_t directBytes = 0;
     int64_t systemBytes = 0;
     int64_t rejectBytes = 0;
+    int64_t connCount = 0;
+    int64_t failCount = 0;
     double sharePercent = 0.0;
     std::string primaryOutbound;
     std::string outboundSummary;
@@ -1070,6 +1102,8 @@ struct CombinedTrafficRow {
     int64_t directBytes = 0;
     int64_t systemBytes = 0;
     int64_t rejectBytes = 0;
+    int64_t connCount = 0;
+    int64_t failCount = 0;
     double sharePercent = 0.0;
 
     int64_t TotalBytes() const { return uploadBytes + downloadBytes; }
@@ -1087,6 +1121,8 @@ struct ProcessTreeNode {
     int64_t directBytes = 0;
     int64_t systemBytes = 0;
     int64_t rejectBytes = 0;
+    int64_t connCount = 0;
+    int64_t failCount = 0;
     double sharePercent = 0.0;
     std::vector<CombinedTrafficRow> children;
 
@@ -1122,6 +1158,8 @@ struct DetailedFlowRow {
     std::string inboundType;
     int64_t uploadBytes = 0;
     int64_t downloadBytes = 0;
+    int64_t connCount = 0;
+    int64_t failCount = 0;
 
     int64_t TotalBytes() const { return uploadBytes + downloadBytes; }
     std::string EndpointText() const {
@@ -1145,6 +1183,8 @@ struct RawFlowExportRow {
     std::string inboundType;
     int64_t uploadBytes = 0;
     int64_t downloadBytes = 0;
+    int64_t connCount = 0;
+    int64_t failCount = 0;
 
     int64_t TotalBytes() const { return uploadBytes + downloadBytes; }
 };
@@ -1162,6 +1202,9 @@ struct OverviewStats {
     int64_t rejectDownloadBytes = 0;
     int64_t directBytes = 0;
     int64_t systemEtwBytes = 0;
+    int64_t totalConnCount = 0;
+    int64_t totalFailCount = 0;
+    int64_t rejectConnCount = 0;
 
     int64_t ProxyTotalBytes() const { return proxyUploadBytes + proxyDownloadBytes; }
     int64_t DirectTotalBytes() const {
@@ -1183,10 +1226,11 @@ struct DbStats {
     int64_t walSizeBytes = 0;
     int64_t hourlyRowCount = 0;
     int64_t dailyRowCount = 0;
+    int64_t eventRowCount = 0;
     int64_t processCount = 0;
     std::string firstSeenAt;
     std::string lastSeenAt;
-    int schemaVersion = 2;
+    int schemaVersion = 4;
     bool integrityOk = true;
     bool recoveredFromCorruption = false;
 };

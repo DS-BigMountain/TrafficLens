@@ -74,8 +74,8 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
         const char* dim = (req.mode == ExportMode::ProcessSummaryCsv) ? "process" : "host";
         auto rows = db.QueryTopByDimensionEpoch(dim, req.startEpoch, req.endEpoch, req.scope, {}, {}, 0);
         ofs << (req.mode == ExportMode::ProcessSummaryCsv
-            ? "Process,Outbounds,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n"
-            : "Host,Outbounds,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n");
+            ? "Process,Outbounds,ConnCount,FailCount,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n"
+            : "Host,Outbounds,ConnCount,FailCount,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n");
         char pctBuf[32];
         for (const auto& r : rows) {
             std::string name = (req.anonymize && req.mode == ExportMode::HostSummaryCsv)
@@ -83,6 +83,8 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
             std::snprintf(pctBuf, sizeof(pctBuf), "%.4f", r.sharePercent);
             ofs << CsvEscape(name) << ','
                 << CsvEscape(r.outboundSummary) << ','
+                << r.connCount << ','
+                << r.failCount << ','
                 << r.downloadBytes << ','
                 << r.uploadBytes << ','
                 << r.TotalBytes() << ','
@@ -111,7 +113,7 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
     if (req.mode == ExportMode::RawHourlyCsv) {
         const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
         ofs.write(reinterpret_cast<const char*>(bom), 3);
-        ofs << "HourBucket,Source,TrafficType,SourceIP,InboundType,InboundPort,Process,ProcessPath,Host,DestIP,DestPort,Protocol,Rule,Outbound,WatchRules,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n";
+        ofs << "HourBucket,Source,TrafficType,SourceIP,InboundType,InboundPort,Process,ProcessPath,Host,DestIP,DestPort,Protocol,Rule,Outbound,WatchRules,ConnCount,FailCount,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n";
     }
 
     char pctBuf[32];
@@ -159,7 +161,9 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
                     << "\",\"rule\":\"" << JsonEscape(f.rule)
                     << "\",\"outbound\":\"" << JsonEscape(f.outbound)
                     << "\",\"watchRules\":\"" << JsonEscape(matchedWatch)
-                    << "\",\"downBytes\":" << f.downloadBytes
+                    << "\",\"connCount\":" << f.connCount
+                    << ",\"failCount\":" << f.failCount
+                    << ",\"downBytes\":" << f.downloadBytes
                     << ",\"upBytes\":" << f.uploadBytes
                     << ",\"totalBytes\":" << total << "}\r\n";
             } else {
@@ -178,6 +182,8 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
                     << CsvEscape(f.rule) << ','
                     << CsvEscape(f.outbound) << ','
                     << CsvEscape(matchedWatch) << ','
+                    << f.connCount << ','
+                    << f.failCount << ','
                     << f.downloadBytes << ','
                     << f.uploadBytes << ','
                     << total << ','

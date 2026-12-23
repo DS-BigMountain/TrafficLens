@@ -62,6 +62,8 @@ private:
         int64_t directBytes = 0;
         int64_t systemBytes = 0;
         int64_t rejectBytes = 0;
+        int64_t connCount = 0;
+        int64_t failCount = 0;
         double sharePercent = 0.0;
         int childCount = 0;
 
@@ -116,6 +118,8 @@ private:
         int64_t directBytes = 0;
         int64_t systemBytes = 0;
         int64_t rejectBytes = 0;
+        int64_t connCount = 0;
+        int64_t failCount = 0;
         double sharePercent = 0.0;
 
         // 实体基础筛选条件与关联维度（同步驱动取证检视与去向策略分布）
@@ -127,6 +131,7 @@ private:
         std::vector<AggregateRow> inboundRows;
         std::vector<AggregateRow> outboundRows;
         std::vector<AggregateRow> relatedRows;
+        std::vector<ConnectionEventRow> recentEvents;
     };
 
     ViewHost& host_;
@@ -192,6 +197,7 @@ private:
     bool pendingInspectorFetch_ = false;
     std::vector<AggregateRow> flatRows_;
     int64_t flatMaxTotalBytes_ = 1;
+    int64_t flatMaxEventCount_ = 1;
     std::vector<ProcessTreeNode> treeNodes_;
     std::vector<FlatTreeItem> visibleTreeItems_;
     std::vector<std::string> rowKeys_;

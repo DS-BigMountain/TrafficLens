@@ -115,6 +115,14 @@ public:
         const DrillFilter& drill = {},
         int limit = 16) const;
 
+    std::vector<ConnectionEventRow> QueryConnectionEventsMerged(
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope,
+        const std::string& searchKeyword = {},
+        const DrillFilter& drill = {},
+        int limit = 30) const;
+
     std::vector<WatchStatRow> ComputeWatchStatsEpoch(
         std::optional<int64_t> startEpoch,
         std::optional<int64_t> endEpoch,
@@ -193,7 +201,9 @@ private:
     ProcessProxyEngine processProxy_;
 
     mutable std::mutex bufferMutex_;
-    std::unordered_map<TrafficBucketKey, BytePair, TrafficBucketKeyHash> pending_;
+    std::unordered_map<TrafficBucketKey, TrafficMetrics, TrafficBucketKeyHash> pending_;
+    std::deque<ConnectionEventRow> pendingEvents_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> recentDialErrors_;
 
     mutable std::mutex snapMutex_;
     std::unordered_map<std::string, ProbeSnapshot> latestSnapshots_;
@@ -227,14 +237,25 @@ private:
     void ApplyProbeMode(bool restartProxy = true, bool restartEtw = true);
     bool HasActiveRateAlertRules() const;
     void OnSnapshotAvailable(ProbeSnapshot snap);
+    void OnEventBatch(std::vector<TrafficDelta> deltas, std::vector<ConnectionEventRow> events);
+    void OnRelayFailureEvent(ConnectionEventRow ev);
     void SynthClockLoop();
     void EvaluateLiveAlerts();
     void FlushLoop();
     void RunAutoPruneIfNeeded(bool force);
 
-    std::unordered_map<TrafficBucketKey, BytePair, TrafficBucketKeyHash> SnapshotPending() const;
+    std::unordered_map<TrafficBucketKey, TrafficMetrics, TrafficBucketKeyHash> SnapshotPending() const;
+    std::vector<ConnectionEventRow> SnapshotPendingEvents() const;
     static bool MatchesBucketFilter(
         const TrafficBucketKey& k,
+        const TrafficMetrics& m,
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope,
+        const std::string& keyword,
+        const DrillFilter& drill);
+    static bool MatchesEventFilter(
+        const ConnectionEventRow& ev,
         std::optional<int64_t> startEpoch,
         std::optional<int64_t> endEpoch,
         const std::string& scope,

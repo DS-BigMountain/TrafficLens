@@ -1321,6 +1321,45 @@ void ProcessProxyEngine::RecordRuleActiveDelta(const std::string& ruleId, const 
     }
 }
 
+void ProcessProxyEngine::SetRelayFailureCallback(RelayFailureCallback cb) {
+    std::lock_guard<std::mutex> lock(failureCbMutex_);
+    relayFailureCb_ = std::move(cb);
+}
+
+void ProcessProxyEngine::EmitRelayFailureEvent(
+    const std::string& protocol,
+    const std::string& processName,
+    const std::string& host,
+    const std::string& destIp,
+    int destPort,
+    int socksPort,
+    const std::string& err) {
+    RelayFailureCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(failureCbMutex_);
+        cb = relayFailureCb_;
+    }
+    if (!cb) return;
+
+    ConnectionEventRow ev;
+    ev.timestampEpoch = CurrentUtcEpochSeconds();
+    ev.source = "process_proxy";
+    ev.eventKind = "RELAY_ERROR";
+    ev.trafficType = "PROXY";
+    ev.process = processName.empty() ? "<system/unknown>" : processName;
+    ev.destIp = destIp.empty() ? host : destIp;
+    ev.host = host.empty() ? ev.destIp : host;
+    if (ev.host.empty()) ev.host = "<unknown>";
+    if (ev.destIp.empty()) ev.destIp = ev.host;
+    ev.destPort = destPort;
+    ev.protocol = protocol.empty() ? "TCP" : protocol;
+    ev.rule = "ProcessProxy";
+    ev.outbound = (socksPort > 0) ? ("SOCKS5:" + std::to_string(socksPort)) : "SOCKS5";
+    ev.sourceIp = "127.0.0.1";
+    ev.errorReason = err.empty() ? "SOCKS5 relay failed" : err;
+    cb(std::move(ev));
+}
+
 void ProcessProxyEngine::RecordRuleFail(const std::string& ruleId, const std::string& groupId, const std::string& err) {
     relayFailCount_.fetch_add(1, std::memory_order_relaxed);
     {
@@ -3261,7 +3300,12 @@ ProcessProxyEngine::FrameAction ProcessProxyEngine::ProcessOutboundTcpFrame(
         // 若本地 IPv6 反射监听器不可用：FailClosed 丢弃 SYN 促发 Happy Eyeballs 退回已代理 IPv4，防止 IPv6 直连泄漏
         if (relayPort == 0) {
             if (policy == ProcessProxyFailPolicy::FailClosed) {
-                RecordRuleFail(dec.ruleId, dec.groupId, "IPv6 local TCP relay unavailable (Fail-Closed blocked)");
+                const std::string blockErr = "IPv6 local TCP relay unavailable (Fail-Closed blocked)";
+                RecordRuleFail(dec.ruleId, dec.groupId, blockErr);
+                char ipStr[INET6_ADDRSTRLEN]{};
+                std::string destIpTxt = inet_ntop(isIpv6 ? AF_INET6 : AF_INET, curDstIp.data(), ipStr, sizeof(ipStr)) ? ipStr : "";
+                std::string dnsHost = LookupDnsDomain(pid, isIpv6, curDstIp);
+                EmitRelayFailureEvent("TCP", procName, dnsHost, destIpTxt, static_cast<int>(dstPort), dec.targetSocksPort, blockErr);
                 return FrameAction::Consumed;
             }
             return FrameAction::ToAdapter;
@@ -3708,7 +3752,11 @@ void ProcessProxyEngine::HandleTcpRelayHandshake(const TcpHandshakeTask& task) {
     };
 
     if (activeTcpFlows_.load(std::memory_order_relaxed) >= kMaxActiveTcpFlows) {
-        RecordRuleFail(nat.ruleId, nat.groupId, "Max concurrent TCP relay flows limit reached");
+        const std::string limErr = "Max concurrent TCP relay flows limit reached";
+        RecordRuleFail(nat.ruleId, nat.groupId, limErr);
+        char ipStr[INET6_ADDRSTRLEN]{};
+        std::string destIpTxt = inet_ntop(nat.isIpv6 ? AF_INET6 : AF_INET, nat.origDstIp.data(), ipStr, sizeof(ipStr)) ? ipStr : "";
+        EmitRelayFailureEvent("TCP", nat.processName, LookupDnsDomain(nat.pid, nat.isIpv6, nat.origDstIp), destIpTxt, static_cast<int>(nat.origDstPort), nat.socksPortOverride, limErr);
         UntrackRelaySocket(clientSock);
         closesocket(clientSock);
         markNatClosing();
@@ -3770,6 +3818,9 @@ void ProcessProxyEngine::HandleTcpRelayHandshake(const TcpHandshakeTask& task) {
     if (proxySock == INVALID_SOCKET) {
         if (connErr.empty()) connErr = "TCP connect failed (" + socksHost + ":" + std::to_string(socksPort) + ")";
         OnUpstreamFailure(static_cast<uint16_t>(std::clamp(socksPort, 0, 65535)), nat.ruleId, nat.groupId, connErr);
+        char ipStr[INET6_ADDRSTRLEN]{};
+        std::string destIpTxt = inet_ntop(nat.isIpv6 ? AF_INET6 : AF_INET, nat.origDstIp.data(), ipStr, sizeof(ipStr)) ? ipStr : "";
+        EmitRelayFailureEvent("TCP", nat.processName, connectDomain, destIpTxt, static_cast<int>(nat.origDstPort), socksPort, connErr);
         UntrackRelaySocket(clientSock);
         closesocket(clientSock);
         markNatClosing();
@@ -3858,8 +3909,11 @@ void ProcessProxyEngine::HandleTcpRelayHandshake(const TcpHandshakeTask& task) {
     }
 
     if (!ok) {
-        OnUpstreamFailure(static_cast<uint16_t>(std::clamp(socksPort, 0, 65535)), nat.ruleId, nat.groupId,
-            hsErr.empty() ? "SOCKS5 CONNECT failed" : hsErr);
+        const std::string failReason = hsErr.empty() ? "SOCKS5 CONNECT failed" : hsErr;
+        OnUpstreamFailure(static_cast<uint16_t>(std::clamp(socksPort, 0, 65535)), nat.ruleId, nat.groupId, failReason);
+        char ipStr[INET6_ADDRSTRLEN]{};
+        std::string destIpTxt = inet_ntop(nat.isIpv6 ? AF_INET6 : AF_INET, nat.origDstIp.data(), ipStr, sizeof(ipStr)) ? ipStr : "";
+        EmitRelayFailureEvent("TCP", nat.processName, connectDomain, destIpTxt, static_cast<int>(nat.origDstPort), socksPort, failReason);
         UnregisterAttribution(false, relayLocalPort);
         UntrackRelaySocket(proxySock);
         UntrackRelaySocket(clientSock);
@@ -4346,11 +4400,25 @@ void ProcessProxyEngine::UdpSetupWorkerLoop() {
                 closesocket(ctrlSock);
             }
             if (udpSock != INVALID_SOCKET) closesocket(udpSock);
-            OnUpstreamFailure(static_cast<uint16_t>(std::clamp(socksPort, 0, 65535)), sess->ruleId, sess->groupId,
-                err.empty() ? "SOCKS5 UDP ASSOCIATE failed" : err);
-            std::lock_guard<std::mutex> ioLock(sess->ioMutex);
-            sess->failed = true;
-            sess->pendingQueue.clear();
+            const std::string udpErr = err.empty() ? "SOCKS5 UDP ASSOCIATE failed" : err;
+            OnUpstreamFailure(static_cast<uint16_t>(std::clamp(socksPort, 0, 65535)), sess->ruleId, sess->groupId, udpErr);
+            std::string udpDestIp, udpHost;
+            int udpDestPort = 0;
+            {
+                std::lock_guard<std::mutex> ioLock(sess->ioMutex);
+                if (!sess->pendingQueue.empty()) {
+                    const auto& firstPkt = sess->pendingQueue.front();
+                    char ipStr[INET6_ADDRSTRLEN]{};
+                    if (inet_ntop(sess->isIpv6 ? AF_INET6 : AF_INET, firstPkt.origDstIp.data(), ipStr, sizeof(ipStr))) {
+                        udpDestIp = ipStr;
+                    }
+                    udpDestPort = static_cast<int>(firstPkt.origDstPort);
+                    udpHost = LookupDnsDomain(sess->pid, sess->isIpv6, firstPkt.origDstIp);
+                }
+                sess->failed = true;
+                sess->pendingQueue.clear();
+            }
+            EmitRelayFailureEvent("UDP", sess->processName, udpHost, udpDestIp, udpDestPort, socksPort, udpErr);
             continue;
         }
 

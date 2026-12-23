@@ -1054,6 +1054,13 @@ void EtwNetworkProbe::EmitLoop() {
             int inPort = isRemoteClientInbound ? static_cast<int>(k.localPort) : 0;
             int cKindInt = isRemoteClientInbound ? static_cast<int>(peerKind) : 0;
 
+            auto& cum = recentCumulative_[k];
+            bool isNewFlow = (cum.startedEpochSec == 0);
+            if (isNewFlow) cum.startedEpochSec = nowEpochSec;
+            cum.up += val.up;
+            cum.down += val.down;
+            cum.lastSeen = nowSteady;
+
             const char* protoStr = k.isUdp ? "UDP" : "TCP";
             TrafficDelta td;
             td.hourEpoch = hourEpoch;
@@ -1072,13 +1079,27 @@ void EtwNetworkProbe::EmitLoop() {
             td.inboundType = "ETW";
             td.uploadBytes = val.up;
             td.downloadBytes = val.down;
+            td.connCount = isNewFlow ? 1 : 0;
+            td.failCount = 0;
             snap.deltas.push_back(std::move(td));
 
-            auto& cum = recentCumulative_[k];
-            if (cum.startedEpochSec == 0) cum.startedEpochSec = nowEpochSec;
-            cum.up += val.up;
-            cum.down += val.down;
-            cum.lastSeen = nowSteady;
+            if (isNewFlow && snap.events.size() < 48) {
+                ConnectionEventRow evRow;
+                evRow.timestampEpoch = nowEpochSec;
+                evRow.source = "etw";
+                evRow.eventKind = "CONNECTED";
+                evRow.trafficType = "SYSTEM";
+                evRow.process = procName;
+                evRow.host = ipText;
+                evRow.destIp = ipText;
+                evRow.destPort = static_cast<int>(k.destPort);
+                evRow.protocol = protoStr;
+                evRow.rule = "ETW-Kernel";
+                evRow.outbound = "SYSTEM";
+                evRow.sourceIp = srcIpStr;
+                evRow.errorReason = "ETW";
+                snap.events.push_back(std::move(evRow));
+            }
 
             LiveConnectionRow lr;
             lr.source = "etw";

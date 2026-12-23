@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -61,6 +62,8 @@ public:
     void OnSocketClosed(bool isUdp, bool isIpv6, uint16_t localPortHostOrder);
 
     // 按规则/分组遥测快照、单端口 SOCKS5 探活及驱动服务运维
+    using RelayFailureCallback = std::function<void(ConnectionEventRow)>;
+    void SetRelayFailureCallback(RelayFailureCallback cb);
     ProcessProxyTelemetrySnapshot GetRuleTelemetrySnapshot() const;
 
     static std::pair<bool, std::string> TestSocks5Gateway(
@@ -553,9 +556,19 @@ private:
     bool ResolveDnsRewriteTarget(bool origIsIpv6, bool& outTargetIsIpv6, std::array<uint8_t, 16>& outIp, uint16_t& outPort) const;
 
     // 分规则遥测记录
+    mutable std::mutex failureCbMutex_;
+    RelayFailureCallback relayFailureCb_;
     void RecordRuleHit(const std::string& ruleId, const std::string& groupId, const std::string& procName);
     void RecordRuleActiveDelta(const std::string& ruleId, const std::string& groupId, int delta);
     void RecordRuleFail(const std::string& ruleId, const std::string& groupId, const std::string& err);
+    void EmitRelayFailureEvent(
+        const std::string& protocol,
+        const std::string& processName,
+        const std::string& host,
+        const std::string& destIp,
+        int destPort,
+        int socksPort,
+        const std::string& err);
 
     // 二层帧分类与重写
     FrameAction ProcessOutboundFrame(BoundAdapter* adapter, ndisrd::IntermediateBuffer& ibuf);
