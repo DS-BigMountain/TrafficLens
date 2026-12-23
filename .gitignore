@@ -1,4 +1,3 @@
-# C++ / CMake / MSVC 构建缓存与中间文件
 build/
 out/
 .vs/
@@ -17,11 +16,9 @@ cmake_install.cmake
 *.suo
 *.cache
 
-# 交付包与发布产物
 __release_packages__/
 *.exe
 
-# 运行态数据、日志与锁文件
 *.db
 *.db-wal
 *.db-shm
@@ -31,7 +28,6 @@ __release_packages__/
 *.pid
 config.json
 
-# 与项目构建无关的测试文件、测试脚本与临时目录
 tests/
 test/
 scripts/
@@ -54,14 +50,12 @@ scratch/
 tmp/
 temp/
 
-# 与项目构建无关的草稿与过程文档（仅保留根目录 README）
 docs/
 notes/
 *.md
 !README.md
 !README_EN.md
 
-# 操作系统缓存文件
 Thumbs.db
 Desktop.ini
 .DS_Store
