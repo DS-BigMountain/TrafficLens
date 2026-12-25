@@ -24,7 +24,7 @@ TrafficLens breaks traffic back down by process, destination address, proxy vers
 
 - Natively supports Windows system-level (ETW) capture (core-agnostic and compatible with all proxy clients) alongside standard external proxy controller APIs (compatible with Clash / Mihomo, sing-box, and other cores exposing an external controller API). Running both simultaneously triggers automatic deduplication so proxy-core and TUN traffic are not counted twice.
 - Tracks external devices independently when sharing a proxy over a mobile hotspot or LAN, without merging them into local host usage.
-- Supports terminating active connections directly; historical auditing covers normal connections, sub-second ephemeral flows, rule rejections, and dial or relay failures, with filtering by process, domain, device, port, outbound, and error scope alongside proxy-to-direct ratios, connection/failure counts, and a second-level Connection Timeline in the Inspector showing timestamps, matched rules, and error details.
+- Supports terminating active connections directly; Traffic Audit combines a unified Logs view (aggregating live core logs and historical connection traces with log-level filtering) with multi-dimensional auditing across normal connections, sub-second ephemeral flows, rule rejections, and dial or relay failures, supporting stacked multi-keyword search with highlighting, proportional proxy-to-direct bars, and a second-level Connection Timeline in the Inspector.
 - Allows watch rules on specific ports, subnets, or applications with daily quota or live rate thresholds that trigger system notifications when exceeded.
 - Generates copy-ready routing rules for Clash / Mihomo, sing-box, Surge / Loon, or V2Ray / Xray directly from audit records when misrouted targets are spotted.
 - Keeps all data local with anonymized export, backup, and scheduled cleanup, along with light/dark themes and system tray residency; closing to the tray releases UI resources to reduce background memory usage.
@@ -56,6 +56,12 @@ With TUN mode disabled in your proxy client, transparently route selected applic
   - Shortcuts: `Ctrl+1`–`6` switch views, `Ctrl+F` focuses search, `F5` refreshes, `Space` pauses/resumes live flows, and `Esc` clears filters.
 
 ## More Screenshots
+
+<p align="center">
+  <img src="Assets/screenshots/en/logs.png" alt="Unified Traffic Logs" />
+  <br />
+  <sub>Unified Logs: aggregate live proxy core logs and historical connection traces with level and multi-keyword filtering</sub>
+</p>
 
 <p align="center">
   <img src="Assets/screenshots/en/audit.png" alt="Traffic Audit" />
