@@ -332,18 +332,18 @@ void SettingsView::Layout(const RECT& rc) {
     if (W <= 0 || H <= 0) return;
 
     // 1. 顶部水平下划线标签条
-    int tabH = res.S(36);
+    int tabH = res.S(40);
     rcTabBar_ = { rc.left, rc.top, rc.right, rc.top + tabH };
     int tx = rc.left;
     HDC hdc = GetDC(host_.hwnd);
     HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontMedium) : nullptr;
     auto measureMedW = [&](const std::wstring& lbl, int minW, int padTotal) {
-        SIZE sz{ minW, res.S(18) };
+        SIZE sz{ minW, res.S(20) };
         if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
         return std::max<int>(minW, static_cast<int>(sz.cx) + padTotal);
     };
     for (int i = 0; i < 4; ++i) {
-        int tw = measureMedW(Localization::TW(kCatKeys[i]), res.S(76), res.S(24));
+        int tw = measureMedW(Localization::TW(kCatKeys[i]), res.S(84), res.S(28));
         rcCatBtns_[i] = { tx, rc.top, tx + tw, rc.top + tabH };
         tx += tw + res.S(6);
     }
@@ -353,115 +353,115 @@ void SettingsView::Layout(const RECT& rc) {
     int pad = res.S(20);
     int px = rcPanel_.left + pad;
     int pr = rcPanel_.right - pad;
-    int labelW = res.S(175);
+    int labelW = res.S(195);
     int ctlX = px + labelW;
     int gap = res.S(12);
 
     // ===== Cat 0: 3 张分组规格卡片（无大片空白） =====
     {
         int y = rcPanel_.top;
-        int c1H = res.S(136);
+        int c1H = res.S(152);
         rcCardDisplay_ = { rcPanel_.left, y, rcPanel_.right, y + c1H };
-        int pillH = res.S(30);
-        int pillW = std::max<int>(res.S(98), std::max(measureMedW(L"简体中文", res.S(72), res.S(24)), measureMedW(L"English", res.S(72), res.S(24))));
-        int ry = y + res.S(46);
+        int pillH = res.S(34);
+        int pillW = std::max<int>(res.S(106), std::max(measureMedW(L"简体中文", res.S(80), res.S(28)), measureMedW(L"English", res.S(80), res.S(28))));
+        int ry = y + res.S(50);
         rcLangBtns_[0] = { ctlX, ry, ctlX + pillW, ry + pillH };
         rcLangBtns_[1] = { ctlX + pillW + res.S(8), ry, ctlX + pillW * 2 + res.S(8), ry + pillH };
-        ry += res.S(44);
-        int tW = std::max<int>(res.S(92), std::max({
-            measureMedW(Localization::TW("Settings.Theme.System"), res.S(72), res.S(24)),
-            measureMedW(Localization::TW("Settings.Theme.Light"), res.S(72), res.S(24)),
-            measureMedW(Localization::TW("Settings.Theme.Dark"), res.S(72), res.S(24))
+        ry += res.S(48);
+        int tW = std::max<int>(res.S(100), std::max({
+            measureMedW(Localization::TW("Settings.Theme.System"), res.S(80), res.S(28)),
+            measureMedW(Localization::TW("Settings.Theme.Light"), res.S(80), res.S(28)),
+            measureMedW(Localization::TW("Settings.Theme.Dark"), res.S(80), res.S(28))
         }));
         for (int i = 0; i < 3; ++i) {
             rcThemeBtns_[i] = { ctlX + i * (tW + res.S(8)), ry, ctlX + i * (tW + res.S(8)) + tW, ry + pillH };
         }
 
         y = rcCardDisplay_.bottom + gap;
-        int c2H = res.S(200);
+        int c2H = res.S(220);
         rcCardBehavior_ = { rcPanel_.left, y, rcPanel_.right, y + c2H };
-        int ty = y + res.S(46);
-        int tglW = res.S(38);
-        int tglH = res.S(20);
-        rcTglMinTray_  = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(36);
-        rcTglRemWin_   = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(36);
-        rcTglAuto_     = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(36);
+        int ty = y + res.S(50);
+        int tglW = res.S(40);
+        int tglH = res.S(22);
+        rcTglMinTray_  = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(40);
+        rcTglRemWin_   = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(40);
+        rcTglAuto_     = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(40);
         rcTglElevAuto_ = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH };
 
         y = rcCardBehavior_.bottom + gap;
-        int c3H = res.S(124);
+        int c3H = res.S(136);
         rcCardPrivilege_ = { rcPanel_.left, y, rcPanel_.right, y + c3H };
         if (btnElevate_) {
-            VirtualListView::SetChildRect(btnElevate_, ctlX + res.S(140), y + res.S(45), res.S(136), res.S(32));
+            VirtualListView::SetChildRect(btnElevate_, ctlX + res.S(156), y + res.S(48), res.S(152), res.S(34));
         }
     }
 
     // ===== Cat 1: Probes & Dedup =====
     {
-        int y = rcPanel_.top + res.S(52);
-        int pillH = res.S(30);
-        int pW = std::max<int>(res.S(96), std::max({
-            measureMedW(Localization::TW("Settings.Probe.ProxyShort"), res.S(72), res.S(24)),
-            measureMedW(Localization::TW("Settings.Probe.EtwShort"), res.S(72), res.S(24)),
-            measureMedW(Localization::TW("Settings.Probe.DualShort"), res.S(72), res.S(24))
+        int y = rcPanel_.top + res.S(54);
+        int pillH = res.S(34);
+        int pW = std::max<int>(res.S(104), std::max({
+            measureMedW(Localization::TW("Settings.Probe.ProxyShort"), res.S(80), res.S(28)),
+            measureMedW(Localization::TW("Settings.Probe.EtwShort"), res.S(80), res.S(28)),
+            measureMedW(Localization::TW("Settings.Probe.DualShort"), res.S(80), res.S(28))
         }));
         for (int i = 0; i < 3; ++i) {
             rcProbeBtns_[i] = { ctlX + i * (pW + res.S(8)), y, ctlX + i * (pW + res.S(8)) + pW, y + pillH };
         }
 
-        y += res.S(46);
-        int eW0 = measureMedW(Localization::TW("Settings.AutoPipe"), res.S(132), res.S(26));
-        int eW1 = measureMedW(Localization::TW("Settings.ManualTcp"), res.S(132), res.S(26));
-        int eW = std::max<int>(res.S(155), std::max(eW0, eW1));
+        y += res.S(50);
+        int eW0 = measureMedW(Localization::TW("Settings.AutoPipe"), res.S(142), res.S(28));
+        int eW1 = measureMedW(Localization::TW("Settings.ManualTcp"), res.S(142), res.S(28));
+        int eW = std::max<int>(res.S(168), std::max(eW0, eW1));
         rcEndpointBtns_[0] = { ctlX, y, ctlX + eW, y + pillH };
         rcEndpointBtns_[1] = { ctlX + eW + res.S(8), y, ctlX + eW * 2 + res.S(8), y + pillH };
 
-        y += res.S(46);
-        int hostW = res.S(180);
-        int portW = res.S(86);
-        int secW = std::clamp<int>(static_cast<int>(pr - (ctlX + hostW + portW + res.S(16))), res.S(150), res.S(240));
+        y += res.S(50);
+        int hostW = res.S(190);
+        int portW = res.S(92);
+        int secW = std::clamp<int>(static_cast<int>(pr - (ctlX + hostW + portW + res.S(16))), res.S(160), res.S(250));
         rcHostBox_ = { ctlX, y, ctlX + hostW, y + pillH };
         rcPortBox_ = { rcHostBox_.right + res.S(8), y, rcHostBox_.right + res.S(8) + portW, y + pillH };
         rcSecretBox_ = { rcPortBox_.right + res.S(8), y, rcPortBox_.right + res.S(8) + secW, y + pillH };
-        rcSecretEye_ = { rcSecretBox_.right - res.S(26), y + res.S(4), rcSecretBox_.right - res.S(4), y + pillH - res.S(4) };
+        rcSecretEye_ = { rcSecretBox_.right - res.S(28), y + res.S(5), rcSecretBox_.right - res.S(4), y + pillH - res.S(5) };
 
-        int editH = res.S(20);
+        int editH = res.S(24);
         int editOff = (pillH - editH) / 2;
         if (editHost_) VirtualListView::SetChildRect(editHost_, rcHostBox_.left + res.S(10), y + editOff, hostW - res.S(20), editH);
         if (editPort_) VirtualListView::SetChildRect(editPort_, rcPortBox_.left + res.S(10), y + editOff, portW - res.S(20), editH);
-        if (editSecret_) VirtualListView::SetChildRect(editSecret_, rcSecretBox_.left + res.S(10), y + editOff, std::max<int>(40, secW - res.S(40)), editH);
+        if (editSecret_) VirtualListView::SetChildRect(editSecret_, rcSecretBox_.left + res.S(10), y + editOff, std::max<int>(40, secW - res.S(42)), editH);
 
-        y += res.S(42);
-        if (btnTestConn_) VirtualListView::SetChildRect(btnTestConn_, ctlX, y, res.S(120), res.S(32));
+        y += res.S(46);
+        if (btnTestConn_) VirtualListView::SetChildRect(btnTestConn_, ctlX, y, res.S(134), res.S(34));
 
-        y += res.S(44);
-        int tglW = res.S(38);
-        int tglH = res.S(20);
-        rcTglWs_        = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(36);
-        rcTglDedup_     = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(36);
-        rcTglIgnoreLan_ = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(40);
+        y += res.S(48);
+        int tglW = res.S(40);
+        int tglH = res.S(22);
+        rcTglWs_        = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(38);
+        rcTglDedup_     = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(38);
+        rcTglIgnoreLan_ = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(42);
 
-        int ppW = res.S(92);
-        for (int i = 0; i < 3; ++i) ppW = std::max<int>(ppW, measureMedW(kPollPresets[i].label, res.S(76), res.S(24)));
+        int ppW = res.S(100);
+        for (int i = 0; i < 3; ++i) ppW = std::max<int>(ppW, measureMedW(kPollPresets[i].label, res.S(84), res.S(26)));
         for (int i = 0; i < 3; ++i) {
             rcPollBtns_[i] = { ctlX + i * (ppW + res.S(8)), y, ctlX + i * (ppW + res.S(8)) + ppW, y + pillH };
         }
 
-        y += res.S(48);
-        if (btnSaveProbes_) VirtualListView::SetChildRect(btnSaveProbes_, ctlX, y, res.S(120), res.S(34));
-        if (btnReconnect_) VirtualListView::SetChildRect(btnReconnect_, ctlX + res.S(130), y, res.S(136), res.S(34));
+        y += res.S(52);
+        if (btnSaveProbes_) VirtualListView::SetChildRect(btnSaveProbes_, ctlX, y, res.S(134), res.S(36));
+        if (btnReconnect_) VirtualListView::SetChildRect(btnReconnect_, ctlX + res.S(144), y, res.S(150), res.S(36));
     }
 
     // ===== Cat 2: Storage & Data =====
     {
-        int y = rcPanel_.top + res.S(52);
-        rcDbStatsBox_ = { px, y, pr, y + res.S(76) };
+        int y = rcPanel_.top + res.S(54);
+        rcDbStatsBox_ = { px, y, pr, y + res.S(84) };
         y = rcDbStatsBox_.bottom + res.S(20);
 
-        int pH = res.S(30);
+        int pH = res.S(34);
         int pX = ctlX;
         for (int i = 0; i < 6; ++i) {
-            int pW = std::max<int>(res.S(68), measureMedW(Localization::TW(kAutoPruneKeys[i]), res.S(56), res.S(20)));
+            int pW = std::max<int>(res.S(76), measureMedW(Localization::TW(kAutoPruneKeys[i]), res.S(64), res.S(24)));
             rcPrunePills_[i] = { pX, y, pX + pW, y + pH };
             pX += pW + res.S(6);
         }
@@ -470,35 +470,35 @@ void SettingsView::Layout(const RECT& rc) {
             ReleaseDC(host_.hwnd, hdc);
         }
 
-        y += res.S(50);
-        rcPruneDateBox_ = { ctlX, y, ctlX + res.S(148), y + pH };
-        if (btnPruneNow_) VirtualListView::SetChildRect(btnPruneNow_, rcPruneDateBox_.right + res.S(10), y, res.S(112), pH);
-
         y += res.S(54);
+        rcPruneDateBox_ = { ctlX, y, ctlX + res.S(162), y + pH };
+        if (btnPruneNow_) VirtualListView::SetChildRect(btnPruneNow_, rcPruneDateBox_.right + res.S(10), y, res.S(126), pH);
+
+        y += res.S(58);
         int bx = px;
-        int bH = res.S(34);
+        int bH = res.S(36);
         auto place = [&](HWND b, int w) {
             if (bx + w > pr) { bx = px; y += bH + res.S(10); }
             if (b) VirtualListView::SetChildRect(b, bx, y, w, bH);
             bx += w + res.S(10);
         };
-        place(btnBackupDb_, res.S(122));
-        place(btnRestoreDb_, res.S(122));
-        place(btnExportCfg_, res.S(120));
-        place(btnImportCfg_, res.S(120));
-        place(btnOpenDir_, res.S(136));
-        place(btnClearDb_, res.S(122));
+        place(btnBackupDb_, res.S(136));
+        place(btnRestoreDb_, res.S(136));
+        place(btnExportCfg_, res.S(134));
+        place(btnImportCfg_, res.S(134));
+        place(btnOpenDir_, res.S(152));
+        place(btnClearDb_, res.S(136));
     }
 
     // ===== Cat 3: Diagnostics & Logs =====
     {
-        int y = rcPanel_.top + res.S(52);
-        rcDiagSummaryBox_ = { px, y, pr, y + res.S(96) };
+        int y = rcPanel_.top + res.S(54);
+        rcDiagSummaryBox_ = { px, y, pr, y + res.S(108) };
         int btnY = rcDiagSummaryBox_.bottom + res.S(12);
-        if (btnDiagReconnect_) VirtualListView::SetChildRect(btnDiagReconnect_, px, btnY, res.S(136), res.S(32));
-        if (btnExportDiag_) VirtualListView::SetChildRect(btnExportDiag_, px + res.S(146), btnY, res.S(144), res.S(32));
+        if (btnDiagReconnect_) VirtualListView::SetChildRect(btnDiagReconnect_, px, btnY, res.S(150), res.S(36));
+        if (btnExportDiag_) VirtualListView::SetChildRect(btnExportDiag_, px + res.S(160), btnY, res.S(158), res.S(36));
 
-        int lvTop = btnY + res.S(42);
+        int lvTop = btnY + res.S(46);
         if (lvLogs_) {
             int lvW = std::max<int>(10, static_cast<int>(rcPanel_.right - rcPanel_.left - res.S(2)));
             VirtualListView::SetChildRect(lvLogs_,
@@ -718,6 +718,12 @@ void SettingsView::RunImportConfig() {
         return;
     }
     AppConfig prev = host_.coordinator->GetConfig();
+    if (!imported.windowPlacement.valid && prev.windowPlacement.valid) {
+        imported.windowPlacement = prev.windowPlacement;
+    }
+    if (imported.columnWidths.empty() && !prev.columnWidths.empty()) {
+        imported.columnWidths = prev.columnWidths;
+    }
     bool langChanged = (prev.language != imported.language);
     bool themeChanged = (prev.themeMode != imported.themeMode);
     host_.coordinator->UpdateConfig(imported);
@@ -819,14 +825,14 @@ void SettingsView::PaintGeneralPanel(HDC hdc, Gdiplus::Graphics& g) {
     const auto& acc = ThemeManager::Accent();
     int pad = res.S(20);
     int px = rcPanel_.left + pad;
-    int labelW = res.S(165);
+    int labelW = res.S(185);
     SetBkMode(hdc, TRANSPARENT);
 
     auto drawCardHeader = [&](const RECT& card, const char* key) {
         DrawElevatedCard(g, card, res.Sf(6.0f));
         HGDIOBJ f = SelectObject(hdc, res.fontSection);
         SetTextColor(hdc, pal.textPrimary);
-        RECT hdr = { card.left + pad, card.top + res.S(12), card.right - pad, card.top + res.S(36) };
+        RECT hdr = { card.left + pad, card.top + res.S(12), card.right - pad, card.top + res.S(40) };
         DrawTextW(hdc, Localization::TW(key).c_str(), -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         SelectObject(hdc, f);
     };
@@ -834,16 +840,16 @@ void SettingsView::PaintGeneralPanel(HDC hdc, Gdiplus::Graphics& g) {
     auto drawLabel = [&](int y, const char* key) {
         HGDIOBJ f = SelectObject(hdc, res.fontRegular);
         SetTextColor(hdc, pal.textSecondary);
-        RECT lr = { px, y, px + labelW, y + res.S(30) };
+        RECT lr = { px, y, px + labelW, y + res.S(34) };
         DrawTextW(hdc, Localization::TW(key).c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         SelectObject(hdc, f);
     };
 
     auto drawOption = [&](const RECT& r, const std::wstring& txt, bool active, int pid) {
         bool hov = (hoveredPill_ == pid);
-        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurface);
+        Gdiplus::Color bg = (!active && hov) ? ToGpColor(pal.bgHover) : Gdiplus::Color(0, 0, 0, 0);
         COLORREF bd = active ? acc.base : pal.borderStrong;
-        DrawRoundRectAA(g, r, res.Sf(6.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
+        DrawRoundRectAA(g, r, res.Sf(6.0f), bg, ToGpColor(bd), 1.0f);
         HGDIOBJ f = SelectObject(hdc, active ? res.fontMedium : res.fontRegular);
         SetTextColor(hdc, active ? acc.base : pal.textBody);
         RECT tr{ r.left + res.S(6), r.top, r.right - res.S(6), r.bottom };
@@ -879,19 +885,19 @@ void SettingsView::PaintGeneralPanel(HDC hdc, Gdiplus::Graphics& g) {
 
     // 卡片 3：采集权限
     drawCardHeader(rcCardPrivilege_, "Settings.CardPrivilege");
-    int py = rcCardPrivilege_.top + res.S(46);
+    int py = rcCardPrivilege_.top + res.S(48);
     drawLabel(py, "Settings.PrivilegeLabel");
-    int ctlX = px + res.S(175);
-    RECT badgeRc = { ctlX, py + res.S(2), ctlX + res.S(126), py + res.S(28) };
+    int ctlX = px + res.S(195);
+    RECT badgeRc = { ctlX, py + res.S(2), ctlX + res.S(142), py + res.S(32) };
     DrawRoundRectAA(g, badgeRc, res.Sf(4.0f),
-        ToGpColor(host_.isAdmin ? pal.pillStrongBg : pal.bgSurfaceAlt),
+        Gdiplus::Color(0, 0, 0, 0),
         ToGpColor(host_.isAdmin ? pal.borderStrong : pal.borderSubtle), 1.0f);
     HGDIOBJ oldF = SelectObject(hdc, res.fontSmall);
     SetTextColor(hdc, host_.isAdmin ? pal.textPrimary : pal.textSecondary);
     DrawTextW(hdc, Localization::TW(host_.isAdmin ? "Settings.AdminBadgeYes" : "Settings.AdminBadgeNo").c_str(), -1, &badgeRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     SetTextColor(hdc, pal.textMuted);
-    RECT hintRc = { ctlX, py + res.S(38), rcPanel_.right - pad, rcCardPrivilege_.bottom - res.S(10) };
+    RECT hintRc = { ctlX, py + res.S(42), rcPanel_.right - pad, rcCardPrivilege_.bottom - res.S(10) };
     DrawTextW(hdc, Localization::TW(host_.isAdmin ? "Settings.ProbeHintAdmin" : "Settings.ProbeHintNoAdmin").c_str(), -1, &hintRc, DT_LEFT | DT_WORDBREAK);
     SelectObject(hdc, oldF);
 }
@@ -901,27 +907,27 @@ void SettingsView::PaintProbesPanel(HDC hdc, Gdiplus::Graphics& g) {
     const auto& pal = ThemeManager::Colors();
     int pad = res.S(20);
     int px = rcPanel_.left + pad;
-    int labelW = res.S(165);
+    int labelW = res.S(185);
     SetBkMode(hdc, TRANSPARENT);
 
     HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
     SetTextColor(hdc, pal.textPrimary);
-    RECT hdr = { px, rcPanel_.top + res.S(14), rcPanel_.right - pad, rcPanel_.top + res.S(40) };
+    RECT hdr = { px, rcPanel_.top + res.S(14), rcPanel_.right - pad, rcPanel_.top + res.S(42) };
     DrawTextW(hdc, Localization::TW("Settings.ProbeSection").c_str(), -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     auto drawLabel = [&](int y, const char* key) {
         SelectObject(hdc, res.fontRegular);
         SetTextColor(hdc, pal.textSecondary);
-        RECT lr = { px, y, px + labelW, y + res.S(30) };
+        RECT lr = { px, y, px + labelW, y + res.S(34) };
         DrawTextW(hdc, Localization::TW(key).c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     };
 
     auto drawOption = [&](const RECT& r, const std::wstring& txt, bool active, int pid) {
         const auto& acc = ThemeManager::Accent();
         bool hov = (hoveredPill_ == pid);
-        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurface);
+        Gdiplus::Color bg = (!active && hov) ? ToGpColor(pal.bgHover) : Gdiplus::Color(0, 0, 0, 0);
         COLORREF bd = active ? acc.base : pal.borderStrong;
-        DrawRoundRectAA(g, r, res.Sf(6.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
+        DrawRoundRectAA(g, r, res.Sf(6.0f), bg, ToGpColor(bd), 1.0f);
         SelectObject(hdc, active ? res.fontMedium : res.fontRegular);
         SetTextColor(hdc, active ? acc.base : pal.textBody);
         RECT tr{ r.left + res.S(6), r.top, r.right - res.S(6), r.bottom };
@@ -995,32 +1001,32 @@ void SettingsView::PaintStoragePanel(HDC hdc, Gdiplus::Graphics& g) {
     const auto& pal = ThemeManager::Colors();
     int pad = res.S(20);
     int px = rcPanel_.left + pad;
-    int labelW = res.S(165);
+    int labelW = res.S(185);
     SetBkMode(hdc, TRANSPARENT);
 
     HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
     SetTextColor(hdc, pal.textPrimary);
-    RECT hdr = { px, rcPanel_.top + res.S(14), rcPanel_.right - pad, rcPanel_.top + res.S(40) };
+    RECT hdr = { px, rcPanel_.top + res.S(14), rcPanel_.right - pad, rcPanel_.top + res.S(42) };
     DrawTextW(hdc, Localization::TW("Settings.DataSection").c_str(), -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     DrawRoundRectAA(g, rcDbStatsBox_, res.Sf(4.0f), ToGpColor(pal.bgSurfaceAlt), ToGpColor(pal.borderSubtle), 1.0f);
     SelectObject(hdc, res.fontMedium);
     SetTextColor(hdc, pal.textPrimary);
     std::wstring line1 = Localization::F2W("Settings.DbStatsSummary", FormatBytesW(dbStats_.fileSizeBytes), FormatBytesW(dbStats_.walSizeBytes));
-    RECT l1 = { rcDbStatsBox_.left + res.S(14), rcDbStatsBox_.top + res.S(12), rcDbStatsBox_.right - res.S(14), rcDbStatsBox_.top + res.S(36) };
+    RECT l1 = { rcDbStatsBox_.left + res.S(14), rcDbStatsBox_.top + res.S(12), rcDbStatsBox_.right - res.S(14), rcDbStatsBox_.top + res.S(40) };
     DrawTextW(hdc, line1.c_str(), -1, &l1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     std::wstring span = dbStats_.firstSeenAt.empty() ? L"-" : (Utf8ToWide(dbStats_.firstSeenAt) + L" ~ " + Utf8ToWide(dbStats_.lastSeenAt));
     std::wstring line2 = Localization::F2W("Settings.DbRowsSummary", std::to_wstring(dbStats_.hourlyRowCount), span);
     SelectObject(hdc, res.fontSmall);
     SetTextColor(hdc, pal.textSecondary);
-    RECT l2 = { rcDbStatsBox_.left + res.S(14), rcDbStatsBox_.top + res.S(38), rcDbStatsBox_.right - res.S(14), rcDbStatsBox_.bottom - res.S(10) };
+    RECT l2 = { rcDbStatsBox_.left + res.S(14), rcDbStatsBox_.top + res.S(44), rcDbStatsBox_.right - res.S(14), rcDbStatsBox_.bottom - res.S(10) };
     DrawTextW(hdc, line2.c_str(), -1, &l2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     auto drawLabel = [&](int y, const char* key) {
         SelectObject(hdc, res.fontRegular);
         SetTextColor(hdc, pal.textSecondary);
-        RECT lr = { px, y, px + labelW, y + res.S(30) };
+        RECT lr = { px, y, px + labelW, y + res.S(34) };
         DrawTextW(hdc, Localization::TW(key).c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     };
 
@@ -1029,9 +1035,9 @@ void SettingsView::PaintStoragePanel(HDC hdc, Gdiplus::Graphics& g) {
     for (int i = 0; i < 6; ++i) {
         bool active = (draft_.autoPruneDays == kAutoPruneDays[i]);
         bool hov = (hoveredPill_ == 30 + i);
-        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurface);
+        Gdiplus::Color bg = (!active && hov) ? ToGpColor(pal.bgHover) : Gdiplus::Color(0, 0, 0, 0);
         COLORREF bd = active ? acc.base : pal.borderStrong;
-        DrawRoundRectAA(g, rcPrunePills_[i], res.Sf(6.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
+        DrawRoundRectAA(g, rcPrunePills_[i], res.Sf(6.0f), bg, ToGpColor(bd), 1.0f);
         SelectObject(hdc, active ? res.fontMedium : res.fontRegular);
         SetTextColor(hdc, active ? acc.base : pal.textBody);
         RECT tr{ rcPrunePills_[i].left + res.S(4), rcPrunePills_[i].top, rcPrunePills_[i].right - res.S(4), rcPrunePills_[i].bottom };

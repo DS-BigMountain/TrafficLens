@@ -35,7 +35,7 @@ struct UiSessionState {
     bool overviewShowHosts = false;
 
     // Traffic Audit 状态
-    int analyticsDim = 0; // 0=Process, 1=Host, 2=Ip, 3=Port, 4=Rule, 5=Outbound, 6=Client
+    int analyticsDim = 7; // 0=Process, 1=Host, 2=Ip, 3=Port, 4=Rule, 5=Outbound, 6=Client, 7=Logs（默认首栏）
     bool analyticsTreeMode = true;
     int analyticsLimitIdx = 1; // 0=20, 1=50, 2=100, 3=All
     std::string analyticsSearch;
@@ -44,6 +44,13 @@ struct UiSessionState {
     std::string analyticsAutoExpandSearch;
     std::unordered_set<std::string> analyticsSearchHandledProcesses;
     SortState analyticsSort{ 2, false };
+
+    // Traffic Audit 统一日志视图状态
+    std::string analyticsLogLevel = "ALL"; // "ALL" | "DEBUG" | "INFO" | "WARNING" | "ERROR"
+    bool analyticsLogsPaused = false;
+    bool analyticsLogsNewestFirst = true;
+    uint64_t analyticsLogsMinSeq = 0;
+    int64_t analyticsLogsMinEpoch = 0;
 
     // Live Traffic 状态
     bool livePaused = false;

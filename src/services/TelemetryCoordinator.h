@@ -69,6 +69,9 @@ public:
 
     AppConfig GetConfig() const;
     void UpdateConfig(const AppConfig& updated);
+    void UpdateUiGeometry(
+        const std::optional<WindowPlacementConfig>& placement,
+        const std::unordered_map<std::string, std::vector<int>>& columnWidths = {});
     void ReconnectProbes();
 
     TrafficDatabase& Database() { return database_; }
@@ -122,6 +125,20 @@ public:
         const std::string& searchKeyword = {},
         const DrillFilter& drill = {},
         int limit = 30) const;
+
+    uint64_t GetLatestLogSeq() const { return logSeq_.load(std::memory_order_relaxed); }
+
+    std::vector<ProxyLogEntry> QueryUnifiedLogsMerged(
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope,
+        const std::string& levelFilter,
+        const std::string& searchKeyword = {},
+        const DrillFilter& drill = {},
+        uint64_t minSeq = 0,
+        int64_t minEpoch = 0,
+        bool newestFirst = true,
+        int limit = 1500) const;
 
     std::vector<WatchStatRow> ComputeWatchStatsEpoch(
         std::optional<int64_t> startEpoch,
@@ -205,6 +222,10 @@ private:
     std::deque<ConnectionEventRow> pendingEvents_;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> recentDialErrors_;
 
+    mutable std::mutex rawLogMutex_;
+    std::deque<ProxyLogEntry> liveLogs_;
+    std::atomic<uint64_t> logSeq_{ 0 };
+
     mutable std::mutex snapMutex_;
     std::unordered_map<std::string, ProbeSnapshot> latestSnapshots_;
     std::deque<RateSample> rateHistory_;
@@ -239,6 +260,7 @@ private:
     void OnSnapshotAvailable(ProbeSnapshot snap);
     void OnEventBatch(std::vector<TrafficDelta> deltas, std::vector<ConnectionEventRow> events);
     void OnRelayFailureEvent(ConnectionEventRow ev);
+    void OnProxyRawLog(ProxyLogEntry entry);
     void SynthClockLoop();
     void EvaluateLiveAlerts();
     void FlushLoop();
@@ -261,6 +283,16 @@ private:
         const std::string& scope,
         const std::string& keyword,
         const DrillFilter& drill);
+    static bool MatchesLogFilter(
+        const ProxyLogEntry& entry,
+        std::optional<int64_t> startEpoch,
+        std::optional<int64_t> endEpoch,
+        const std::string& scope,
+        const std::string& levelFilter,
+        const std::string& keyword,
+        const DrillFilter& drill);
+    static ProxyLogEntry ConvertEventToLogEntry(const ConnectionEventRow& ev);
+    std::vector<ProxyLogEntry> SnapshotLiveLogs() const;
 };
 
 } // namespace tl

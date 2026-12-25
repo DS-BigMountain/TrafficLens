@@ -187,14 +187,14 @@ void WatchlistView::Layout(const RECT& rc) {
 
     int gap = res.S(12);
     int pad = res.S(14);
-    int hdrH = res.S(50);
+    int hdrH = res.S(54);
 
-    int topH = std::max(res.S(200), (H - gap) * 46 / 100);
+    int topH = std::max(res.S(210), (H - gap) * 46 / 100);
     rcRulesCard_ = { rc.left, rc.top, rc.right, rc.top + topH };
     rcDetailCard_ = { rc.left, rc.top + topH + gap, rc.right, rc.bottom };
 
     // 顶部规则卡右侧按钮排布
-    int btnH = res.S(30);
+    int btnH = res.S(34);
     int btnY = rcRulesCard_.top + (hdrH - btnH) / 2;
     int rx = rcRulesCard_.right - pad;
     auto placeBtnRight = [&](HWND b, int w) {
@@ -202,10 +202,10 @@ void WatchlistView::Layout(const RECT& rc) {
         if (b) VirtualListView::SetChildRect(b, rx, btnY, w, btnH);
         rx -= res.S(8);
     };
-    placeBtnRight(btnReset_, res.S(106));
-    placeBtnRight(btnDelete_, res.S(80));
-    placeBtnRight(btnEdit_, res.S(80));
-    placeBtnRight(btnAdd_, res.S(104));
+    placeBtnRight(btnReset_, res.S(118));
+    placeBtnRight(btnDelete_, res.S(88));
+    placeBtnRight(btnEdit_, res.S(88));
+    placeBtnRight(btnAdd_, res.S(116));
 
     if (lvRules_) {
         int lvW = std::max(10, W - res.S(2));
@@ -215,26 +215,26 @@ void WatchlistView::Layout(const RECT& rc) {
             lvW,
             std::max(10, static_cast<int>(rcRulesCard_.bottom - rcRulesCard_.top - hdrH - res.S(2))));
         VirtualListView::FitColumnsToWidth(lvRules_, {
-            { 0.00, res.S(36),  res.S(38) },  // Checkbox
-            { 0.17, res.S(136), 0 },          // Rule Name
-            { 0.21, res.S(156), 0 },          // Condition
-            { 0.09, res.S(82),  res.S(132) }, // Alert
-            { 0.04, res.S(50),  res.S(68) },  // Active
-            { 0.09, res.S(80),  res.S(114) }, // Down Rate
-            { 0.09, res.S(78),  res.S(112) }, // Up Rate
-            { 0.09, res.S(84),  res.S(118) }, // Period Total
-            { 0.05, res.S(56),  res.S(78) },  // Share
-            { 0.09, res.S(82),  res.S(116) }, // Download
-            { 0.08, res.S(80),  res.S(114) }  // Upload
+            { 0.00, res.S(38),  res.S(42) },  // Checkbox
+            { 0.20, res.S(160), 0 },          // Rule Name
+            { 0.22, res.S(168), 0 },          // Condition
+            { 0.08, res.S(76),  res.S(136) }, // Alert
+            { 0.04, res.S(52),  res.S(72) },  // Active
+            { 0.08, res.S(82),  res.S(120) }, // Down Rate
+            { 0.08, res.S(80),  res.S(118) }, // Up Rate
+            { 0.09, res.S(88),  res.S(124) }, // Period Total
+            { 0.05, res.S(60),  res.S(82) },  // Share
+            { 0.08, res.S(84),  res.S(120) }, // Download
+            { 0.08, res.S(80),  res.S(116) }  // Upload
         }, lvW, res.dpi);
     }
 
     // 底部命中明细卡头部：[历史明细 | 实时活跃] + 搜索框
-    int searchW = std::clamp(W / 4, res.S(170), res.S(260));
-    int ctlH = res.S(30);
+    int searchW = std::clamp(W / 4, res.S(190), res.S(280));
+    int ctlH = res.S(34);
     int dy = rcDetailCard_.top + (hdrH - ctlH) / 2;
     rcDetailSearchBox_ = { rcDetailCard_.right - pad - searchW, dy, rcDetailCard_.right - pad, dy + ctlH };
-    int clrSz = res.S(18);
+    int clrSz = res.S(20);
     rcDetailSearchClear_ = { rcDetailSearchBox_.right - res.S(6) - clrSz, dy + (ctlH - clrSz) / 2, rcDetailSearchBox_.right - res.S(6), dy + (ctlH + clrSz) / 2 };
 
     int modeW = res.S(96);
@@ -257,7 +257,7 @@ void WatchlistView::Layout(const RECT& rc) {
     rcModeHist_ = { rcModeLive_.left - res.S(3) - modeW, dy, rcModeLive_.left - res.S(3), dy + ctlH };
 
     if (editDetailSearch_) {
-        int editH = res.S(20);
+        int editH = res.S(24);
         int editRight = host_.state->watchDetailSearch.empty() ? (rcDetailSearchBox_.right - res.S(10)) : (rcDetailSearchClear_.left - res.S(4));
         VirtualListView::SetChildRect(editDetailSearch_,
             rcDetailSearchBox_.left + res.S(26),
@@ -274,16 +274,16 @@ void WatchlistView::Layout(const RECT& rc) {
             lvW,
             std::max(10, static_cast<int>(rcDetailCard_.bottom - rcDetailCard_.top - hdrH - res.S(2))));
         VirtualListView::FitColumnsToWidth(lvDetail_, {
-            { 0.00, res.S(64),  res.S(68) },  // Type
-            { 0.14, res.S(120), res.S(200) }, // Process
-            { 0.22, res.S(156), 0 },          // Host
-            { 0.15, res.S(120), 0 },          // Endpoint
-            { 0.00, res.S(48),  res.S(54) },  // Proto
-            { 0.14, res.S(108), 0 },          // Rule
-            { 0.12, res.S(96),  res.S(180) }, // Outbound
-            { 0.08, res.S(80),  res.S(116) }, // Total / DownRate
-            { 0.08, res.S(80),  res.S(114) }, // Download / UpRate
-            { 0.07, res.S(78),  res.S(112) }  // Upload / Total
+            { 0.00, res.S(74),  res.S(80) },  // Type
+            { 0.14, res.S(126), res.S(210) }, // Process
+            { 0.21, res.S(162), 0 },          // Host
+            { 0.15, res.S(126), 0 },          // Endpoint
+            { 0.00, res.S(52),  res.S(58) },  // Proto
+            { 0.13, res.S(112), 0 },          // Rule
+            { 0.12, res.S(102), res.S(190) }, // Outbound
+            { 0.09, res.S(90),  res.S(126) }, // Total / DownRate
+            { 0.08, res.S(88),  res.S(124) }, // Download / UpRate
+            { 0.08, res.S(86),  res.S(120) }  // Upload / Total
         }, lvW, res.dpi);
     }
 }
@@ -1016,12 +1016,28 @@ LRESULT WatchlistView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
+            if (r.rule.enabled && (cd->iSubItem == 5 || cd->iSubItem == 6)) {
+                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
+                bool isDown = (cd->iSubItem == 5);
+                int64_t rate = isDown ? r.liveDownloadBps : r.liveUploadBps;
+                std::wstring txt = rate > 0 ? FormatRateW(rate) : L"-";
+                HFONT useFont = (isDown && rate > 0) ? host_.res->fontMedium : host_.res->fontRegular;
+                COLORREF fg = (rate <= 0) ? pal.textMuted : (isDown ? pal.textPrimary : pal.textSecondary);
+                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, useFont);
+                SetBkMode(cd->nmcd.hdc, TRANSPARENT);
+                SetTextColor(cd->nmcd.hdc, fg);
+                RECT tr = cellRc;
+                tr.left += host_.res->S(6);
+                tr.right -= host_.res->S(6);
+                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(cd->nmcd.hdc, oldF);
+                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                return CDRF_SKIPDEFAULT;
+            }
             COLORREF fg = pal.textBody;
             if (!r.rule.enabled) fg = pal.textMuted;
             else if (alerting && cd->iSubItem == 3) fg = pal.dangerFg;
             else if (cd->iSubItem == 1) fg = pal.textPrimary;
-            else if (cd->iSubItem == 5 && r.liveDownloadBps > 0) fg = pal.seriesProxy;
-            else if (cd->iSubItem == 6 && r.liveUploadBps > 0) fg = pal.seriesDirect;
             VirtualListView::ApplySubItemColors(cd, bg, fg);
             return CDRF_NEWFONT;
         }
@@ -1075,9 +1091,25 @@ LRESULT WatchlistView::OnDetailCustomDraw(NMLVCUSTOMDRAW* cd) {
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
+            if (host_.state->watchDetailLiveMode && (cd->iSubItem == 7 || cd->iSubItem == 8)) {
+                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
+                bool isDown = (cd->iSubItem == 7);
+                int64_t rate = isDown ? downR : upR;
+                std::wstring txt = rate > 0 ? FormatRateW(rate) : L"-";
+                HFONT useFont = (isDown && rate > 0) ? host_.res->fontMedium : host_.res->fontRegular;
+                COLORREF fg = (rate <= 0) ? pal.textMuted : (isDown ? pal.textPrimary : pal.textSecondary);
+                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, useFont);
+                SetBkMode(cd->nmcd.hdc, TRANSPARENT);
+                SetTextColor(cd->nmcd.hdc, fg);
+                RECT tr = cellRc;
+                tr.left += host_.res->S(6);
+                tr.right -= host_.res->S(6);
+                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(cd->nmcd.hdc, oldF);
+                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                return CDRF_SKIPDEFAULT;
+            }
             COLORREF fg = pal.textBody;
-            if (host_.state->watchDetailLiveMode && cd->iSubItem == 7 && downR > 0) fg = pal.seriesProxy;
-            else if (host_.state->watchDetailLiveMode && cd->iSubItem == 8 && upR > 0) fg = pal.seriesDirect;
             VirtualListView::ApplySubItemColors(cd, bg, fg);
             return CDRF_NEWFONT;
         }

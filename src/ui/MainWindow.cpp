@@ -19,6 +19,23 @@ namespace {
 
 constexpr const wchar_t* kMainWndClass = L"TrafficLensMainWindowV2";
 
+UINT QueryMonitorDpi(HMONITOR hMon, UINT fallbackDpi) {
+    if (hMon) {
+        using GetDpiForMonitorFn = HRESULT (WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        static GetDpiForMonitorFn fn = []() -> GetDpiForMonitorFn {
+            HMODULE shcore = LoadLibraryW(L"shcore.dll");
+            return shcore ? reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor")) : nullptr;
+        }();
+        if (fn) {
+            UINT dx = 0, dy = 0;
+            if (SUCCEEDED(fn(hMon, 0, &dx, &dy)) && dx >= 96) {
+                return dx;
+            }
+        }
+    }
+    return fallbackDpi ? fallbackDpi : 96;
+}
+
 bool PtIn(const RECT& r, POINT p) {
     return PtInRect(&r, p) != FALSE;
 }
@@ -182,7 +199,7 @@ void MainWindow::RebuildRowHeightImageList() {
         ImageList_Destroy(rowHeightImgList_);
         rowHeightImgList_ = nullptr;
     }
-    rowHeightImgList_ = ImageList_Create(1, res_.S(36), ILC_COLOR32, 1, 1);
+    rowHeightImgList_ = ImageList_Create(1, res_.S(42), ILC_COLOR32, 1, 1);
 }
 
 bool MainWindow::CreateAndShow() {
@@ -253,22 +270,62 @@ bool MainWindow::CreateAndShow() {
     int showCmd = SW_SHOWNORMAL;
     bool usedSavedPlacement = false;
 
-    if (cfg.rememberWindowPlacement && cfg.windowPlacement.valid) {
-        RECT savedRc = {
+    if (cfg.rememberWindowPlacement && cfg.windowPlacement.valid
+        && cfg.windowPlacement.width > 0 && cfg.windowPlacement.height > 0) {
+        RECT rawRc = {
             cfg.windowPlacement.x,
             cfg.windowPlacement.y,
-            cfg.windowPlacement.x + std::max(res_.S(980), cfg.windowPlacement.width),
-            cfg.windowPlacement.y + std::max(res_.S(640), cfg.windowPlacement.height)
+            cfg.windowPlacement.x + cfg.windowPlacement.width,
+            cfg.windowPlacement.y + cfg.windowPlacement.height
         };
-        if (MonitorFromRect(&savedRc, MONITOR_DEFAULTTONULL) != nullptr) {
-            x = savedRc.left;
-            y = savedRc.top;
-            w = savedRc.right - savedRc.left;
-            h = savedRc.bottom - savedRc.top;
-            if (cfg.windowPlacement.maximized) showCmd = SW_SHOWMAXIMIZED;
-            usedSavedPlacement = true;
+        HMONITOR hMon = MonitorFromRect(&rawRc, MONITOR_DEFAULTTONULL);
+        bool onExistingMonitor = (hMon != nullptr);
+        if (!hMon) {
+            hMon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTOPRIMARY);
         }
+
+        UINT targetDpi = QueryMonitorDpi(hMon, res_.dpi);
+        if (targetDpi != res_.dpi) {
+            res_.Init(targetDpi, pal.bgCanvas, pal.bgSurface, pal.bgSurfaceAlt, pal.bgMuted);
+            RebuildRowHeightImageList();
+            iconService_.SetIconSizePx(res_.S(16));
+        }
+
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        RECT wa{ 0, 0, 1920, 1040 };
+        if (hMon && GetMonitorInfoW(hMon, &mi)) {
+            wa = mi.rcWork;
+        } else {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        }
+        int workW = std::max<int>(1, static_cast<int>(wa.right - wa.left));
+        int workH = std::max<int>(1, static_cast<int>(wa.bottom - wa.top));
+        int minW = std::min(res_.S(980), workW);
+        int minH = std::min(res_.S(640), workH);
+        int framePad = res_.S(16);
+
+        w = (cfg.windowPlacement.width > workW + framePad) ? workW : std::max(minW, cfg.windowPlacement.width);
+        h = (cfg.windowPlacement.height > workH + framePad) ? workH : std::max(minH, cfg.windowPlacement.height);
+
+        if (onExistingMonitor) {
+            x = cfg.windowPlacement.x;
+            y = cfg.windowPlacement.y;
+            int minVisibleX = std::min(res_.S(160), w);
+            if (x + minVisibleX > wa.right) x = wa.right - w;
+            if (x + w - minVisibleX < wa.left) x = wa.left;
+            if (y < wa.top) y = wa.top;
+            if (y + res_.S(48) > wa.bottom) y = std::max<int>(wa.top, wa.bottom - h);
+        } else {
+            x = wa.left + std::max(0, (workW - w) / 2);
+            y = wa.top  + std::max(0, (workH - h) / 2);
+        }
+        if (cfg.windowPlacement.maximized) showCmd = SW_SHOWMAXIMIZED;
+        usedSavedPlacement = true;
     }
+
+    windowReady_ = false;
+    hasLastNormalRect_ = false;
 
     hwnd_ = CreateWindowExW(
         WS_EX_APPWINDOW,
@@ -292,6 +349,15 @@ bool MainWindow::CreateAndShow() {
                 adjRc.right - adjRc.left, adjRc.bottom - adjRc.top,
                 SWP_NOZORDER | SWP_NOACTIVATE);
         }
+    }
+
+    if (GetWindowRect(hwnd_, &lastNormalRect_)
+        && (lastNormalRect_.right - lastNormalRect_.left) > 0
+        && (lastNormalRect_.bottom - lastNormalRect_.top) > 0) {
+        hasLastNormalRect_ = true;
+    } else {
+        lastNormalRect_ = { x, y, x + w, y + h };
+        hasLastNormalRect_ = true;
     }
 
     SetAppDialogsCoordinator(&coordinator_);
@@ -318,6 +384,8 @@ bool MainWindow::CreateAndShow() {
 
     ShowWindow(hwnd_, showCmd);
     UpdateWindow(hwnd_);
+    windowReady_ = true;
+    CaptureNormalRect();
     return true;
 }
 
@@ -338,10 +406,11 @@ void MainWindow::InitViews() {
     host_.onScopeChanged = [this](const std::string& scope) { SetGlobalScope(scope); };
     host_.onDrillIntoAnalytics = [this](int dim, const DrillFilter& drill) {
         if (dim >= 0) {
-            state_.analyticsDim = std::clamp(dim, 0, 6);
+            state_.analyticsDim = std::clamp(dim, 0, 7);
             if (dim != 0) state_.analyticsTreeMode = false;
         }
         state_.drill = drill;
+        state_.analyticsSearch.clear();
         if (analyticsView_ && !drill.IsEmpty()) {
             analyticsView_->InspectExternalDrill(drill);
         }
@@ -373,6 +442,7 @@ void MainWindow::InitViews() {
         if (cfg.probeMode == ProbeMode::EtwOnly) state_.scope = "SYSTEM";
         else if (cfg.probeMode == ProbeMode::ProxyOnly && EqualsIgnoreCase(state_.scope, "SYSTEM")) state_.scope = "ALL";
         if (overviewView_) overviewView_->OnConfigUpdated();
+        if (cfg.rememberWindowPlacement && windowReady_) SaveWindowGeometry(false);
         LayoutAll();
         InvalidateRect(hwnd_, nullptr, FALSE);
     };
@@ -445,6 +515,12 @@ bool MainWindow::HandleAcceleratorMessage(const MSG& msg) {
             liveView_->TogglePause();
             return true;
         }
+        if (msg.wParam == VK_RETURN && state_.activeNav == 2 && analyticsView_) {
+            if (analyticsView_->HandleReturnKey()) return true;
+        }
+        if (ctrl && (msg.wParam == 'C' || msg.wParam == 'c') && !IsEditControlFocused() && state_.activeNav == 2 && analyticsView_) {
+            if (analyticsView_->HandleCopyKey()) return true;
+        }
         if (msg.wParam == VK_ESCAPE) {
             if (state_.activeNav == 1 && liveView_ && liveView_->HandleEscape()) return true;
             if (state_.activeNav == 2 && analyticsView_ && analyticsView_->HandleEscape()) return true;
@@ -468,31 +544,31 @@ void MainWindow::LayoutAll() {
     int H = cli.bottom - cli.top;
     if (W <= 0 || H <= 0) return;
 
-    int sideW = res_.S(190);
+    int sideW = res_.S(204);
     rcSidebar_ = { 0, 0, sideW, H };
 
     // 左侧导航项：顶部 5 项核心业务导航 + 底部固定系统设置与实时状态脚
     int navPad = res_.S(10);
-    int itemH = res_.S(38);
+    int itemH = res_.S(42);
     int ny = navPad;
     for (int i = 0; i < 5; ++i) {
         rcNavItems_[i] = { navPad, ny, sideW - navPad, ny + itemH };
         ny += itemH + res_.S(4);
     }
 
-    int probeH = res_.S(56);
-    int liveH = res_.S(56);
+    int probeH = res_.S(64);
+    int liveH = res_.S(64);
     int footPad = res_.S(10);
     rcProbeFooter_ = { footPad, H - footPad - probeH, sideW - footPad, H - footPad };
     rcLiveFooter_  = { footPad, rcProbeFooter_.top - res_.S(8) - liveH, sideW - footPad, rcProbeFooter_.top - res_.S(8) };
     rcNavItems_[5] = { navPad, rcLiveFooter_.top - res_.S(12) - itemH, sideW - navPad, rcLiveFooter_.top - res_.S(12) };
 
     // 右侧上下文页头（只承载本页所需的上下文控制）
-    int hdrH = res_.S(52);
+    int hdrH = res_.S(58);
     int padX = res_.S(16);
     rcHeader_ = { sideW, 0, W, hdrH };
 
-    int toolSz = res_.S(32);
+    int toolSz = res_.S(36);
     int toolY = (hdrH - toolSz) / 2;
     int rx = W - padX;
 
@@ -520,7 +596,7 @@ void MainWindow::LayoutAll() {
     HGDIOBJ oldF = hdc ? SelectObject(hdc, res_.fontSmall) : nullptr;
 
     if (showRange) {
-        int dockH = res_.S(32);
+        int dockH = res_.S(36);
         int dockY = (hdrH - dockH) / 2;
         int dockPad = res_.S(3);
         int segGap = res_.S(3);
@@ -531,9 +607,9 @@ void MainWindow::LayoutAll() {
             if (i == 4 && state_.rangeIndex == 4) {
                 lbl = FormatShortDateW(state_.customStart) + L"-" + FormatShortDateW(state_.customEnd);
             }
-            SIZE sz{ res_.S(48), res_.S(16) };
+            SIZE sz{ res_.S(52), res_.S(18) };
             if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
-            widths[i] = std::max(res_.S(48), static_cast<int>(sz.cx) + res_.S(22));
+            widths[i] = std::max(res_.S(52), static_cast<int>(sz.cx) + res_.S(24));
             totalW += widths[i] + (i > 0 ? segGap : 0);
         }
         rcRangeDock_ = { rx - totalW, dockY, rx, dockY + dockH };
@@ -572,20 +648,20 @@ void MainWindow::LayoutAll() {
             };
         }
 
-        int dockH = res_.S(32);
+        int dockH = res_.S(36);
         int dockY = (hdrH - dockH) / 2;
         int dockPad = res_.S(3);
         int segGap = res_.S(3);
-        std::vector<int> ws(defs.size(), res_.S(48));
+        std::vector<int> ws(defs.size(), res_.S(52));
         int totalW = dockPad * 2;
         for (size_t i = 0; i < defs.size(); ++i) {
             std::wstring lbl = Localization::TW(defs[i].second);
-            SIZE ssz{ res_.S(46), res_.S(16) };
+            SIZE ssz{ res_.S(50), res_.S(18) };
             if (hdc) {
                 SelectObject(hdc, res_.fontSmall);
                 GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &ssz);
             }
-            ws[i] = std::max(res_.S(48), static_cast<int>(ssz.cx) + res_.S(22));
+            ws[i] = std::max(res_.S(52), static_cast<int>(ssz.cx) + res_.S(24));
             totalW += ws[i] + (i > 0 ? segGap : 0);
         }
         rcScopeDock_ = { rx - totalW, dockY, rx, dockY + dockH };
@@ -652,10 +728,10 @@ void MainWindow::SetGlobalScope(const std::string& scope) {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void MainWindow::RequestActiveViewDbRefresh() {
+void MainWindow::RequestActiveViewDbRefresh(bool isPeriodicPoll) {
     switch (state_.activeNav) {
         case 0: if (overviewView_) overviewView_->RequestDbRefresh(); break;
-        case 2: if (analyticsView_) analyticsView_->RequestDbRefresh(); break;
+        case 2: if (analyticsView_) analyticsView_->RequestDbRefresh(isPeriodicPoll); break;
         case 3: if (watchlistView_) watchlistView_->RequestDbRefresh(); break;
         case 4: if (processProxyView_) processProxyView_->RefreshLive(); break;
         case 5: if (settingsView_) settingsView_->RefreshStatsAndLogs(); break;
@@ -681,6 +757,7 @@ void MainWindow::RefreshLiveTick() {
     switch (state_.activeNav) {
         case 0: if (overviewView_) overviewView_->RefreshLive(); break;
         case 1: if (liveView_) liveView_->RefreshLive(false); break;
+        case 2: if (analyticsView_) analyticsView_->RefreshLive(); break;
         case 3: if (watchlistView_) watchlistView_->RefreshLive(); break;
         case 4: if (processProxyView_) processProxyView_->RefreshLive(); break;
         case 5: if (settingsView_) settingsView_->RefreshStatsAndLogs(); break;
@@ -860,18 +937,19 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
     float div2Y = static_cast<float>(rcLiveFooter_.top - res_.S(5));
     g.DrawLine(&sepPen, static_cast<float>(res_.S(12)), div2Y, static_cast<float>(rcSidebar_.right - res_.S(12)), div2Y);
 
-    // 常驻实时速率底座（跨视图全局可见）
+    // 常驻实时速率底座（统一 10pt 字号：下载加粗黑，上传细体灰，不与代理/直连蓝绿色冲突）
     DrawRoundRectAA(g, rcLiveFooter_, res_.Sf(6.0f), ToGpColor(pal.bgSurfaceAlt), ToGpColor(pal.borderSubtle), 1.0f);
+    int midLiveY = (rcLiveFooter_.top + rcLiveFooter_.bottom) / 2;
     SelectObject(hdc, res_.fontMedium);
-    SetTextColor(hdc, liveSummary_.liveDownloadBps > 0 ? pal.seriesProxy : pal.textPrimary);
+    SetTextColor(hdc, pal.textPrimary);
     std::wstring dn = L"↓  " + FormatRateW(liveSummary_.liveDownloadBps);
-    RECT drc = { rcLiveFooter_.left + res_.S(12), rcLiveFooter_.top + res_.S(7), rcLiveFooter_.right - res_.S(12), rcLiveFooter_.top + res_.S(28) };
+    RECT drc = { rcLiveFooter_.left + res_.S(12), rcLiveFooter_.top + res_.S(6), rcLiveFooter_.right - res_.S(12), midLiveY };
     DrawTextW(hdc, dn.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    SelectObject(hdc, res_.fontSmall);
-    SetTextColor(hdc, liveSummary_.liveUploadBps > 0 ? pal.seriesDirect : pal.textSecondary);
+    SelectObject(hdc, res_.fontRegular);
+    SetTextColor(hdc, pal.textSecondary);
     std::wstring up = L"↑  " + FormatRateW(liveSummary_.liveUploadBps);
-    RECT urc = { rcLiveFooter_.left + res_.S(12), rcLiveFooter_.top + res_.S(29), rcLiveFooter_.right - res_.S(12), rcLiveFooter_.bottom - res_.S(7) };
+    RECT urc = { rcLiveFooter_.left + res_.S(12), midLiveY, rcLiveFooter_.right - res_.S(12), rcLiveFooter_.bottom - res_.S(6) };
     DrawTextW(hdc, up.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // 底部可点击探针状态底座（无彩色圆点，纯克制文字层级）
@@ -896,13 +974,14 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
         line2 = liveSummary_.proxyHealth.usingWebSocket ? L"WebSocket Stream" : L"HTTP Polling";
     }
 
+    int midProbeY = (rcProbeFooter_.top + rcProbeFooter_.bottom) / 2;
     SelectObject(hdc, res_.fontSmall);
     SetTextColor(hdc, line1Err ? pal.dangerFg : pal.textPrimary);
-    RECT p1 = { rcProbeFooter_.left + res_.S(12), rcProbeFooter_.top + res_.S(7), rcProbeFooter_.right - res_.S(22), rcProbeFooter_.top + res_.S(28) };
+    RECT p1 = { rcProbeFooter_.left + res_.S(12), rcProbeFooter_.top + res_.S(6), rcProbeFooter_.right - res_.S(22), midProbeY };
     DrawTextW(hdc, line1.c_str(), -1, &p1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     SetTextColor(hdc, line2Err ? pal.dangerFg : pal.textSecondary);
-    RECT p2 = { rcProbeFooter_.left + res_.S(12), rcProbeFooter_.top + res_.S(29), rcProbeFooter_.right - res_.S(22), rcProbeFooter_.bottom - res_.S(7) };
+    RECT p2 = { rcProbeFooter_.left + res_.S(12), midProbeY, rcProbeFooter_.right - res_.S(22), rcProbeFooter_.bottom - res_.S(6) };
     DrawTextW(hdc, line2.c_str(), -1, &p2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     DrawVectorIcon(g, VectorIconId::ChevronRight,
@@ -1409,6 +1488,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
 }
 
 void MainWindow::RestartElevated() {
+    SaveWindowGeometry(true);
     wchar_t exePath[MAX_PATH]{};
     if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) return;
     SHELLEXECUTEINFOW sei{};
@@ -1422,46 +1502,86 @@ void MainWindow::RestartElevated() {
     }
 }
 
-void MainWindow::SaveWindowGeometry() {
+void MainWindow::CaptureNormalRect() {
     if (!hwnd_ || !IsWindow(hwnd_)) return;
-    AppConfig cfg = coordinator_.Store().Load();
-    AppConfig before = cfg;
+    if (!IsWindowVisible(hwnd_) || IsIconic(hwnd_) || IsZoomed(hwnd_)) return;
+    RECT rc{};
+    if (GetWindowRect(hwnd_, &rc) && (rc.right - rc.left) > 0 && (rc.bottom - rc.top) > 0) {
+        lastNormalRect_ = rc;
+        hasLastNormalRect_ = true;
+    }
+}
 
-    batchColSave_ = &cfg.columnWidths;
-    if (overviewView_) overviewView_->SaveColumnWidths();
-    if (liveView_) liveView_->SaveColumnWidths();
-    if (analyticsView_) analyticsView_->SaveColumnWidths();
-    if (watchlistView_) watchlistView_->SaveColumnWidths();
-    if (processProxyView_) processProxyView_->SaveColumnWidths();
-    batchColSave_ = nullptr;
+void MainWindow::ScheduleGeometrySave() {
+    if (!windowReady_ || !hwnd_ || !IsWindow(hwnd_)) return;
+    SetTimer(hwnd_, kTimerSaveGeomId, 350, nullptr);
+}
 
-    bool changed = (cfg.columnWidths != before.columnWidths);
+void MainWindow::SaveWindowGeometry(bool includeColumns) {
+    if (!hwnd_ || !IsWindow(hwnd_)) return;
+    KillTimer(hwnd_, kTimerSaveGeomId);
 
+    std::unordered_map<std::string, std::vector<int>> colWidths;
+    if (includeColumns) {
+        batchColSave_ = &colWidths;
+        if (overviewView_) overviewView_->SaveColumnWidths();
+        if (liveView_) liveView_->SaveColumnWidths();
+        if (analyticsView_) analyticsView_->SaveColumnWidths();
+        if (watchlistView_) watchlistView_->SaveColumnWidths();
+        if (processProxyView_) processProxyView_->SaveColumnWidths();
+        batchColSave_ = nullptr;
+    }
+
+    std::optional<WindowPlacementConfig> nextPlacement;
+    AppConfig cfg = coordinator_.GetConfig();
     if (cfg.rememberWindowPlacement) {
         WINDOWPLACEMENT wp{};
         wp.length = sizeof(wp);
-        if (GetWindowPlacement(hwnd_, &wp)) {
-            const RECT& r = wp.rcNormalPosition;
+        bool hasWp = (GetWindowPlacement(hwnd_, &wp) != FALSE);
+        bool iconic = (IsIconic(hwnd_) != FALSE);
+        bool zoomed = (IsZoomed(hwnd_) != FALSE);
+
+        RECT screenRc{};
+        bool hasRect = false;
+        if (!iconic && !zoomed) {
+            if (GetWindowRect(hwnd_, &screenRc)
+                && (screenRc.right - screenRc.left) > 0
+                && (screenRc.bottom - screenRc.top) > 0) {
+                lastNormalRect_ = screenRc;
+                hasLastNormalRect_ = true;
+                hasRect = true;
+            }
+        }
+        if (!hasRect && hasLastNormalRect_
+            && (lastNormalRect_.right - lastNormalRect_.left) > 0
+            && (lastNormalRect_.bottom - lastNormalRect_.top) > 0) {
+            screenRc = lastNormalRect_;
+            hasRect = true;
+        }
+        if (!hasRect && hasWp) {
+            screenRc = wp.rcNormalPosition;
+            HMONITOR hMon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (hMon && GetMonitorInfoW(hMon, &mi)) {
+                OffsetRect(&screenRc, mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
+            }
+            hasRect = ((screenRc.right - screenRc.left) > 0 && (screenRc.bottom - screenRc.top) > 0);
+        }
+
+        if (hasRect) {
             WindowPlacementConfig next;
             next.valid = true;
-            next.x = r.left;
-            next.y = r.top;
-            next.width = r.right - r.left;
-            next.height = r.bottom - r.top;
-            next.maximized = (wp.showCmd == SW_SHOWMAXIMIZED);
-
-            const auto& cur = cfg.windowPlacement;
-            if (cur.valid != next.valid || cur.x != next.x || cur.y != next.y
-                || cur.width != next.width || cur.height != next.height || cur.maximized != next.maximized) {
-                cfg.windowPlacement = next;
-                changed = true;
-            }
+            next.x = screenRc.left;
+            next.y = screenRc.top;
+            next.width = screenRc.right - screenRc.left;
+            next.height = screenRc.bottom - screenRc.top;
+            next.maximized = zoomed || (iconic && hasWp && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0);
+            nextPlacement = next;
         }
     }
 
-    if (changed) {
-        coordinator_.Store().Save(cfg);
-    }
+    coordinator_.UpdateUiGeometry(nextPlacement, colWidths);
 }
 
 void MainWindow::ApplySavedColumnWidths(const std::string& tableId, HWND lv) {
@@ -1493,11 +1613,9 @@ void MainWindow::SaveColumnWidths(const std::string& tableId, HWND lv) {
         (*batchColSave_)[tableId] = std::move(widths);
         return;
     }
-    auto cfg = coordinator_.Store().Load();
-    auto it = cfg.columnWidths.find(tableId);
-    if (it != cfg.columnWidths.end() && it->second == widths) return;
-    cfg.columnWidths[tableId] = std::move(widths);
-    coordinator_.Store().Save(cfg);
+    std::unordered_map<std::string, std::vector<int>> single;
+    single[tableId] = std::move(widths);
+    coordinator_.UpdateUiGeometry(std::nullopt, single);
 }
 
 void MainWindow::OnMouseMove(POINT pt) {
@@ -1663,19 +1781,25 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_EXITSIZEMOVE:
             inSizeMove_ = false;
+            CaptureNormalRect();
+            SaveWindowGeometry(false);
             if (pendingLiveTick_) {
                 pendingLiveTick_ = false;
                 RefreshLiveTick();
             }
             if (pendingDbRefresh_) {
                 pendingDbRefresh_ = false;
-                RequestActiveViewDbRefresh();
+                RequestActiveViewDbRefresh(true);
             }
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
 
         case WM_MOVE:
             toast_.Reposition(hwnd_);
+            if (windowReady_ && !inSizeMove_) {
+                CaptureNormalRect();
+                ScheduleGeometrySave();
+            }
             return 0;
 
         case WM_SIZE:
@@ -1685,6 +1809,10 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 LayoutAll();
                 toast_.Reposition(hwnd_);
                 InvalidateRect(hwnd_, nullptr, FALSE);
+                if (windowReady_ && !inSizeMove_) {
+                    CaptureNormalRect();
+                    ScheduleGeometrySave();
+                }
             }
             return 0;
 
@@ -1707,13 +1835,18 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (wParam == kTimerDbId) {
                 if (inSizeMove_) { pendingDbRefresh_ = true; return 0; }
-                RequestActiveViewDbRefresh();
+                RequestActiveViewDbRefresh(true);
                 return 0;
             }
             if (wParam == kTimerToastId) {
                 if (!toast_.Tick(hwnd_, res_)) {
                     KillTimer(hwnd_, kTimerToastId);
                 }
+                return 0;
+            }
+            if (wParam == kTimerSaveGeomId) {
+                KillTimer(hwnd_, kTimerSaveGeomId);
+                SaveWindowGeometry(false);
                 return 0;
             }
             if (analyticsView_ && analyticsView_->HandleTimer(wParam)) return 0;
@@ -1731,6 +1864,14 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_LBUTTONDOWN:
             OnLButtonDown({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
+            return 0;
+
+        case WM_LBUTTONUP:
+            if (state_.activeNav == 2 && analyticsView_ && analyticsView_->HandleLButtonUp()) return 0;
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            if (analyticsView_) analyticsView_->HandleCaptureLost();
             return 0;
 
         case WM_LBUTTONDBLCLK: {
@@ -1819,6 +1960,10 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     SWP_NOZORDER | SWP_NOACTIVATE);
             }
             RefreshAppearance(false, false);
+            if (windowReady_ && !inSizeMove_) {
+                CaptureNormalRect();
+                ScheduleGeometrySave();
+            }
             return 0;
         }
 
@@ -1840,10 +1985,12 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_DESTROY: {
+            windowReady_ = false;
             SetAppDialogsCoordinator(nullptr);
             KillTimer(hwnd_, kTimerLiveId);
             KillTimer(hwnd_, kTimerDbId);
             KillTimer(hwnd_, kTimerToastId);
+            KillTimer(hwnd_, kTimerSaveGeomId);
             toast_.Destroy();
             ReleaseBackBuffer();
             lifecycle_.Invalidate();

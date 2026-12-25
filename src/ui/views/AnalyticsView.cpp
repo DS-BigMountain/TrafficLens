@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <commctrl.h>
+#include <cwctype>
 
 namespace tl {
 
@@ -17,10 +18,18 @@ bool PtIn(const RECT& r, POINT p) {
     return PtInRect(&r, p) != FALSE;
 }
 
-// 内部维度编号：0=process, 1=host, 2=dest_ip, 3=dest_port, 4=rule, 5=outbound, 6=client
-// 界面按钮排布顺序：将「来源设备」紧接「进程」之后，便于一键查看本机、热点与局域网代理设备
-constexpr int kDimBtnCount = 7;
-constexpr int kDimBtnOrder[kDimBtnCount] = { 0, 6, 1, 2, 3, 4, 5 };
+COLORREF BlendRgbLocal(COLORREF a, COLORREF b, double t) {
+    t = std::clamp(t, 0.0, 1.0);
+    auto mix = [t](int x, int y) -> BYTE {
+        return static_cast<BYTE>(std::clamp<int>(static_cast<int>(std::lround(x * (1.0 - t) + y * t)), 0, 255));
+    };
+    return RGB(mix(GetRValue(a), GetRValue(b)), mix(GetGValue(a), GetGValue(b)), mix(GetBValue(a), GetBValue(b)));
+}
+
+// 内部维度编号：0=process, 1=host, 2=dest_ip, 3=dest_port, 4=rule, 5=outbound, 6=client, 7=logs
+// 界面按钮排布顺序：「日志」置于流量审计第一位，其后依次为进程、来源设备、域名、目标IP、端口、规则、节点
+constexpr int kDimBtnCount = 8;
+constexpr int kDimBtnOrder[kDimBtnCount] = { 7, 0, 6, 1, 2, 3, 4, 5 };
 
 const char* kDimLocKeys[kDimBtnCount] = {
     "Audit.Dim.Process",
@@ -29,7 +38,8 @@ const char* kDimLocKeys[kDimBtnCount] = {
     "Audit.Dim.Port",
     "Audit.Dim.Rule",
     "Audit.Dim.Outbound",
-    "Audit.Dim.Client"
+    "Audit.Dim.Client",
+    "Audit.Dim.Logs"
 };
 
 const char* kDimApiKeys[kDimBtnCount] = {
@@ -39,8 +49,26 @@ const char* kDimApiKeys[kDimBtnCount] = {
     "dest_port",
     "rule",
     "outbound",
-    "client"
+    "client",
+    "logs"
 };
+
+constexpr int kLogLevelCount = 5;
+const char* kLogLevelValues[kLogLevelCount] = { "ALL", "DEBUG", "INFO", "WARNING", "ERROR" };
+const char* kLogLevelLocKeys[kLogLevelCount] = {
+    "Audit.Logs.Level.All",
+    "Audit.Logs.Level.Debug",
+    "Audit.Logs.Level.Info",
+    "Audit.Logs.Level.Warning",
+    "Audit.Logs.Level.Error"
+};
+
+COLORREF LogLevelSemanticColor(const std::string& level, const ThemeColors& pal, const SystemAccent& acc) {
+    if (EqualsIgnoreCase(level, "DEBUG")) return pal.isDark ? RGB(167, 139, 250) : RGB(109, 40, 217);
+    if (EqualsIgnoreCase(level, "WARNING")) return pal.warnFg;
+    if (EqualsIgnoreCase(level, "ERROR")) return pal.dangerFg;
+    return acc.base; // INFO & ALL
+}
 
 int ClassifyOutboundKind(const std::string& ob) {
     if (EqualsIgnoreCase(ob, "DIRECT") || EqualsIgnoreCase(ob, "PASS")) return 1;      // Direct
@@ -250,71 +278,17 @@ void DrawStackedUsageBarCell(
     const std::wstring& valueText,
     HFONT font,
     UINT dpi) {
-    const auto& pal = ThemeManager::Colors();
-    int padX = MulDiv(8, static_cast<int>(dpi), 96);
-    int valW = MulDiv(72, static_cast<int>(dpi), 96);
-    int barH = MulDiv(6, static_cast<int>(dpi), 96);
-    int trackLeft = rc.left + padX;
-    int trackRight = std::max<int>(trackLeft + MulDiv(24, static_cast<int>(dpi), 96), static_cast<int>(rc.right) - padX - valW - MulDiv(8, static_cast<int>(dpi), 96));
-    int trackW = trackRight - trackLeft;
-    int trackY = rc.top + (rc.bottom - rc.top - barH) / 2;
-
-    {
-        Gdiplus::Graphics g(hdc);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        RECT trackRc = { trackLeft, trackY, trackRight, trackY + barH };
-        DrawRoundRectAA(g, trackRc, static_cast<float>(barH) * 0.5f, ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-
-        int fillW = static_cast<int>(std::round(trackW * std::clamp(totalRatio, 0.0, 1.0)));
-        if (fillW > 0) {
-            fillW = std::max(MulDiv(4, static_cast<int>(dpi), 96), std::min(trackW, fillW));
-            int64_t tot = proxyB + directB + systemB + rejectB;
-            if (tot <= 0) {
-                RECT seg = { trackLeft, trackY, trackLeft + fillW, trackY + barH };
-                DrawRoundRectAA(g, seg, static_cast<float>(barH) * 0.5f, ToGpColor(pal.seriesProxy), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-            } else {
-                struct Seg { int64_t b; COLORREF col; };
-                Seg segs[4] = {
-                    { proxyB,  pal.seriesProxy  },
-                    { directB, pal.seriesDirect },
-                    { systemB, pal.seriesSystem },
-                    { rejectB, pal.seriesReject }
-                };
-                int cx = trackLeft;
-                int endX = trackLeft + fillW;
-                int nonZeroCount = 0;
-                for (const auto& s : segs) if (s.b > 0) ++nonZeroCount;
-                int drawn = 0;
-                for (const auto& s : segs) {
-                    if (s.b <= 0) continue;
-                    ++drawn;
-                    int sw = (drawn == nonZeroCount)
-                        ? (endX - cx)
-                        : std::max(2, static_cast<int>(std::round(fillW * (static_cast<double>(s.b) / static_cast<double>(tot)))));
-                    if (cx + sw > endX) sw = endX - cx;
-                    if (sw <= 0) continue;
-                    if (nonZeroCount == 1) {
-                        RECT segRc = { cx, trackY, cx + sw, trackY + barH };
-                        DrawRoundRectAA(g, segRc, static_cast<float>(barH) * 0.5f, ToGpColor(s.col), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-                    } else {
-                        Gdiplus::SolidBrush br(ToGpColor(s.col));
-                        g.FillRectangle(&br, cx, trackY, sw, barH);
-                    }
-                    cx += sw;
-                }
-            }
-        }
-    }
-
-    HGDIOBJ oldF = SelectObject(hdc, font);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, pal.textPrimary);
-    RECT valRc = { trackRight + MulDiv(6, static_cast<int>(dpi), 96), rc.top, rc.right - padX, rc.bottom };
-    DrawTextW(hdc, valueText.c_str(), -1, &valRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(hdc, oldF);
+    DrawStackedUsageBarCellAA(hdc, rc, totalRatio, proxyB, directB, systemB, rejectB, valueText, font, dpi);
 }
 
-void DrawRouteBadgeCell(HDC hdc, const RECT& rc, const RouteBadgeInfo& rb, HFONT font, UINT dpi) {
+void DrawRouteBadgeCell(
+    HDC hdc,
+    const RECT& rc,
+    const RouteBadgeInfo& rb,
+    HFONT font,
+    UINT dpi,
+    const std::vector<std::wstring>& highlightKeywords = {},
+    bool isSelectedRow = false) {
     int padX = MulDiv(8, static_cast<int>(dpi), 96);
     int dotSz = MulDiv(7, static_cast<int>(dpi), 96);
     int dotY = rc.top + (rc.bottom - rc.top - dotSz) / 2;
@@ -325,10 +299,8 @@ void DrawRouteBadgeCell(HDC hdc, const RECT& rc, const RouteBadgeInfo& rb, HFONT
         g.FillEllipse(&br, rc.left + padX, dotY, dotSz, dotSz);
     }
     HGDIOBJ oldF = SelectObject(hdc, font);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, rb.textColor);
     RECT tr = { rc.left + padX + dotSz + MulDiv(6, static_cast<int>(dpi), 96), rc.top, rc.right - padX, rc.bottom };
-    DrawTextW(hdc, rb.text.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DrawHighlightedTextMultiW(hdc, rb.text, highlightKeywords, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, rb.textColor, dpi, isSelectedRow);
     SelectObject(hdc, oldF);
 }
 
@@ -397,6 +369,83 @@ bool AnalyticsView::IsTreeActive() const {
     return host_.state->analyticsDim == 0 && host_.state->analyticsTreeMode;
 }
 
+bool AnalyticsView::IsLogsMode() const {
+    return host_.state->analyticsDim == 7;
+}
+
+std::vector<std::wstring> AnalyticsView::ActiveHighlightKeywordsW() const {
+    std::vector<std::wstring> out;
+    auto pushUnique = [&](const std::string& raw) {
+        std::string t = TrimAscii(raw);
+        if (t.empty()) return;
+        std::wstring w = Utf8ToWide(t);
+        if (w.empty()) return;
+        for (const auto& ex : out) {
+            if (_wcsicmp(ex.c_str(), w.c_str()) == 0) return;
+        }
+        out.push_back(std::move(w));
+    };
+    for (const auto& dk : host_.state->drill.keywords) pushUnique(dk);
+    pushUnique(host_.state->analyticsSearch);
+    return out;
+}
+
+void AnalyticsView::UpdateSearchCueBanner() {
+    if (!editSearch_) return;
+    const char* key = IsLogsMode() ? "Audit.Logs.Search" : "Audit.Search";
+    SendMessageW(editSearch_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW(key).c_str()));
+}
+
+void AnalyticsView::SyncSearchBoxFromDrill() {
+    if (!editSearch_) return;
+    std::wstring cur = Utf8ToWide(host_.state->analyticsSearch);
+    wchar_t buf[256]{};
+    GetWindowTextW(editSearch_, buf, 256);
+    if (cur != buf) {
+        suppressSearchChange_ = true;
+        SetWindowTextW(editSearch_, cur.c_str());
+        suppressSearchChange_ = false;
+    }
+}
+
+void AnalyticsView::CommitSearchToFilterChip(bool forceRefresh) {
+    KillTimer(host_.hwnd, kIdSearchTimer);
+    if (editSearch_) {
+        wchar_t buf[256]{};
+        GetWindowTextW(editSearch_, buf, 256);
+        host_.state->analyticsSearch = TrimAscii(WideToUtf8(buf));
+    }
+    std::string next = TrimAscii(host_.state->analyticsSearch);
+    bool added = false;
+    if (!next.empty()) {
+        added = host_.state->drill.AddKeyword(next);
+        // 固化至可叠加筛选标签后清空输入框，便于继续叠加下一个搜索关键词
+        host_.state->analyticsSearch.clear();
+        hoveredSearchClear_ = false;
+        suppressSearchChange_ = true;
+        if (editSearch_) SetWindowTextW(editSearch_, L"");
+        suppressSearchChange_ = false;
+    }
+    ResetSearchAutoExpandForQuery(next);
+    if (added || forceRefresh) {
+        RelayoutAndRepaintMaster(true, false);
+        RequestDbRefresh();
+    }
+}
+
+void AnalyticsView::ClearSearchInputOnly() {
+    KillTimer(host_.hwnd, kIdSearchTimer);
+    host_.state->analyticsSearch.clear();
+    ResetSearchAutoExpandForQuery("");
+    hoveredSearchClear_ = false;
+    hoveredSearchSubmit_ = false;
+    suppressSearchChange_ = true;
+    if (editSearch_) SetWindowTextW(editSearch_, L"");
+    suppressSearchChange_ = false;
+    RelayoutAndRepaintMaster(true, false);
+    RequestDbRefresh();
+}
+
 int AnalyticsView::CurrentLimitValue() const {
     static constexpr int kLimits[4] = { 20, 50, 100, 10000 };
     int idx = std::clamp(host_.state->analyticsLimitIdx, 0, 3);
@@ -453,19 +502,13 @@ void AnalyticsView::CreateControls() {
 
 void AnalyticsView::SetVisible(bool visible) {
     visible_ = visible;
-    int sw = visible ? SW_SHOW : SW_HIDE;
-    if (lv_) ShowWindow(lv_, sw);
-    if (lvRoute_) ShowWindow(lvRoute_, sw);
-    if (editSearch_) ShowWindow(editSearch_, sw);
-    if (visible && editSearch_) {
-        std::wstring cur = Utf8ToWide(host_.state->analyticsSearch);
-        wchar_t buf[256]{};
-        GetWindowTextW(editSearch_, buf, 256);
-        if (cur != buf) {
-            suppressSearchChange_ = true;
-            SetWindowTextW(editSearch_, cur.c_str());
-            suppressSearchChange_ = false;
-        }
+    bool logs = IsLogsMode();
+    if (lv_) ShowWindow(lv_, (visible && !logs) ? SW_SHOW : SW_HIDE);
+    if (lvRoute_) ShowWindow(lvRoute_, (visible && !logs) ? SW_SHOW : SW_HIDE);
+    if (editSearch_) ShowWindow(editSearch_, visible ? SW_SHOW : SW_HIDE);
+    if (visible) {
+        UpdateSearchCueBanner();
+        SyncSearchBoxFromDrill();
     }
 }
 
@@ -486,9 +529,10 @@ void AnalyticsView::ApplyThemeAndLanguage() {
     }
     if (editSearch_) {
         SendMessageW(editSearch_, WM_SETFONT, reinterpret_cast<WPARAM>(res.fontRegular), TRUE);
-        SendMessageW(editSearch_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("Audit.Search").c_str()));
+        UpdateSearchCueBanner();
         InvalidateRect(editSearch_, nullptr, TRUE);
     }
+    logLayoutWidth_ = 0;
     if (visible_) Layout(bounds_);
 }
 
@@ -501,8 +545,8 @@ void AnalyticsView::InvalidateIcons() {
 }
 
 void AnalyticsView::UpdateColumnHeadersForCurrentDim() {
-    if (!lv_) return;
-    int dim = std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1);
+    if (!lv_ || IsLogsMode()) return;
+    int dim = std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 2);
     std::wstring col0 = Localization::TW(kDimLocKeys[dim]);
     if (IsTreeActive()) {
         col0 = Localization::TW("Col.Process") + L" / " + Localization::TW("Col.Host");
@@ -611,59 +655,71 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
     int H = rc.bottom - rc.top;
     if (W <= 0 || H <= 0) return;
 
+    bool logsMode = IsLogsMode();
     int gap = res.S(12);
-    int inspW = std::clamp<int>(W * 33 / 100, res.S(348), res.S(480));
-    rcMasterCard_ = { rc.left, rc.top, rc.right - inspW - gap, rc.bottom };
+    if (logsMode) {
+        rcMasterCard_ = rc;
+        rcRouteCard_ = {};
+        rcInspectorCard_ = {};
+        rcTabOutbound_ = {};
+        rcTabHost_ = {};
+    } else {
+        int inspW = std::clamp<int>(W * 33 / 100, res.S(348), res.S(480));
+        rcMasterCard_ = { rc.left, rc.top, rc.right - inspW - gap, rc.bottom };
 
-    // 右侧双卡布局：上卡紧凑「全局去向概览」(~26%) | 下卡宽裕「可滚动取证检视」(~74%)
-    int routeH = std::clamp<int>((H - gap) * 26 / 100, res.S(172), res.S(236));
-    rcRouteCard_     = { rcMasterCard_.right + gap, rc.top, rc.right, rc.top + routeH };
-    rcInspectorCard_ = { rcMasterCard_.right + gap, rcRouteCard_.bottom + gap, rc.right, rc.bottom };
+        // 右侧双卡布局：上卡紧凑「全局去向概览」(~26%) | 下卡宽裕「可滚动取证检视」(~74%)
+        int routeH = std::clamp<int>((H - gap) * 26 / 100, res.S(172), res.S(236));
+        rcRouteCard_     = { rcMasterCard_.right + gap, rc.top, rc.right, rc.top + routeH };
+        rcInspectorCard_ = { rcMasterCard_.right + gap, rcRouteCard_.bottom + gap, rc.right, rc.bottom };
+    }
 
     HDC hdc = GetDC(host_.hwnd);
     HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontSmallBold ? res.fontSmallBold : res.fontSmall) : nullptr;
-
-    int routeHdrH = res.S(42);
-    int tabH = res.S(28);
-    int tabTop = rcRouteCard_.top + (routeHdrH - tabH) / 2;
-    int tabRight = rcRouteCard_.right - res.S(12);
     auto measurePillW = [&](const std::wstring& txt, int minW, int extraPad) {
         SIZE sz{ minW, res.S(16) };
         if (hdc) GetTextExtentPoint32W(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
         return std::max<int>(minW, static_cast<int>(sz.cx) + extraPad);
     };
-    int tabHostW = measurePillW(Localization::TW("Overview.TabHosts"), res.S(82), res.S(22));
-    int tabOutW  = measurePillW(Localization::TW("Overview.TabOutbound"), res.S(82), res.S(22));
-    rcTabHost_     = { tabRight - tabHostW, tabTop, tabRight, tabTop + tabH };
-    rcTabOutbound_ = { rcTabHost_.left - tabOutW - res.S(3), tabTop, rcTabHost_.left - res.S(3), tabTop + tabH };
 
     std::vector<ChildRectMove> childMoves;
     childMoves.reserve(3);
 
-    int rlvW = std::max<int>(10, static_cast<int>(rcRouteCard_.right - rcRouteCard_.left - res.S(2)));
-    int rlvH = std::max<int>(10, static_cast<int>(rcRouteCard_.bottom - rcRouteCard_.top - routeHdrH - res.S(2)));
-    if (lvRoute_ && NeedsChildMove(lvRoute_, rcRouteCard_.left + res.S(1), rcRouteCard_.top + routeHdrH, rlvW, rlvH)) {
-        childMoves.push_back({ lvRoute_, rcRouteCard_.left + res.S(1), rcRouteCard_.top + routeHdrH, rlvW, rlvH });
-        outRouteMoved = true;
+    int rlvW = 0;
+    if (!logsMode) {
+        int routeHdrH = res.S(48);
+        int tabH = res.S(30);
+        int tabTop = rcRouteCard_.top + (routeHdrH - tabH) / 2;
+        int tabRight = rcRouteCard_.right - res.S(12);
+        int tabHostW = measurePillW(Localization::TW("Overview.TabHosts"), res.S(86), res.S(24));
+        int tabOutW  = measurePillW(Localization::TW("Overview.TabOutbound"), res.S(86), res.S(24));
+        rcTabHost_     = { tabRight - tabHostW, tabTop, tabRight, tabTop + tabH };
+        rcTabOutbound_ = { rcTabHost_.left - tabOutW - res.S(3), tabTop, rcTabHost_.left - res.S(3), tabTop + tabH };
+
+        rlvW = std::max<int>(10, static_cast<int>(rcRouteCard_.right - rcRouteCard_.left - res.S(2)));
+        int rlvH = std::max<int>(10, static_cast<int>(rcRouteCard_.bottom - rcRouteCard_.top - routeHdrH - res.S(2)));
+        if (lvRoute_ && NeedsChildMove(lvRoute_, rcRouteCard_.left + res.S(1), rcRouteCard_.top + routeHdrH, rlvW, rlvH)) {
+            childMoves.push_back({ lvRoute_, rcRouteCard_.left + res.S(1), rcRouteCard_.top + routeHdrH, rlvW, rlvH });
+            outRouteMoved = true;
+        }
     }
 
     int pad = res.S(14);
     int topY = rcMasterCard_.top + res.S(12);
-    int ctlH = res.S(34);
+    int ctlH = res.S(36);
     int rowGap = res.S(8);
     int groupGap = res.S(10);
     int leftX = rcMasterCard_.left + pad;
     int rightX = rcMasterCard_.right - pad;
     int availW = std::max<int>(res.S(120), rightX - leftX);
 
-    // Master 工具行：7 维度分段槽 + Tree/Flat + TopN + 搜索框（宽不足时严格在卡片内缩排与折行，杜绝越界重叠）
+    // Master 工具行：8 维度分段槽（进程/来源设备/域名/目标IP/端口/规则/节点/日志）
     int dockPad = res.S(3);
     int segGap = res.S(3);
     int dimWs[kDimBtnCount]{};
     int dimSum = 0;
     for (int i = 0; i < kDimBtnCount; ++i) {
         int dimId = kDimBtnOrder[i];
-        dimWs[i] = measurePillW(Localization::TW(kDimLocKeys[dimId]), res.S(48), res.S(22));
+        dimWs[i] = measurePillW(Localization::TW(kDimLocKeys[dimId]), res.S(46), res.S(20));
         dimSum += dimWs[i];
     }
     int dockOverhead = dockPad * 2 + segGap * (kDimBtnCount - 1);
@@ -694,66 +750,153 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
     rcDimDock_ = { leftX, topY, std::min<int>(rightX, x + dockPad - segGap), topY + ctlH };
 
     if (hdc && res.fontSmall) SelectObject(hdc, res.fontSmall);
-    int limitW = std::max<int>(
-        res.S(84),
-        std::max(
-            measurePillW(L"Top 100 \x25BE", res.S(84), res.S(20)),
-            measurePillW(Localization::TW("Overview.Limit.All") + L" \x25BE", res.S(84), res.S(20))));
-    limitW = std::min(limitW, availW);
-
-    int curX = rcDimDock_.right + groupGap;
-    int curY = topY;
-
-    if (host_.state->analyticsDim == 0) {
-        if (hdc && res.fontSmallBold) SelectObject(hdc, res.fontSmallBold);
-        int modeGap = res.S(4);
-        int mw = std::max(
-            measurePillW(Localization::TW("Overview.Mode.Combined"), res.S(78), res.S(22)),
-            measurePillW(Localization::TW("Overview.Mode.Flat"), res.S(78), res.S(22)));
-        int modeGroupW = mw * 2 + modeGap;
-        if (curX + modeGroupW + groupGap + limitW > rightX) {
-            curY = topY + ctlH + rowGap;
-            curX = leftX;
-            if (modeGroupW + groupGap + limitW > availW) {
-                mw = std::max<int>(res.S(48), (availW - modeGap - groupGap - limitW) / 2);
-                modeGroupW = mw * 2 + modeGap;
-                if (modeGroupW > availW) {
-                    mw = std::max<int>(res.S(28), (availW - modeGap) / 2);
-                }
-            }
+    int submitBtnW = measurePillW(Localization::TW("Audit.SearchBtn"), res.S(44), res.S(16));
+    int cueMinSearchW = res.S(250);
+    if (hdc) {
+        SelectObject(hdc, res.fontRegular);
+        std::wstring cueTxt = Localization::TW(logsMode ? "Audit.Logs.Search" : "Audit.Search");
+        SIZE csz{};
+        if (GetTextExtentPoint32W(hdc, cueTxt.c_str(), static_cast<int>(cueTxt.size()), &csz)) {
+            cueMinSearchW = std::max<int>(res.S(240), static_cast<int>(csz.cx) + submitBtnW + res.S(54));
         }
-        rcTreeBtn_ = { curX, curY, std::min<int>(rightX, curX + mw), curY + ctlH };
-        rcFlatBtn_ = { rcTreeBtn_.right + modeGap, curY, std::min<int>(rightX, rcTreeBtn_.right + modeGap + mw), curY + ctlH };
-        curX = rcFlatBtn_.right + groupGap;
-    } else {
+        if (res.fontSmall) SelectObject(hdc, res.fontSmall);
+    }
+
+    int curY = topY;
+    if (logsMode) {
         rcTreeBtn_ = {};
         rcFlatBtn_ = {};
-    }
+        rcLimitBtn_ = {};
 
-    if (curX > leftX && curX + limitW > rightX) {
-        curY += ctlH + rowGap;
-        curX = leftX;
-    }
-    rcLimitBtn_ = { curX, curY, std::min<int>(rightX, curX + limitW), curY + ctlH };
-    curX = rcLimitBtn_.right + groupGap;
+        // 日志操作按钮组（暂停/继续、最新/最早、显示历史[清空后出现]、清除），尽量贴靠首行右侧
+        int pauseW = measurePillW(Localization::TW(host_.state->analyticsLogsPaused ? "Live.Resume" : "Live.Pause"), res.S(68), res.S(28));
+        int orderW = measurePillW(Localization::TW(host_.state->analyticsLogsNewestFirst ? "Audit.Logs.OrderNewest" : "Audit.Logs.OrderOldest"), res.S(82), res.S(22));
+        bool showRestore = (host_.state->analyticsLogsMinSeq > 0 || host_.state->analyticsLogsMinEpoch > 0);
+        int restoreW = showRestore ? measurePillW(Localization::TW("Audit.Logs.Restore"), res.S(72), res.S(20)) : 0;
+        int clearW = measurePillW(Localization::TW("Audit.Logs.Clear"), res.S(62), res.S(22));
+        int bGap = res.S(6);
+        int ctrlTotalW = pauseW + bGap + orderW + (showRestore ? (bGap + restoreW) : 0) + bGap + clearW;
 
-    int searchAvail = rightX - curX;
-    if (searchAvail >= res.S(180)) {
-        rcSearchBox_ = { curX, curY, rightX, curY + ctlH };
+        int ctrlY = topY;
+        if (rcDimDock_.right + groupGap + ctrlTotalW > rightX) {
+            ctrlY = topY + ctlH + rowGap;
+        }
+        int bx = rightX;
+        rcLogClearBtn_ = { bx - clearW, ctrlY, bx, ctrlY + ctlH };
+        bx = rcLogClearBtn_.left - bGap;
+        if (showRestore) {
+            rcLogRestoreBtn_ = { bx - restoreW, ctrlY, bx, ctrlY + ctlH };
+            bx = rcLogRestoreBtn_.left - bGap;
+        } else {
+            rcLogRestoreBtn_ = {};
+        }
+        rcLogOrderBtn_ = { bx - orderW, ctrlY, bx, ctrlY + ctlH };
+        bx = rcLogOrderBtn_.left - bGap;
+        rcLogPauseBtn_ = { bx - pauseW, ctrlY, bx, ctrlY + ctlH };
+
+        // 第二行：左侧日志等级分段槽（全部 | DEBUG | INFO | WARNING | ERROR）+ 右侧搜索框
+        curY = ctrlY + ctlH + rowGap;
+        if (hdc && res.fontSmallBold) SelectObject(hdc, res.fontSmallBold);
+        int lx = leftX + dockPad;
+        for (int i = 0; i < kLogLevelCount; ++i) {
+            int lw = measurePillW(Localization::TW(kLogLevelLocKeys[i]), res.S(52), res.S(20));
+            rcLogLevelBtns_[i] = { lx, curY + dockPad, lx + lw, curY + ctlH - dockPad };
+            lx += lw + segGap;
+        }
+        rcLogLevelDock_ = { leftX, curY, std::min<int>(rightX, lx + dockPad - segGap), curY + ctlH };
+
+        int searchLeft = rcLogLevelDock_.right + groupGap;
+        int searchAvail = rightX - searchLeft;
+        if (searchAvail >= std::min(cueMinSearchW, res.S(260))) {
+            rcSearchBox_ = { searchLeft, curY, rightX, curY + ctlH };
+        } else {
+            curY += ctlH + rowGap;
+            rcSearchBox_ = { leftX, curY, rightX, curY + ctlH };
+        }
     } else {
-        curY += ctlH + rowGap;
-        rcSearchBox_ = { leftX, curY, rightX, curY + ctlH };
+        rcLogLevelDock_ = {};
+        for (auto& r : rcLogLevelBtns_) r = {};
+        rcLogPauseBtn_ = {};
+        rcLogOrderBtn_ = {};
+        rcLogRestoreBtn_ = {};
+        rcLogClearBtn_ = {};
+        rcLogsViewport_ = {};
+        rcLogsScrollTrack_ = {};
+        rcLogsScrollThumb_ = {};
+
+        int limitW = std::max<int>(
+            res.S(84),
+            std::max(
+                measurePillW(L"Top 100 \x25BE", res.S(84), res.S(20)),
+                measurePillW(Localization::TW("Overview.Limit.All") + L" \x25BE", res.S(84), res.S(20))));
+        limitW = std::min(limitW, availW);
+
+        int curX = rcDimDock_.right + groupGap;
+        if (host_.state->analyticsDim == 0) {
+            if (hdc && res.fontSmallBold) SelectObject(hdc, res.fontSmallBold);
+            int modeGap = res.S(4);
+            int mw = std::max(
+                measurePillW(Localization::TW("Overview.Mode.Combined"), res.S(78), res.S(22)),
+                measurePillW(Localization::TW("Overview.Mode.Flat"), res.S(78), res.S(22)));
+            int modeGroupW = mw * 2 + modeGap;
+            if (curX + modeGroupW + groupGap + limitW > rightX) {
+                curY = topY + ctlH + rowGap;
+                curX = leftX;
+                if (modeGroupW + groupGap + limitW > availW) {
+                    mw = std::max<int>(res.S(48), (availW - modeGap - groupGap - limitW) / 2);
+                    modeGroupW = mw * 2 + modeGap;
+                    if (modeGroupW > availW) {
+                        mw = std::max<int>(res.S(28), (availW - modeGap) / 2);
+                    }
+                }
+            }
+            rcTreeBtn_ = { curX, curY, std::min<int>(rightX, curX + mw), curY + ctlH };
+            rcFlatBtn_ = { rcTreeBtn_.right + modeGap, curY, std::min<int>(rightX, rcTreeBtn_.right + modeGap + mw), curY + ctlH };
+            curX = rcFlatBtn_.right + groupGap;
+        } else {
+            rcTreeBtn_ = {};
+            rcFlatBtn_ = {};
+        }
+
+        if (curX > leftX && curX + limitW > rightX) {
+            curY += ctlH + rowGap;
+            curX = leftX;
+        }
+        rcLimitBtn_ = { curX, curY, std::min<int>(rightX, curX + limitW), curY + ctlH };
+        curX = rcLimitBtn_.right + groupGap;
+
+        int searchAvail = rightX - curX;
+        if (searchAvail >= cueMinSearchW) {
+            rcSearchBox_ = { curX, curY, rightX, curY + ctlH };
+        } else {
+            curY += ctlH + rowGap;
+            rcSearchBox_ = { leftX, curY, rightX, curY + ctlH };
+        }
     }
+
     int listTop = rcSearchBox_.bottom + res.S(12);
 
+    // 搜索框内部排布：[放大镜图标] [输入框] [×清除按钮(有输入时)] [搜索按钮]
+    int submitPad = res.S(4);
+    rcSearchSubmit_ = {
+        rcSearchBox_.right - submitPad - submitBtnW,
+        rcSearchBox_.top + submitPad,
+        rcSearchBox_.right - submitPad,
+        rcSearchBox_.bottom - submitPad
+    };
     int clearSz = res.S(20);
-    rcSearchClear_ = { rcSearchBox_.right - res.S(6) - clearSz, rcSearchBox_.top + (ctlH - clearSz) / 2, rcSearchBox_.right - res.S(6), rcSearchBox_.top + (ctlH + clearSz) / 2 };
+    rcSearchClear_ = {
+        rcSearchSubmit_.left - res.S(4) - clearSz,
+        rcSearchBox_.top + (ctlH - clearSz) / 2,
+        rcSearchSubmit_.left - res.S(4),
+        rcSearchBox_.top + (ctlH + clearSz) / 2
+    };
 
     if (editSearch_) {
-        int editH = res.S(18);
+        int editH = res.S(24);
         int editLeft = rcSearchBox_.left + res.S(28);
-        int editRight = host_.state->analyticsSearch.empty() ? (rcSearchBox_.right - res.S(8)) : (rcSearchClear_.left - res.S(4));
-        int editY = rcSearchBox_.top + (ctlH - editH) / 2 + res.S(1);
+        int editRight = host_.state->analyticsSearch.empty() ? (rcSearchSubmit_.left - res.S(6)) : (rcSearchClear_.left - res.S(4));
+        int editY = rcSearchBox_.top + (ctlH - editH) / 2;
         int editW = std::max<int>(1, editRight - editLeft);
         if (NeedsChildMove(editSearch_, editLeft, editY, editW, editH)) {
             childMoves.push_back({ editSearch_, editLeft, editY, editW, editH });
@@ -762,7 +905,7 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
     }
 
     if (HasActiveFilterBar()) {
-        rcBreadcrumbBar_ = { rcMasterCard_.left + pad, listTop, rcMasterCard_.right - pad, listTop + res.S(32) };
+        rcBreadcrumbBar_ = { rcMasterCard_.left + pad, listTop, rcMasterCard_.right - pad, listTop + res.S(36) };
         if (hdc) RebuildBreadcrumbChips(hdc);
         listTop = rcBreadcrumbBar_.bottom + res.S(10);
     } else {
@@ -770,41 +913,58 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
         chips_.clear();
     }
 
-    // 左半区底部选中项快捷操作栏：4 个动作按钮紧贴左表底部，明确绑定左侧选中实体
-    int actionBarH = res.S(50);
+    // 底部选中项快捷操作栏（日志模式仅保留 复制日志/复制选中、生成规则、监控，不提供「按此筛选」）
+    int actionBarH = res.S(54);
     rcActionBar_ = {
         rcMasterCard_.left + res.S(1),
         std::max<int>(listTop + res.S(40), static_cast<int>(rcMasterCard_.bottom - actionBarH - res.S(1))),
         rcMasterCard_.right - res.S(1),
         rcMasterCard_.bottom - res.S(1)
     };
-    const char* actionKeys[4] = { "Inspector.BtnDrill", "Inspector.BtnRule", "Inspector.BtnWatch", "Inspector.BtnFolder" };
-    int bH = res.S(32);
+    const int actionCount = logsMode ? 3 : 4;
+    const char* actionKeys[4] = {
+        logsMode ? "Audit.Logs.CopyLine" : "Inspector.BtnDrill",
+        logsMode ? "Inspector.BtnRule"   : "Inspector.BtnRule",
+        logsMode ? "Inspector.BtnWatch"  : "Inspector.BtnWatch",
+        "Inspector.BtnFolder"
+    };
+    int bH = res.S(36);
     int bY = rcActionBar_.top + (rcActionBar_.bottom - rcActionBar_.top - bH) / 2;
     int bGap = res.S(8);
     int btnWs[4]{};
     int totalBtnW = 0;
     if (hdc && res.fontSmall) SelectObject(hdc, res.fontSmall);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < actionCount; ++i) {
         std::wstring lbl = Localization::TW(actionKeys[i]);
         SIZE sz{ res.S(36), res.S(16) };
         if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
+        if (logsMode && i == 0 && hdc) {
+            std::wstring selLbl = Localization::TW("Audit.Logs.CopySelected");
+            SIZE sz2{};
+            if (GetTextExtentPoint32W(hdc, selLbl.c_str(), static_cast<int>(selLbl.size()), &sz2)) {
+                sz.cx = std::max(sz.cx, sz2.cx);
+            }
+        }
         btnWs[i] = std::max<int>(res.S(78), res.S(34) + static_cast<int>(sz.cx) + res.S(14));
         totalBtnW += btnWs[i] + (i > 0 ? bGap : 0);
     }
     int maxBtnsAvail = std::max<int>(res.S(200), static_cast<int>((rcActionBar_.right - rcActionBar_.left) - pad * 2));
     if (totalBtnW > maxBtnsAvail) {
-        int shrink = (totalBtnW - maxBtnsAvail + 3) / 4;
+        int shrink = (totalBtnW - maxBtnsAvail + actionCount - 1) / actionCount;
         totalBtnW = 0;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < actionCount; ++i) {
             btnWs[i] = std::max<int>(res.S(58), btnWs[i] - shrink);
             totalBtnW += btnWs[i] + (i > 0 ? bGap : 0);
         }
     }
     int bx = rcActionBar_.right - pad - totalBtnW;
     for (int i = 0; i < 4; ++i) {
-        rcRowActions_[i] = { bx, bY, bx + btnWs[i], bY + bH };
-        bx += btnWs[i] + bGap;
+        if (i < actionCount) {
+            rcRowActions_[i] = { bx, bY, bx + btnWs[i], bY + bH };
+            bx += btnWs[i] + bGap;
+        } else {
+            rcRowActions_[i] = {};
+        }
     }
 
     if (hdc) {
@@ -814,32 +974,45 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
 
     int lvW = std::max<int>(10, static_cast<int>(rcMasterCard_.right - rcMasterCard_.left - res.S(2)));
     int lvH = std::max<int>(10, static_cast<int>(rcActionBar_.top - listTop));
-    if (lv_ && NeedsChildMove(lv_, rcMasterCard_.left + res.S(1), listTop, lvW, lvH)) {
-        childMoves.push_back({ lv_, rcMasterCard_.left + res.S(1), listTop, lvW, lvH });
-        outLvMoved = true;
-    }
+    if (logsMode) {
+        rcLogsViewport_ = { rcMasterCard_.left + res.S(1), listTop, rcMasterCard_.right - res.S(1), rcActionBar_.top };
+        if (lv_ && IsWindowVisible(lv_)) ShowWindow(lv_, SW_HIDE);
+        if (lvRoute_ && IsWindowVisible(lvRoute_)) ShowWindow(lvRoute_, SW_HIDE);
+        ApplyChildRectMoves(childMoves, deferChildRedraw);
+        if (lvW != logLayoutWidth_) {
+            RebuildLogRowLayout();
+        }
+        ClampLogsScroll();
+    } else {
+        if (visible_) {
+            if (lv_ && !IsWindowVisible(lv_)) ShowWindow(lv_, SW_SHOW);
+            if (lvRoute_ && !IsWindowVisible(lvRoute_)) ShowWindow(lvRoute_, SW_SHOW);
+        }
+        if (lv_ && NeedsChildMove(lv_, rcMasterCard_.left + res.S(1), listTop, lvW, lvH)) {
+            childMoves.push_back({ lv_, rcMasterCard_.left + res.S(1), listTop, lvW, lvH });
+            outLvMoved = true;
+        }
+        ApplyChildRectMoves(childMoves, deferChildRedraw);
 
-    ApplyChildRectMoves(childMoves, deferChildRedraw);
-
-    if (lvRoute_) {
-        VirtualListView::FitColumnsToWidth(lvRoute_, {
-            { 0.42, res.S(102), 0 },
-            { 0.44, res.S(136), 0 },
-            { 0.14, res.S(52),  res.S(72) }
-        }, rlvW, res.dpi);
+        if (lvRoute_ && rlvW > 0) {
+            VirtualListView::FitColumnsToWidth(lvRoute_, {
+                { 0.40, res.S(106), 0 },
+                { 0.44, res.S(150), 0 },
+                { 0.16, res.S(62),  res.S(84) }
+            }, rlvW, res.dpi);
+        }
+        if (lv_) {
+            VirtualListView::FitColumnsToWidth(lv_, {
+                { 0.24, res.S(132), 0 },          // Entity name
+                { 0.18, res.S(106), res.S(210) }, // Route / Direct vs Proxy
+                { 0.24, res.S(146), 0 },          // Stacked usage bar + total
+                { 0.08, res.S(54),  res.S(80) },  // Share
+                { 0.13, res.S(92),  res.S(130) }, // Download
+                { 0.13, res.S(86),  res.S(124) }  // Upload
+            }, lvW, res.dpi);
+        }
+        ClampInspectorScroll();
     }
-    if (lv_) {
-        VirtualListView::FitColumnsToWidth(lv_, {
-            { 0.27, res.S(152), 0 },          // Entity name
-            { 0.20, res.S(118), res.S(210) }, // Route / Direct vs Proxy
-            { 0.24, res.S(152), 0 },          // Stacked usage bar + total
-            { 0.07, res.S(54),  res.S(76) },  // Share
-            { 0.11, res.S(78),  res.S(118) }, // Download
-            { 0.11, res.S(76),  res.S(114) }  // Upload
-        }, lvW, res.dpi);
-    }
-
-    ClampInspectorScroll();
 }
 
 void AnalyticsView::RebuildBreadcrumbChips(HDC hdc) {
@@ -847,19 +1020,38 @@ void AnalyticsView::RebuildBreadcrumbChips(HDC hdc) {
     auto& res = *host_.res;
     HGDIOBJ oldF = SelectObject(hdc, res.fontSmall);
 
+    std::wstring clr = Localization::TW("Audit.ClearDrill");
+    SIZE clrSz{};
+    GetTextExtentPoint32W(hdc, clr.c_str(), static_cast<int>(clr.size()), &clrSz);
+    int clearW = static_cast<int>(clrSz.cx) + res.S(22);
+
     int x = rcBreadcrumbBar_.left;
-    int ch = res.S(28);
-    int y = rcBreadcrumbBar_.top + (rcBreadcrumbBar_.bottom - rcBreadcrumbBar_.top - ch) / 2;
+    int ch = res.S(32);
+    int rowGap = res.S(6);
+    int y = rcBreadcrumbBar_.top + res.S(2);
     int gap = res.S(8);
-    int closeSz = res.S(20);
-    int closePadR = res.S(4);
+    int closeSz = res.S(22);
+    int closePadR = res.S(5);
+    int firstRowRight = rcBreadcrumbBar_.right - clearW - res.S(10);
+    int maxRight = rcBreadcrumbBar_.right;
+    int rowIndex = 0;
 
     auto addChip = [&](const std::string& field, const std::string& rawVal, const std::wstring& txt, bool clickableBody) {
         SIZE sz{};
         GetTextExtentPoint32W(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
-        int bodyW = res.S(10) + static_cast<int>(sz.cx) + res.S(8);
+        int bodyW = res.S(12) + static_cast<int>(sz.cx) + res.S(10);
         int w = bodyW + closeSz + closePadR;
-        if (x + w > rcBreadcrumbBar_.right - res.S(96)) return;
+        int curLimit = (rowIndex == 0) ? firstRowRight : maxRight;
+        if (x > rcBreadcrumbBar_.left && x + w > curLimit) {
+            ++rowIndex;
+            x = rcBreadcrumbBar_.left;
+            y += ch + rowGap;
+            curLimit = maxRight;
+        }
+        if (x + w > curLimit && rowIndex > 0) {
+            w = std::max(res.S(60), curLimit - x);
+            bodyW = std::max(res.S(24), w - closeSz - closePadR);
+        }
         RECT rc{ x, y, x + w, y + ch };
         RECT bodyRc{ x, y, x + bodyW, y + ch };
         int cyTop = y + (ch - closeSz) / 2;
@@ -888,14 +1080,18 @@ void AnalyticsView::RebuildBreadcrumbChips(HDC hdc) {
     if (d.rule)     addChip("rule",     *d.rule,     Localization::TW("Audit.Dim.Rule")     + L": " + Utf8ToWide(*d.rule), true);
     if (d.outbound) addChip("outbound", *d.outbound, Localization::TW("Audit.Dim.Outbound") + L": " + Utf8ToWide(*d.outbound), true);
     if (d.inboundPort) addChip("inboundPort", std::to_string(*d.inboundPort), Localization::TW("RuleDlg.ChipInPort") + L": " + std::to_wstring(*d.inboundPort), true);
+    // 搜索叠加标签：不带「关键词:」前缀，直接呈现关键词内容
+    for (const auto& kw : d.keywords) {
+        if (!kw.empty()) {
+            addChip("keyword", kw, Utf8ToWide(kw), true);
+        }
+    }
 
     if (!chips_.empty()) {
-        std::wstring clr = Localization::TW("Audit.ClearDrill");
-        SIZE sz{};
-        GetTextExtentPoint32W(hdc, clr.c_str(), static_cast<int>(clr.size()), &sz);
-        int w = static_cast<int>(sz.cx) + res.S(22);
-        RECT rc{ rcBreadcrumbBar_.right - w, y, rcBreadcrumbBar_.right, y + ch };
+        int clearY = rcBreadcrumbBar_.top + res.S(2);
+        RECT rc{ rcBreadcrumbBar_.right - clearW, clearY, rcBreadcrumbBar_.right, clearY + ch };
         chips_.push_back({ rc, rc, {}, "clearAll", "", clr, true });
+        rcBreadcrumbBar_.bottom = std::max<LONG>(rcBreadcrumbBar_.top + res.S(32), y + ch + res.S(2));
     }
     SelectObject(hdc, oldF);
 }
@@ -1015,17 +1211,500 @@ void AnalyticsView::ToggleTreeNodeExpanded(const std::string& processName) {
     SyncLeftSelectionFromList();
 }
 
-void AnalyticsView::RequestDbRefresh() {
+void AnalyticsView::RequestDbRefresh(bool isPeriodicPoll) {
+    if (IsLogsMode()) {
+        if (isPeriodicPoll) {
+            // 周期 6s 刷库定时器在日志页严格遵守暂停与视图锁定状态，避免覆盖用户滚动位置或已选文本
+            if (host_.state->analyticsLogsPaused) return;
+            if (IsLogsAutoUpdateHeld()) {
+                uint64_t latestSeq = host_.coordinator->GetLatestLogSeq();
+                if (latestSeq != lastFetchedLogSeq_ && !logsHasPendingUpdates_) {
+                    logsHasPendingUpdates_ = true;
+                    if (visible_) InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+                }
+                return;
+            }
+            RequestLogsRefresh(true, true);
+            return;
+        }
+        RequestLogsRefresh(false, false);
+        return;
+    }
     pendingSidePanelRefresh_ = true;
     RequestDbRefreshInternal(true);
 }
 
+void AnalyticsView::RefreshLive() {
+    if (!visible_ || !IsLogsMode() || host_.state->analyticsLogsPaused) return;
+    uint64_t latestSeq = host_.coordinator->GetLatestLogSeq();
+    if (latestSeq == lastFetchedLogSeq_) return;
+    // 用户下滑浏览历史日志、点击具体日志项或正在框选文本时，严格保持主体页面不动，直至滚动回最新处
+    if (IsLogsAutoUpdateHeld()) {
+        if (!logsHasPendingUpdates_) {
+            logsHasPendingUpdates_ = true;
+            InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+        }
+        return;
+    }
+    RequestLogsRefresh(true, true);
+}
+
+void AnalyticsView::RequestLogsRefresh(bool preserveScroll, bool isLiveAutoPoll) {
+    if (!isLiveAutoPoll) {
+        logsLockedByClick_ = false;
+        logsHasPendingUpdates_ = false;
+        ClearLogTextSelection();
+    }
+    auto spec = host_.state->BuildTimeRangeSpec();
+    auto [startEp, endEp] = ResolveTimeRangeEpochs(spec);
+    std::string scope = host_.state->scope;
+    std::string level = host_.state->analyticsLogLevel;
+    std::string search = host_.state->analyticsSearch;
+    DrillFilter drill = host_.state->drill;
+    uint64_t minSeq = host_.state->analyticsLogsMinSeq;
+    int64_t minEpoch = host_.state->analyticsLogsMinEpoch;
+    bool newestFirst = host_.state->analyticsLogsNewestFirst;
+
+    uint64_t reqGen = ++refreshGen_;
+    auto latestGen = latestRefreshGen_;
+    if (latestGen) latestGen->store(reqGen, std::memory_order_relaxed);
+    auto token = host_.lifecycleToken;
+
+    host_.runner->PostLatest(TaskLane::Query, [this, reqGen, latestGen, preserveScroll, isLiveAutoPoll,
+        startEp, endEp, scope, level, search, drill, minSeq, minEpoch, newestFirst, token]() {
+        auto isStale = [&]() {
+            return !token || !token->IsAlive() || (latestGen && latestGen->load(std::memory_order_relaxed) != reqGen);
+        };
+        if (isStale()) return;
+
+        uint64_t latestSeq = host_.coordinator->GetLatestLogSeq();
+        auto entries = host_.coordinator->QueryUnifiedLogsMerged(
+            startEp, endEp, scope, level, search, drill, minSeq, minEpoch, newestFirst, 1500);
+        if (isStale()) return;
+
+        host_.postToUi([this, reqGen, preserveScroll, isLiveAutoPoll, latestSeq, newestFirst, entries = std::move(entries)]() mutable {
+            if (reqGen != refreshGen_ || !IsLogsMode()) return;
+
+            // 若后台轮询回包时用户已下滑或点选日志项，则丢弃本次自动刷新，保持当前画面纹丝不动
+            if (isLiveAutoPoll && IsLogsAutoUpdateHeld()) {
+                if (!logsHasPendingUpdates_) {
+                    logsHasPendingUpdates_ = true;
+                    if (visible_) InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+                }
+                return;
+            }
+
+            logsHasPendingUpdates_ = false;
+            ClearLogTextSelection();
+
+            int oldVpH = std::max(0, static_cast<int>(rcLogsViewport_.bottom - rcLogsViewport_.top));
+            bool wasAtBottom = (!newestFirst && logsContentH_ > 0 && (logsScrollY_ + oldVpH >= logsContentH_ - host_.res->S(28)));
+
+            // 尝试保留已选中日志项
+            uint64_t prevSelSeq = 0;
+            std::string prevSelPayload;
+            if (selectedLogRow_ >= 0 && selectedLogRow_ < static_cast<int>(logEntries_.size())) {
+                prevSelSeq = logEntries_[selectedLogRow_].seq;
+                prevSelPayload = logEntries_[selectedLogRow_].payload;
+            }
+
+            lastFetchedLogSeq_ = latestSeq;
+            logEntries_ = std::move(entries);
+
+            selectedLogRow_ = -1;
+            if (!isLiveAutoPoll && (prevSelSeq > 0 || !prevSelPayload.empty())) {
+                for (size_t i = 0; i < logEntries_.size(); ++i) {
+                    if (prevSelSeq > 0 && logEntries_[i].seq == prevSelSeq) {
+                        selectedLogRow_ = static_cast<int>(i);
+                        break;
+                    }
+                    if (prevSelSeq == 0 && logEntries_[i].payload == prevSelPayload) {
+                        selectedLogRow_ = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+
+            RebuildLogRowLayout();
+            int vpH = std::max(0, static_cast<int>(rcLogsViewport_.bottom - rcLogsViewport_.top));
+            if (!preserveScroll) {
+                logsScrollY_ = newestFirst ? 0 : std::max(0, logsContentH_ - vpH);
+            } else if (!newestFirst && wasAtBottom) {
+                logsScrollY_ = std::max(0, logsContentH_ - vpH);
+            }
+            ClampLogsScroll();
+
+            if (visible_) {
+                bool filterBarMismatch = HasActiveFilterBar() != (rcBreadcrumbBar_.bottom > rcBreadcrumbBar_.top);
+                if (filterBarMismatch) {
+                    RelayoutAndRepaintMaster(false, false);
+                } else {
+                    InvalidateRect(host_.hwnd, &rcMasterCard_, FALSE);
+                }
+            }
+        });
+    });
+}
+
+void AnalyticsView::RebuildLogRowLayout() {
+    logRowTops_.clear();
+    logRowHeights_.clear();
+    logRowTextsW_.clear();
+    logRowLines_.clear();
+    logsContentH_ = 0;
+    auto& res = *host_.res;
+    int vpW = std::max(0, static_cast<int>(rcLogsViewport_.right - rcLogsViewport_.left));
+    logLayoutWidth_ = vpW;
+    if (logEntries_.empty() || vpW <= res.S(40)) return;
+
+    int padX = res.S(14);
+    int scrollReserve = res.S(16);
+    int bodyMaxW = std::max(res.S(80), vpW - padX * 2 - scrollReserve);
+
+    HDC hdc = GetDC(host_.hwnd);
+    HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontRegular) : nullptr;
+    TEXTMETRICW tm{};
+    if (hdc) GetTextMetricsW(hdc, &tm);
+    logLineH_ = std::max(res.S(22), static_cast<int>(tm.tmHeight + res.S(4)));
+    logHeaderH_ = res.S(24);
+    logPadTop_ = res.S(8);
+    int padBot = res.S(9);
+
+    auto wrapText = [&](const std::wstring& text) -> std::vector<LogWrappedLine> {
+        std::vector<LogWrappedLine> spans;
+        if (text.empty()) {
+            spans.push_back({ 0, 0 });
+            return spans;
+        }
+        if (!hdc || bodyMaxW <= 8) {
+            spans.push_back({ 0, text.size() });
+            return spans;
+        }
+        constexpr int kMaxLogLines = 8;
+        size_t pos = 0;
+        const size_t n = text.size();
+        while (pos < n && static_cast<int>(spans.size()) < kMaxLogLines) {
+            size_t nlPos = text.find_first_of(L"\r\n", pos);
+            size_t segEnd = (nlPos == std::wstring::npos) ? n : nlPos;
+            size_t segRem = segEnd - pos;
+            if (segRem == 0) {
+                spans.push_back({ pos, pos });
+                pos = segEnd + 1;
+                if (pos < n && text[segEnd] == L'\r' && text[pos] == L'\n') ++pos;
+                continue;
+            }
+            int fit = 0;
+            SIZE sz{};
+            GetTextExtentExPointW(hdc, text.c_str() + pos, static_cast<int>(segRem), bodyMaxW, &fit, nullptr, &sz);
+            if (fit <= 0) fit = 1;
+            size_t lineEnd = pos + static_cast<size_t>(fit);
+            if (lineEnd < segEnd) {
+                size_t brk = lineEnd;
+                while (brk > pos && text[brk - 1] != L' ' && text[brk - 1] != L'\t') --brk;
+                if (brk > pos && (brk - pos) * 10 >= static_cast<size_t>(fit) * 5) {
+                    lineEnd = brk;
+                }
+            }
+            spans.push_back({ pos, lineEnd });
+            pos = lineEnd;
+            if (pos == segEnd && nlPos != std::wstring::npos) {
+                ++pos;
+                if (pos < n && text[segEnd] == L'\r' && text[pos] == L'\n') ++pos;
+            }
+        }
+        if (spans.empty()) spans.push_back({ 0, 0 });
+        return spans;
+    };
+
+    logRowTops_.reserve(logEntries_.size());
+    logRowHeights_.reserve(logEntries_.size());
+    logRowTextsW_.reserve(logEntries_.size());
+    logRowLines_.reserve(logEntries_.size());
+    int y = 0;
+    for (const auto& entry : logEntries_) {
+        std::wstring wt = Utf8ToWide(entry.payload);
+        auto spans = wrapText(wt);
+        int lines = std::max(1, static_cast<int>(spans.size()));
+        int rowH = logPadTop_ + logHeaderH_ + lines * logLineH_ + padBot;
+        logRowTops_.push_back(y);
+        logRowHeights_.push_back(rowH);
+        logRowTextsW_.push_back(std::move(wt));
+        logRowLines_.push_back(std::move(spans));
+        y += rowH;
+    }
+    logsContentH_ = y;
+
+    if (hdc) {
+        if (oldF) SelectObject(hdc, oldF);
+        ReleaseDC(host_.hwnd, hdc);
+    }
+}
+
+void AnalyticsView::ClampLogsScroll() {
+    int vpH = std::max(0, static_cast<int>(rcLogsViewport_.bottom - rcLogsViewport_.top));
+    int maxScroll = std::max(0, logsContentH_ - vpH);
+    logsScrollY_ = std::clamp(logsScrollY_, 0, maxScroll);
+}
+
+bool AnalyticsView::IsLogsAtNewestEdge() const {
+    if (!IsLogsMode()) return true;
+    if (host_.state->analyticsLogsNewestFirst) {
+        return logsScrollY_ <= 0;
+    }
+    int vpH = std::max(0, static_cast<int>(rcLogsViewport_.bottom - rcLogsViewport_.top));
+    int maxScroll = std::max(0, logsContentH_ - vpH);
+    return logsScrollY_ >= maxScroll;
+}
+
+bool AnalyticsView::IsLogsAutoUpdateHeld() const {
+    return host_.state->analyticsLogsPaused || draggingLogThumb_ || draggingLogText_ || logsLockedByClick_ || !IsLogsAtNewestEdge();
+}
+
+void AnalyticsView::UnlockLogsLiveAndCatchUp() {
+    bool wasHeld = logsLockedByClick_ || logsHasPendingUpdates_;
+    logsLockedByClick_ = false;
+    logsHasPendingUpdates_ = false;
+    uint64_t latestSeq = host_.coordinator->GetLatestLogSeq();
+    if (!host_.state->analyticsLogsPaused && latestSeq != lastFetchedLogSeq_) {
+        RequestLogsRefresh(false, false);
+    } else if (wasHeld && visible_) {
+        InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+    }
+}
+
+void AnalyticsView::ClearLogTextSelection() {
+    logSelAnchor_ = {};
+    logSelCaret_ = {};
+    draggingLogText_ = false;
+}
+
+bool AnalyticsView::HasLogTextSelection() const {
+    return logSelAnchor_.IsValid() && logSelCaret_.IsValid() && logSelAnchor_ != logSelCaret_;
+}
+
+std::wstring AnalyticsView::GetSelectedLogTextW() const {
+    if (!HasLogTextSelection() || logRowTextsW_.empty()) return {};
+    LogTextPos a = (logSelAnchor_ < logSelCaret_) ? logSelAnchor_ : logSelCaret_;
+    LogTextPos b = (logSelAnchor_ < logSelCaret_) ? logSelCaret_ : logSelAnchor_;
+    int maxRow = static_cast<int>(logRowTextsW_.size()) - 1;
+    a.row = std::clamp(a.row, 0, maxRow);
+    b.row = std::clamp(b.row, 0, maxRow);
+    if (a.row > b.row) std::swap(a, b);
+    a.offset = std::min(a.offset, logRowTextsW_[a.row].size());
+    b.offset = std::min(b.offset, logRowTextsW_[b.row].size());
+    if (a.row == b.row) {
+        if (b.offset <= a.offset) return {};
+        return logRowTextsW_[a.row].substr(a.offset, b.offset - a.offset);
+    }
+    std::wstring out = logRowTextsW_[a.row].substr(a.offset);
+    for (int r = a.row + 1; r < b.row; ++r) {
+        out.append(L"\r\n");
+        out.append(logRowTextsW_[r]);
+    }
+    out.append(L"\r\n");
+    out.append(logRowTextsW_[b.row].substr(0, b.offset));
+    return out;
+}
+
+AnalyticsView::LogTextPos AnalyticsView::HitTestLogTextPos(POINT pt) const {
+    if (!IsLogsMode() || logRowTextsW_.empty() || logRowTops_.empty()) return {};
+    int contentY = (pt.y - rcLogsViewport_.top) + logsScrollY_;
+    int row = 0;
+    if (contentY <= 0) {
+        row = 0;
+    } else if (contentY >= logsContentH_) {
+        row = static_cast<int>(logRowTextsW_.size()) - 1;
+        return { row, logRowTextsW_[row].size() };
+    } else {
+        auto it = std::upper_bound(logRowTops_.begin(), logRowTops_.end(), contentY);
+        row = (it == logRowTops_.begin()) ? 0 : static_cast<int>((it - logRowTops_.begin()) - 1);
+        row = std::clamp(row, 0, static_cast<int>(logRowTextsW_.size()) - 1);
+    }
+
+    const auto& fullText = logRowTextsW_[row];
+    const auto& lines = logRowLines_[row];
+    if (fullText.empty() || lines.empty()) return { row, 0 };
+
+    auto& res = *host_.res;
+    int innerL = rcLogsViewport_.left + res.S(14);
+    int rowTop = rcLogsViewport_.top + logRowTops_[row] - logsScrollY_;
+    int bodyTop = rowTop + logPadTop_ + logHeaderH_;
+    int lineIdx = 0;
+    if (pt.y >= bodyTop && logLineH_ > 0) {
+        lineIdx = std::clamp((static_cast<int>(pt.y) - bodyTop) / logLineH_, 0, static_cast<int>(lines.size()) - 1);
+    }
+    const auto& span = lines[lineIdx];
+    size_t lineLen = (span.end > span.start) ? (span.end - span.start) : 0;
+    int dx = static_cast<int>(pt.x) - innerL;
+    if (dx <= 0 || lineLen == 0) return { row, span.start };
+
+    HDC hdc = GetDC(host_.hwnd);
+    if (!hdc) return { row, span.start };
+    HGDIOBJ oldF = SelectObject(hdc, res.fontRegular);
+    const wchar_t* linePtr = fullText.c_str() + span.start;
+    int fit = 0;
+    SIZE sz{};
+    GetTextExtentExPointW(hdc, linePtr, static_cast<int>(lineLen), dx, &fit, nullptr, &sz);
+    fit = std::clamp(fit, 0, static_cast<int>(lineLen));
+    if (fit < static_cast<int>(lineLen)) {
+        SIZE prevSz{}, nextSz{};
+        if (fit > 0) GetTextExtentPoint32W(hdc, linePtr, fit, &prevSz);
+        GetTextExtentPoint32W(hdc, linePtr, fit + 1, &nextSz);
+        int midX = (prevSz.cx + nextSz.cx) / 2;
+        if (dx >= midX) ++fit;
+    }
+    SelectObject(hdc, oldF);
+    ReleaseDC(host_.hwnd, hdc);
+    return { row, span.start + static_cast<size_t>(fit) };
+}
+
+void AnalyticsView::SelectLogWordAt(POINT pt) {
+    LogTextPos pos = HitTestLogTextPos(pt);
+    if (!pos.IsValid() || pos.row >= static_cast<int>(logRowTextsW_.size())) return;
+    const auto& text = logRowTextsW_[pos.row];
+    if (text.empty()) return;
+    size_t idx = std::min(pos.offset, text.size() - 1);
+    auto isWordChar = [](wchar_t c) {
+        return iswalnum(c) || c == L'.' || c == L'-' || c == L'_' || c >= 0x4E00;
+    };
+    size_t a = idx;
+    size_t b = idx + 1;
+    if (isWordChar(text[idx])) {
+        while (a > 0 && isWordChar(text[a - 1])) --a;
+        while (b < text.size() && isWordChar(text[b])) ++b;
+    } else if (iswspace(text[idx])) {
+        while (a > 0 && iswspace(text[a - 1])) --a;
+        while (b < text.size() && iswspace(text[b])) ++b;
+    }
+    selectedLogRow_ = pos.row;
+    logsLockedByClick_ = true;
+    logSelAnchor_ = { pos.row, a };
+    logSelCaret_ = { pos.row, b };
+    if (visible_) {
+        InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+        InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+    }
+}
+
+void AnalyticsView::CopyLogSelectionToClipboard() {
+    std::wstring sel = GetSelectedLogTextW();
+    if (sel.empty()) return;
+    CopyTextToClipboard(host_.hwnd, sel);
+    if (host_.onShowToast) host_.onShowToast(Localization::TW("Ctx.TextCopied"), false);
+}
+
+int AnalyticsView::HitTestLogRow(POINT pt) const {
+    if (!IsLogsMode() || logEntries_.empty() || !PtIn(rcLogsViewport_, pt)) return -1;
+    if (rcLogsScrollTrack_.right > rcLogsScrollTrack_.left && pt.x >= rcLogsScrollTrack_.left - host_.res->S(4)) return -1;
+    int contentY = (pt.y - rcLogsViewport_.top) + logsScrollY_;
+    if (contentY < 0 || contentY >= logsContentH_) return -1;
+    auto it = std::upper_bound(logRowTops_.begin(), logRowTops_.end(), contentY);
+    if (it == logRowTops_.begin()) return -1;
+    size_t idx = static_cast<size_t>((it - logRowTops_.begin()) - 1);
+    if (idx < logRowHeights_.size() && contentY < logRowTops_[idx] + logRowHeights_[idx]) {
+        return static_cast<int>(idx);
+    }
+    return -1;
+}
+
+RowActionTarget AnalyticsView::BuildLogRowTarget(int idx) const {
+    RowActionTarget t;
+    if (idx < 0 || idx >= static_cast<int>(logEntries_.size())) return t;
+    const auto& e = logEntries_[idx];
+    t.process = e.process;
+    t.host = e.host;
+    t.destIp = e.destIp;
+    t.destPort = e.destPort;
+    t.sourceIp = e.sourceIp;
+    t.protocol = e.protocol;
+    t.rule = e.rule;
+    t.outbound = e.outbound;
+    if (!e.host.empty()) {
+        t.preferredDimension = "host";
+        t.primaryName = e.host;
+    } else if (!e.destIp.empty()) {
+        t.preferredDimension = "dest_ip";
+        t.primaryName = e.destIp;
+    } else if (!e.process.empty() && e.process != "<system/unknown>") {
+        t.preferredDimension = "process";
+        t.primaryName = e.process;
+    } else {
+        t.canDrill = false;
+    }
+    return t;
+}
+
+void AnalyticsView::CopyLogRowToClipboard(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(logEntries_.size())) return;
+    const auto& e = logEntries_[idx];
+    std::wstring line = FormatEventTimeShortW(e.timestampEpoch, false) + L" " + Utf8ToWide(e.level) + L"\r\n" + Utf8ToWide(e.payload);
+    CopyTextToClipboard(host_.hwnd, line);
+    if (host_.onShowToast) host_.onShowToast(Localization::TW("Ctx.TextCopied"), false);
+}
+
+void AnalyticsView::ShowLogRowContextMenu(int idx, POINT screenPt) {
+    if (idx < 0 || idx >= static_cast<int>(logEntries_.size())) return;
+    const auto& e = logEntries_[idx];
+    RowActionTarget target = BuildLogRowTarget(idx);
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    enum : UINT { kCopySel = 6100, kCopyLog = 6101, kBuildRule = 6104, kAddWatch = 6105, kOpenDir = 6106 };
+
+    if (HasLogTextSelection()) {
+        AppendMenuW(menu, MF_STRING, kCopySel, Localization::TW("Audit.Logs.CopySelected").c_str());
+    }
+    AppendMenuW(menu, MF_STRING, kCopyLog, Localization::TW("Audit.Logs.CopyLine").c_str());
+
+    bool hasProc = !e.process.empty() && ProxyRuleGenerator::IsUsableValue(e.process) && !LanDeviceService::IsRemoteProcessTag(e.process);
+    RuleCandidateContext rctx;
+    rctx.process = target.process;
+    rctx.host = target.host;
+    rctx.destIp = target.destIp;
+    rctx.destPort = target.destPort;
+    rctx.sourceIp = target.sourceIp;
+    bool canRule = !target.preferredDimension.empty() && ProxyRuleGenerator::CanBuildRule(rctx, target.preferredDimension);
+    bool canWatch = ProxyRuleGenerator::IsUsableValue(target.process) || ProxyRuleGenerator::IsUsableValue(target.host) || ProxyRuleGenerator::IsUsableValue(target.destIp) || target.destPort > 0;
+    if (canRule || canWatch || hasProc) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        if (canRule) AppendMenuW(menu, MF_STRING, kBuildRule, Localization::TW("Ctx.OpenRuleBuilder").c_str());
+        if (canWatch) AppendMenuW(menu, MF_STRING, kAddWatch, Localization::TW("Ctx.AddToWatchlist").c_str());
+        if (hasProc) AppendMenuW(menu, MF_STRING, kOpenDir, Localization::TW("Ctx.OpenProcessDir").c_str());
+    }
+
+    UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, screenPt.x, screenPt.y, 0, host_.hwnd, nullptr);
+    DestroyMenu(menu);
+
+    switch (cmd) {
+        case kCopySel: CopyLogSelectionToClipboard(); break;
+        case kCopyLog: CopyLogRowToClipboard(idx); break;
+        case kBuildRule:
+            if (host_.onOpenRuleBuilder) host_.onOpenRuleBuilder(target);
+            break;
+        case kAddWatch:
+            if (host_.onAddToWatchlist) host_.onAddToWatchlist(target);
+            break;
+        case kOpenDir:
+            if (host_.onOpenProcessFolder) host_.onOpenProcessFolder(e.process);
+            break;
+        default: break;
+    }
+}
+
 void AnalyticsView::RequestMasterTableRefresh() {
+    if (IsLogsMode()) {
+        RequestLogsRefresh(false);
+        return;
+    }
     bool needSide = pendingSidePanelRefresh_ || pendingInspectorFetch_ || (topOutbounds_.empty() && topHosts_.empty());
     RequestDbRefreshInternal(needSide);
 }
 
 void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
+    if (IsLogsMode()) {
+        RequestLogsRefresh(false);
+        return;
+    }
     auto spec = host_.state->BuildTimeRangeSpec();
     auto [startEp, endEp] = ResolveTimeRangeEpochs(spec);
     std::string scope = host_.state->scope;
@@ -1154,7 +1833,7 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
             if (isStale()) return;
             host_.postToUi([this, reqGen, includeSidePanels, dim, treeMode, nodes = std::move(nodes),
                 outbounds = std::move(outbounds), hosts = std::move(hosts),
-                search, hasInsp, inspKey, inspSummary, inspShare,
+                search, drillKeywords = drill.keywords, hasInsp, inspKey, inspSummary, inspShare,
                 inspIn = std::move(inspIn), inspOb = std::move(inspOb), inspRel = std::move(inspRel), inspEvents = std::move(inspEvents)]() mutable {
                 if (reqGen != refreshGen_) return;
                 if (treeMode != IsTreeActive() || dim != std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1)) return;
@@ -1165,8 +1844,14 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                 treeNodes_ = std::move(nodes);
                 flatRows_.clear();
 
-                // 仅在搜索词发生变更或节点首次命中该搜索词时执行默认展开，保留周期刷新期间用户的显式收起/展开选择
-                std::string normSearch = ToLowerAscii(TrimAscii(search));
+                // 仅在搜索词或关键词标签发生变更、或节点首次命中时执行默认展开，保留周期刷新期间用户的显式收起/展开选择
+                std::vector<std::string> activeKws = drillKeywords;
+                if (!TrimAscii(search).empty()) activeKws.push_back(TrimAscii(search));
+                std::string normSearch;
+                for (const auto& kw : activeKws) {
+                    if (!normSearch.empty()) normSearch += "\x1F";
+                    normSearch += ToLowerAscii(TrimAscii(kw));
+                }
                 if (normSearch.empty()) {
                     host_.state->analyticsAutoExpandSearch.clear();
                     host_.state->analyticsSearchHandledProcesses.clear();
@@ -1176,7 +1861,15 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                         host_.state->analyticsSearchHandledProcesses.clear();
                     }
                     for (const auto& n : treeNodes_) {
-                        if (!n.children.empty() && !ContainsIgnoreCase(n.process, search)) {
+                        if (n.children.empty()) continue;
+                        bool anyMissProc = false;
+                        for (const auto& kw : activeKws) {
+                            if (!ContainsIgnoreCase(n.process, kw)) {
+                                anyMissProc = true;
+                                break;
+                            }
+                        }
+                        if (anyMissProc) {
                             std::string key = ToLowerAscii(n.process);
                             if (host_.state->analyticsSearchHandledProcesses.insert(key).second) {
                                 host_.state->expandedProcesses.insert(key);
@@ -1189,6 +1882,7 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                 RebuildVisibleTreeItems();
                 UpdateColumnHeadersForCurrentDim();
                 SyncListView();
+                if (lv_) InvalidateRect(lv_, nullptr, FALSE);
                 // 仅同步左表已有选中态至底部操作栏，绝不自动强制选中首行或篡改取证检视
                 SyncLeftSelectionFromList();
 
@@ -1197,6 +1891,7 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                     topOutbounds_ = std::move(outbounds);
                     topHosts_ = std::move(hosts);
                     SyncRouteList();
+                    if (lvRoute_) InvalidateRect(lvRoute_, nullptr, FALSE);
                     if (hasInsp && inspector_.valid && inspector_.key == inspKey) {
                         pendingInspectorFetch_ = false;
                         if (inspSummary.has_value()) {
@@ -1261,6 +1956,7 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                 SortCurrentData();
                 UpdateColumnHeadersForCurrentDim();
                 SyncListView();
+                if (lv_) InvalidateRect(lv_, nullptr, FALSE);
                 // 仅同步左表已有选中态至底部操作栏，绝不自动强制选中首行或篡改取证检视
                 SyncLeftSelectionFromList();
 
@@ -1269,6 +1965,7 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                     topOutbounds_ = std::move(outbounds);
                     topHosts_ = std::move(hosts);
                     SyncRouteList();
+                    if (lvRoute_) InvalidateRect(lvRoute_, nullptr, FALSE);
                     if (hasInsp && inspector_.valid && inspector_.key == inspKey) {
                         pendingInspectorFetch_ = false;
                         if (inspSummary.has_value()) {
@@ -1327,6 +2024,19 @@ bool AnalyticsView::IsChipInspected(const FilterChip& chip) const {
 }
 
 void AnalyticsView::InspectLeftRow(int rowIdx) {
+    // 若搜索框有活跃关键词尚未转为叠加标签，点选左侧条目时自动固化为关键词标签并清空输入框，确保取证检视不会跳变至无关流量
+    std::string activeSearch = TrimAscii(host_.state->analyticsSearch);
+    if (!activeSearch.empty()) {
+        KillTimer(host_.hwnd, kIdSearchTimer);
+        host_.state->drill.AddKeyword(activeSearch);
+        host_.state->analyticsSearch.clear();
+        hoveredSearchClear_ = false;
+        suppressSearchChange_ = true;
+        if (editSearch_) SetWindowTextW(editSearch_, L"");
+        suppressSearchChange_ = false;
+        RelayoutAndRepaintMaster(true, false);
+    }
+
     SyncLeftSelectionFromList();
     int count = dataIsTree_ ? static_cast<int>(visibleTreeItems_.size()) : static_cast<int>(flatRows_.size());
     if (rowIdx < 0 || rowIdx >= count) return;
@@ -1384,7 +2094,12 @@ void AnalyticsView::InspectLeftRow(int rowIdx) {
 
 void AnalyticsView::InspectChipEntity(const FilterChip& chip) {
     if (!chip.clickableBody || chip.field == "clearAll") return;
+    if (chip.field == "keyword") {
+        FocusSearch();
+        return;
+    }
     DrillFilter df;
+    df.keywords = host_.state->drill.keywords;
     std::string dimKey;
     if (chip.field == "process") { dimKey = "process"; df.process = chip.rawValue; }
     else if (chip.field == "host") { dimKey = "host"; df.host = chip.rawValue; }
@@ -1856,18 +2571,22 @@ void AnalyticsView::FocusSearch() {
 bool AnalyticsView::HandleEscape() {
     if (!visible_) return false;
     if (!host_.state->analyticsSearch.empty()) {
-        KillTimer(host_.hwnd, kIdSearchTimer);
-        host_.state->analyticsSearch.clear();
-        ResetSearchAutoExpandForQuery("");
-        hoveredSearchClear_ = false;
-        suppressSearchChange_ = true;
-        if (editSearch_) SetWindowTextW(editSearch_, L"");
-        suppressSearchChange_ = false;
-        RelayoutAndRepaintMaster(true, false);
-        RequestDbRefresh();
+        ClearSearchInputOnly();
         return true;
     }
-    if (!inspector_.selectedOutboundFilter.empty()) {
+    if (IsLogsMode() && (HasLogTextSelection() || logsLockedByClick_ || selectedLogRow_ >= 0)) {
+        ClearLogTextSelection();
+        selectedLogRow_ = -1;
+        if (IsLogsAtNewestEdge()) {
+            UnlockLogsLiveAndCatchUp();
+        } else {
+            logsLockedByClick_ = false;
+        }
+        InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+        InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+        return true;
+    }
+    if (!IsLogsMode() && !inspector_.selectedOutboundFilter.empty()) {
         inspector_.selectedOutboundFilter.clear();
         FetchInspectorRelatedAsync();
         InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
@@ -1880,6 +2599,25 @@ bool AnalyticsView::HandleEscape() {
         hoveredChipClose_ = false;
         RelayoutAndRepaintMaster(false, false);
         RequestDbRefresh();
+        return true;
+    }
+    return false;
+}
+
+bool AnalyticsView::HandleReturnKey() {
+    if (!visible_ || !editSearch_ || GetFocus() != editSearch_) return false;
+    CommitSearchToFilterChip(true);
+    return true;
+}
+
+bool AnalyticsView::HandleCopyKey() {
+    if (!visible_ || !IsLogsMode()) return false;
+    if (HasLogTextSelection()) {
+        CopyLogSelectionToClipboard();
+        return true;
+    }
+    if (selectedLogRow_ >= 0 && selectedLogRow_ < static_cast<int>(logEntries_.size())) {
+        CopyLogRowToClipboard(selectedLogRow_);
         return true;
     }
     return false;
@@ -1918,36 +2656,42 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         DrawTextW(hdc, Localization::TW(kDimLocKeys[dimId]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    // 2. Tree / Flat
-    if (host_.state->analyticsDim == 0 && rcTreeBtn_.right > rcTreeBtn_.left) {
-        auto drawMode = [&](const RECT& r, const std::wstring& txt, bool active, bool hov) {
-            COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurface);
-            COLORREF bd = active ? acc.base : pal.borderStrong;
-            DrawRoundRectAA(g, r, res.Sf(6.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
-            SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
-            SetTextColor(hdc, active ? acc.base : pal.textBody);
-            RECT tr = { r.left + res.S(2), r.top, r.right - res.S(2), r.bottom };
-            DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        };
-        drawMode(rcTreeBtn_, Localization::TW("Overview.Mode.Combined"), host_.state->analyticsTreeMode, hoveredMode_ == 0);
-        drawMode(rcFlatBtn_, Localization::TW("Overview.Mode.Flat"), !host_.state->analyticsTreeMode, hoveredMode_ == 1);
+    bool logsMode = IsLogsMode();
+
+    // 2. Tree / Flat 或 统一日志控制栏
+    if (logsMode) {
+        PaintLogsToolbar(hdc, g);
+    } else {
+        if (host_.state->analyticsDim == 0 && rcTreeBtn_.right > rcTreeBtn_.left) {
+            auto drawMode = [&](const RECT& r, const std::wstring& txt, bool active, bool hov) {
+                Gdiplus::Color bg = (!active && hov) ? ToGpColor(pal.bgHover) : Gdiplus::Color(0, 0, 0, 0);
+                COLORREF bd = active ? acc.base : pal.borderStrong;
+                DrawRoundRectAA(g, r, res.Sf(6.0f), bg, ToGpColor(bd), 1.0f);
+                SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
+                SetTextColor(hdc, active ? acc.base : pal.textBody);
+                RECT tr = { r.left + res.S(2), r.top, r.right - res.S(2), r.bottom };
+                DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            };
+            drawMode(rcTreeBtn_, Localization::TW("Overview.Mode.Combined"), host_.state->analyticsTreeMode, hoveredMode_ == 0);
+            drawMode(rcFlatBtn_, Localization::TW("Overview.Mode.Flat"), !host_.state->analyticsTreeMode, hoveredMode_ == 1);
+        }
+
+        // 3. Top N
+        {
+            static const wchar_t* kLimitLabels[4] = { L"Top 20 ▾", L"Top 50 ▾", L"Top 100 ▾", nullptr };
+            int idx = std::clamp(host_.state->analyticsLimitIdx, 0, 3);
+            std::wstring limTxt = idx < 3 ? kLimitLabels[idx] : (Localization::TW("Overview.Limit.All") + L" ▾");
+            DrawRoundRectAA(g, rcLimitBtn_, res.Sf(6.0f),
+                ToGpColor(hoveredLimit_ ? pal.bgHover : pal.bgSurface),
+                ToGpColor(pal.borderStrong), 1.0f);
+            SelectObject(hdc, res.fontSmall);
+            SetTextColor(hdc, pal.textBody);
+            RECT tr = { rcLimitBtn_.left + res.S(2), rcLimitBtn_.top, rcLimitBtn_.right - res.S(2), rcLimitBtn_.bottom };
+            DrawTextW(hdc, limTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
     }
 
-    // 3. Top N
-    {
-        static const wchar_t* kLimitLabels[4] = { L"Top 20 ▾", L"Top 50 ▾", L"Top 100 ▾", nullptr };
-        int idx = std::clamp(host_.state->analyticsLimitIdx, 0, 3);
-        std::wstring limTxt = idx < 3 ? kLimitLabels[idx] : (Localization::TW("Overview.Limit.All") + L" ▾");
-        DrawRoundRectAA(g, rcLimitBtn_, res.Sf(6.0f),
-            ToGpColor(hoveredLimit_ ? pal.bgHover : pal.bgSurface),
-            ToGpColor(pal.borderStrong), 1.0f);
-        SelectObject(hdc, res.fontSmall);
-        SetTextColor(hdc, pal.textBody);
-        RECT tr = { rcLimitBtn_.left + res.S(2), rcLimitBtn_.top, rcLimitBtn_.right - res.S(2), rcLimitBtn_.bottom };
-        DrawTextW(hdc, limTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-    }
-
-    // 4. 搜索框
+    // 4. 搜索框（含清除 × 与显式「搜索」按钮，点击后自动转化为「按此筛选」关键词标签）
     DrawModernInputBoxAA(g, rcSearchBox_, GetFocus() == editSearch_, false, res.dpi);
     DrawVectorIcon(g, VectorIconId::Search,
         static_cast<float>(rcSearchBox_.left + res.S(7)),
@@ -1960,18 +2704,30 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             static_cast<float>(rcSearchClear_.top + res.S(4)),
             res.Sf(10.0f), hoveredSearchClear_ ? pal.textPrimary : pal.textMuted, 1.5f);
     }
+    if (rcSearchSubmit_.right > rcSearchSubmit_.left) {
+        bool hasQuery = !host_.state->analyticsSearch.empty();
+        COLORREF sBg = hasQuery
+            ? (hoveredSearchSubmit_ ? acc.hover : acc.base)
+            : (hoveredSearchSubmit_ ? pal.bgHover : pal.bgSurfaceAlt);
+        COLORREF sBd = hasQuery ? sBg : pal.borderSubtle;
+        COLORREF sFg = hasQuery ? RGB(255, 255, 255) : pal.textSecondary;
+        DrawRoundRectAA(g, rcSearchSubmit_, res.Sf(4.0f), ToGpColor(sBg), ToGpColor(sBd), hasQuery ? 0.0f : 1.0f);
+        SelectObject(hdc, hasQuery ? res.fontSmallBold : res.fontSmall);
+        SetTextColor(hdc, sFg);
+        RECT sr = rcSearchSubmit_;
+        DrawTextW(hdc, Localization::TW("Audit.SearchBtn").c_str(), -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
 
-    // 5. 面包屑筛选条（本体点击：取证检视跳转至对应实体；右侧 × 点击：移除该筛选条件）
+    // 5. 面包屑筛选条（统一空心描边胶囊，内部不填充近似底色；本体点击切换检视，右侧 × 移除对应条件）
     if (HasActiveFilterBar() && !chips_.empty()) {
         for (size_t i = 0; i < chips_.size(); ++i) {
             const auto& c = chips_[i];
             bool isClear = (c.field == "clearAll");
             bool isHov = (hoveredChip_ == static_cast<int>(i));
             if (isClear) {
-                COLORREF bg = isHov ? pal.dangerSoft : pal.bgSurface;
                 COLORREF bd = isHov ? pal.dangerBorder : pal.borderSubtle;
                 COLORREF fg = isHov ? pal.dangerFg : pal.textSecondary;
-                DrawRoundRectAA(g, c.rect, res.Sf(4.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
+                DrawRoundRectAA(g, c.rect, res.Sf(4.0f), Gdiplus::Color(0, 0, 0, 0), ToGpColor(bd), 1.0f);
                 SelectObject(hdc, res.fontSmall);
                 SetTextColor(hdc, fg);
                 RECT tr = c.rect;
@@ -1983,22 +2739,21 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             bool hovBody = isHov && !hoveredChipClose_ && c.clickableBody;
             bool hovClose = isHov && hoveredChipClose_;
 
-            COLORREF bg = (isInspected || hovBody) ? acc.soft : pal.bgSurfaceAlt;
             COLORREF bd = (isInspected || hovBody) ? acc.base : pal.borderStrong;
             COLORREF fg = (isInspected || hovBody) ? acc.base : pal.textPrimary;
-            DrawRoundRectAA(g, c.rect, res.Sf(4.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
+            DrawRoundRectAA(g, c.rect, res.Sf(4.0f), Gdiplus::Color(0, 0, 0, 0), ToGpColor(bd), 1.0f);
 
             SelectObject(hdc, isInspected ? res.fontSmallBold : res.fontSmall);
             SetTextColor(hdc, fg);
-            RECT tr = { c.bodyRect.left + res.S(10), c.bodyRect.top, c.bodyRect.right - res.S(4), c.bodyRect.bottom };
-            DrawTextW(hdc, c.label.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            RECT tr = { c.bodyRect.left + res.S(12), c.bodyRect.top, c.bodyRect.right - res.S(6), c.bodyRect.bottom };
+            DrawTextW(hdc, c.label.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
             Gdiplus::Pen divPen(ToGpColor((isInspected || hovBody) ? acc.disabled : pal.borderSubtle), 1.0f);
             float dx = static_cast<float>(c.closeRect.left - res.S(1));
             g.DrawLine(&divPen, dx, static_cast<float>(c.rect.top + res.S(6)), dx, static_cast<float>(c.rect.bottom - res.S(6)));
 
             if (hovClose) {
-                DrawRoundRectAA(g, c.closeRect, res.Sf(3.0f), ToGpColor(pal.dangerSoft), ToGpColor(pal.dangerBorder), 1.0f);
+                DrawRoundRectAA(g, c.closeRect, res.Sf(3.0f), Gdiplus::Color(0, 0, 0, 0), ToGpColor(pal.dangerBorder), 1.0f);
             }
             float xSz = res.Sf(8.5f);
             DrawVectorIcon(g, VectorIconId::Close,
@@ -2009,12 +2764,478 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     }
 
     SelectObject(hdc, oldF);
-    PaintActionBar(hdc, g);
-    PaintRouteCard(hdc, g);
-    PaintInspector(hdc, g);
+    if (logsMode) {
+        PaintLogsViewport(hdc, g);
+        PaintLogsActionBar(hdc, g);
+    } else {
+        PaintActionBar(hdc, g);
+        PaintRouteCard(hdc, g);
+        PaintInspector(hdc, g);
+    }
+}
+
+void AnalyticsView::PaintLogsToolbar(HDC hdc, Gdiplus::Graphics& g) {
+    auto& res = *host_.res;
+    const auto& pal = ThemeManager::Colors();
+    const auto& acc = ThemeManager::Accent();
+
+    // 日志等级分段槽（全部 | DEBUG | INFO | WARNING | ERROR）
+    if (rcLogLevelDock_.right > rcLogLevelDock_.left) {
+        DrawRoundRectAA(g, rcLogLevelDock_, res.Sf(5.0f), ToGpColor(pal.bgDockTrack), ToGpColor(pal.borderSubtle), 1.0f);
+        for (int i = 0; i < kLogLevelCount; ++i) {
+            bool active = EqualsIgnoreCase(host_.state->analyticsLogLevel, kLogLevelValues[i]);
+            bool hov = (hoveredLogLevel_ == i);
+            if (active) {
+                DrawRoundRectAA(g, rcLogLevelBtns_[i], res.Sf(4.0f), ToGpColor(pal.bgSurface), ToGpColor(pal.borderSubtle), 1.0f);
+            } else if (hov) {
+                DrawRoundRectAA(g, rcLogLevelBtns_[i], res.Sf(4.0f), ToGpColor(pal.bgHover), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+            }
+            COLORREF activeCol = LogLevelSemanticColor(kLogLevelValues[i], pal, acc);
+            SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
+            SetTextColor(hdc, active ? activeCol : pal.textSecondary);
+            RECT tr = rcLogLevelBtns_[i];
+            DrawTextW(hdc, Localization::TW(kLogLevelLocKeys[i]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+    }
+
+    // 暂停/继续按钮（暂停态采用空心强调描边，内部留空）
+    if (rcLogPauseBtn_.right > rcLogPauseBtn_.left) {
+        bool paused = host_.state->analyticsLogsPaused;
+        bool hov = (hoveredLogBtn_ == 0);
+        Gdiplus::Color bg = (!paused && hov) ? ToGpColor(pal.bgHover) : Gdiplus::Color(0, 0, 0, 0);
+        COLORREF bd = paused ? acc.base : pal.borderStrong;
+        COLORREF fg = paused ? acc.base : pal.textPrimary;
+        DrawRoundRectAA(g, rcLogPauseBtn_, res.Sf(6.0f), bg, ToGpColor(bd), 1.0f);
+        float isz = res.Sf(12.0f);
+        float ix = static_cast<float>(rcLogPauseBtn_.left + res.S(9));
+        float iy = static_cast<float>(rcLogPauseBtn_.top) + (static_cast<float>(rcLogPauseBtn_.bottom - rcLogPauseBtn_.top) - isz) * 0.5f;
+        DrawVectorIcon(g, paused ? VectorIconId::Play : VectorIconId::Pause, ix, iy, isz, fg, 1.5f);
+        SelectObject(hdc, paused ? res.fontSmallBold : res.fontSmall);
+        SetTextColor(hdc, fg);
+        RECT tr = { rcLogPauseBtn_.left + res.S(24), rcLogPauseBtn_.top, rcLogPauseBtn_.right - res.S(6), rcLogPauseBtn_.bottom };
+        DrawTextW(hdc, Localization::TW(paused ? "Live.Resume" : "Live.Pause").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    // 排序方向切换按钮（最新优先 / 最早优先）
+    if (rcLogOrderBtn_.right > rcLogOrderBtn_.left) {
+        bool hov = (hoveredLogBtn_ == 1);
+        DrawRoundRectAA(g, rcLogOrderBtn_, res.Sf(6.0f),
+            ToGpColor(hov ? pal.bgHover : pal.bgSurface),
+            ToGpColor(pal.borderStrong), 1.0f);
+        SelectObject(hdc, res.fontSmall);
+        SetTextColor(hdc, pal.textBody);
+        std::wstring lbl = (host_.state->analyticsLogsNewestFirst ? L"↓ " : L"↑ ")
+            + Localization::TW(host_.state->analyticsLogsNewestFirst ? "Audit.Logs.OrderNewest" : "Audit.Logs.OrderOldest");
+        RECT tr = { rcLogOrderBtn_.left + res.S(4), rcLogOrderBtn_.top, rcLogOrderBtn_.right - res.S(4), rcLogOrderBtn_.bottom };
+        DrawTextW(hdc, lbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    // 清空后的「显示历史」恢复按钮
+    if (rcLogRestoreBtn_.right > rcLogRestoreBtn_.left) {
+        bool hov = (hoveredLogBtn_ == 2);
+        DrawRoundRectAA(g, rcLogRestoreBtn_, res.Sf(6.0f),
+            ToGpColor(hov ? pal.bgHover : pal.bgSurface),
+            ToGpColor(pal.borderStrong), 1.0f);
+        SelectObject(hdc, res.fontSmall);
+        SetTextColor(hdc, acc.base);
+        RECT tr = rcLogRestoreBtn_;
+        DrawTextW(hdc, Localization::TW("Audit.Logs.Restore").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+
+    // 清除按钮（采用强调蓝主按钮样式）
+    if (rcLogClearBtn_.right > rcLogClearBtn_.left) {
+        bool hov = (hoveredLogBtn_ == 3);
+        COLORREF bg = hov ? acc.hover : acc.base;
+        DrawRoundRectAA(g, rcLogClearBtn_, res.Sf(6.0f), ToGpColor(bg), ToGpColor(bg), 0.0f);
+        SelectObject(hdc, res.fontSmallBold);
+        SetTextColor(hdc, RGB(255, 255, 255));
+        RECT tr = rcLogClearBtn_;
+        DrawTextW(hdc, Localization::TW("Audit.Logs.Clear").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+}
+
+void AnalyticsView::PaintLogsViewport(HDC hdc, Gdiplus::Graphics& g) {
+    rcLogsScrollTrack_ = {};
+    rcLogsScrollThumb_ = {};
+    if (rcLogsViewport_.right <= rcLogsViewport_.left || rcLogsViewport_.bottom <= rcLogsViewport_.top) return;
+
+    auto& res = *host_.res;
+    const auto& pal = ThemeManager::Colors();
+    const auto& acc = ThemeManager::Accent();
+    SetBkMode(hdc, TRANSPARENT);
+
+    // 视口顶部分隔线
+    Gdiplus::Pen topSep(ToGpColor(pal.borderSubtle), 1.0f);
+    g.DrawLine(&topSep,
+        static_cast<float>(rcLogsViewport_.left),
+        static_cast<float>(rcLogsViewport_.top) + 0.5f,
+        static_cast<float>(rcLogsViewport_.right),
+        static_cast<float>(rcLogsViewport_.top) + 0.5f);
+
+    int vpH = std::max(0, static_cast<int>(rcLogsViewport_.bottom - rcLogsViewport_.top));
+    int vpW = std::max(0, static_cast<int>(rcLogsViewport_.right - rcLogsViewport_.left));
+    if (vpW != logLayoutWidth_) {
+        RebuildLogRowLayout();
+        ClampLogsScroll();
+    }
+
+    HGDIOBJ oldF = SelectObject(hdc, res.fontRegular);
+
+    if (logEntries_.empty()) {
+        SelectObject(hdc, res.fontRegular);
+        SetTextColor(hdc, pal.textMuted);
+        RECT emp = rcLogsViewport_;
+        DrawTextW(hdc, Localization::TW("Audit.Logs.Empty").c_str(), -1, &emp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, oldF);
+        return;
+    }
+
+    auto hlKws = ActiveHighlightKeywordsW();
+    int padX = res.S(14);
+    int scrollReserve = res.S(16);
+    int contentR = rcLogsViewport_.right - padX - scrollReserve;
+
+    int savedDc = SaveDC(hdc);
+    IntersectClipRect(hdc, rcLogsViewport_.left, rcLogsViewport_.top + 1, rcLogsViewport_.right, rcLogsViewport_.bottom);
+    Gdiplus::GraphicsState gState = g.Save();
+    g.SetClip(Gdiplus::Rect(
+        rcLogsViewport_.left,
+        rcLogsViewport_.top + 1,
+        vpW,
+        std::max(0, vpH - 1)));
+
+    // 利用前缀和二分定位首个可见行，确保上千条日志 O(visible) 恒定耗时绘制
+    size_t firstIdx = 0;
+    if (!logRowTops_.empty()) {
+        auto it = std::upper_bound(logRowTops_.begin(), logRowTops_.end(), logsScrollY_);
+        if (it != logRowTops_.begin()) firstIdx = static_cast<size_t>((it - logRowTops_.begin()) - 1);
+    }
+
+    // 预先规范化文本选区区间（支持跨行拖拽与双击选词）
+    bool hasTextSel = HasLogTextSelection();
+    LogTextPos selStart{}, selEnd{};
+    if (hasTextSel) {
+        selStart = (logSelAnchor_ < logSelCaret_) ? logSelAnchor_ : logSelCaret_;
+        selEnd = (logSelAnchor_ < logSelCaret_) ? logSelCaret_ : logSelAnchor_;
+    }
+
+    auto findMatchRanges = [](const std::wstring& text, const std::vector<std::wstring>& kws) {
+        std::vector<std::pair<size_t, size_t>> ranges;
+        if (text.empty() || kws.empty()) return ranges;
+        std::wstring lowText = text;
+        for (auto& ch : lowText) ch = static_cast<wchar_t>(towlower(ch));
+        for (const auto& kw : kws) {
+            if (kw.empty()) continue;
+            std::wstring lowKw = kw;
+            for (auto& ch : lowKw) ch = static_cast<wchar_t>(towlower(ch));
+            size_t pos = 0;
+            while ((pos = lowText.find(lowKw, pos)) != std::wstring::npos) {
+                ranges.push_back({ pos, pos + lowKw.size() });
+                pos += lowKw.size();
+            }
+        }
+        if (ranges.size() > 1) {
+            std::sort(ranges.begin(), ranges.end());
+            std::vector<std::pair<size_t, size_t>> merged;
+            merged.reserve(ranges.size());
+            for (const auto& r : ranges) {
+                if (merged.empty() || r.first > merged.back().second) merged.push_back(r);
+                else merged.back().second = std::max(merged.back().second, r.second);
+            }
+            ranges.swap(merged);
+        }
+        return ranges;
+    };
+
+    SelectObject(hdc, res.fontRegular);
+    TEXTMETRICW bodyTm{};
+    GetTextMetricsW(hdc, &bodyTm);
+    int textOffsetY = std::max(0, (logLineH_ - static_cast<int>(bodyTm.tmHeight)) / 2);
+
+    Gdiplus::Pen rowHair(ToGpColor(pal.hairline), 1.0f);
+    for (size_t i = firstIdx; i < logEntries_.size() && i < logRowTops_.size(); ++i) {
+        int rowTop = rcLogsViewport_.top + logRowTops_[i] - logsScrollY_;
+        int rowH = logRowHeights_[i];
+        int rowBot = rowTop + rowH;
+        if (rowTop > rcLogsViewport_.bottom) break;
+        if (rowBot < rcLogsViewport_.top) continue;
+
+        const auto& e = logEntries_[i];
+        bool isSel = (selectedLogRow_ == static_cast<int>(i));
+        bool isHov = (hoveredLogRow_ == static_cast<int>(i));
+
+        RECT rowRc = { rcLogsViewport_.left, rowTop, rcLogsViewport_.right - scrollReserve + res.S(2), rowBot };
+        int rowX = static_cast<int>(rowRc.left);
+        int rowY = static_cast<int>(rowRc.top);
+        int rowW = static_cast<int>(rowRc.right - rowRc.left);
+        int rowBoxH = static_cast<int>(rowRc.bottom - rowRc.top);
+        COLORREF rowBg = pal.bgSurface;
+        if (isSel) {
+            rowBg = pal.bgRowSelected;
+            Gdiplus::SolidBrush selBr(ToGpColor(rowBg));
+            g.FillRectangle(&selBr, rowX, rowY, rowW, rowBoxH);
+            Gdiplus::SolidBrush barBr(ToGpColor(acc.base));
+            g.FillRectangle(&barBr, rowX, rowY + res.S(4), res.S(3), std::max(res.S(8), rowH - res.S(8)));
+        } else if (isHov) {
+            rowBg = pal.bgHover;
+            Gdiplus::SolidBrush hovBr(ToGpColor(rowBg));
+            g.FillRectangle(&hovBr, rowX, rowY, rowW, rowBoxH);
+        } else if (i % 2 == 1) {
+            rowBg = pal.bgRowAlt;
+            Gdiplus::SolidBrush altBr(ToGpColor(rowBg));
+            g.FillRectangle(&altBr, rowX, rowY, rowW, rowBoxH);
+        }
+
+        int innerL = rcLogsViewport_.left + padX;
+        int metaTop = rowTop + logPadTop_;
+        int metaBot = metaTop + logHeaderH_ - res.S(2);
+
+        // 第 1 行：时间戳 + 彩色日志等级（不绘制右侧冗余分类胶囊，语义由正文直接呈现）
+        std::wstring tsTxt = FormatEventTimeShortW(e.timestampEpoch, false);
+        SelectObject(hdc, res.fontMono ? res.fontMono : res.fontSmall);
+        SIZE tsz{};
+        GetTextExtentPoint32W(hdc, tsTxt.c_str(), static_cast<int>(tsTxt.size()), &tsz);
+        RECT tsRc = { innerL, metaTop, innerL + tsz.cx + res.S(4), metaBot };
+        DrawHighlightedTextMultiW(hdc, tsTxt, hlKws, tsRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, pal.textMuted, res.dpi, isSel);
+
+        std::wstring lvlTxt = Utf8ToWide(e.level.empty() ? "INFO" : e.level);
+        COLORREF lvlCol = LogLevelSemanticColor(e.level, pal, acc);
+        SelectObject(hdc, res.fontSmallBold);
+        SIZE lsz{};
+        GetTextExtentPoint32W(hdc, lvlTxt.c_str(), static_cast<int>(lvlTxt.size()), &lsz);
+        RECT lvlRc = { tsRc.right + res.S(8), metaTop, tsRc.right + res.S(8) + lsz.cx + res.S(6), metaBot };
+        DrawHighlightedTextMultiW(hdc, lvlTxt, hlKws, lvlRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, lvlCol, res.dpi, isSel);
+
+        // 第 2+ 行：完整流量轨迹文本（支持自动折行、多关键词默认蓝色高亮与精确字符级文本选择）
+        SelectObject(hdc, res.fontRegular);
+        COLORREF bodyCol = (e.eventKind == "DIAL_ERROR" || e.eventKind == "RELAY_ERROR" || EqualsIgnoreCase(e.level, "ERROR"))
+            ? pal.textPrimary
+            : (EqualsIgnoreCase(e.level, "DEBUG") ? pal.textSecondary : pal.textPrimary);
+        const std::wstring& fullText = (i < logRowTextsW_.size()) ? logRowTextsW_[i] : Utf8ToWide(e.payload);
+        auto kwRanges = findMatchRanges(fullText, hlKws);
+        COLORREF hlBgCol = BlendRgbLocal(rowBg, acc.base, pal.isDark ? 0.34 : 0.22);
+
+        bool rowHasSel = hasTextSel && (static_cast<int>(i) >= selStart.row && static_cast<int>(i) <= selEnd.row);
+        size_t rowSelA = 0, rowSelB = 0;
+        if (rowHasSel) {
+            rowSelA = (static_cast<int>(i) == selStart.row) ? std::min(selStart.offset, fullText.size()) : 0;
+            rowSelB = (static_cast<int>(i) == selEnd.row) ? std::min(selEnd.offset, fullText.size()) : fullText.size();
+            if (rowSelB <= rowSelA) rowHasSel = false;
+        }
+
+        int bodyTop = rowTop + logPadTop_ + logHeaderH_;
+        const auto& lines = (i < logRowLines_.size()) ? logRowLines_[i] : std::vector<LogWrappedLine>{ { 0, fullText.size() } };
+        for (size_t li = 0; li < lines.size(); ++li) {
+            const auto& span = lines[li];
+            int ly = bodyTop + static_cast<int>(li) * logLineH_;
+            int textY = ly + textOffsetY;
+            if (ly > rcLogsViewport_.bottom) break;
+            if (ly + logLineH_ < rcLogsViewport_.top) continue;
+
+            size_t lineLen = (span.end > span.start) ? (span.end - span.start) : 0;
+            const wchar_t* linePtr = fullText.c_str() + span.start;
+
+            auto measureSubX = [&](size_t relChars) -> int {
+                if (relChars == 0) return 0;
+                SIZE s{};
+                GetTextExtentPoint32W(hdc, linePtr, static_cast<int>(relChars), &s);
+                return static_cast<int>(s.cx);
+            };
+
+            // 1. 搜索关键词浅蓝底纹
+            if (!kwRanges.empty() && lineLen > 0) {
+                for (const auto& mr : kwRanges) {
+                    size_t ka = std::max(mr.first, span.start);
+                    size_t kb = std::min(mr.second, span.end);
+                    if (ka >= kb) continue;
+                    int kx1 = innerL + measureSubX(ka - span.start);
+                    int kx2 = innerL + measureSubX(kb - span.start);
+                    RECT kwRc = { kx1 - 1, ly + 1, std::min<int>(contentR, kx2 + 1), ly + logLineH_ - 1 };
+                    if (kwRc.right > kwRc.left) {
+                        DrawRoundRectAA(g, kwRc, res.Sf(2.5f), ToGpColor(hlBgCol), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+                    }
+                }
+            }
+
+            // 2. 常规正文绘制
+            if (lineLen > 0) {
+                SetTextColor(hdc, bodyCol);
+                ExtTextOutW(hdc, innerL, textY, 0, nullptr, linePtr, static_cast<UINT>(lineLen), nullptr);
+            }
+
+            // 3. 搜索关键词蓝色文字叠加（同起点裁剪，零字距偏移）
+            if (!kwRanges.empty() && lineLen > 0) {
+                for (const auto& mr : kwRanges) {
+                    size_t ka = std::max(mr.first, span.start);
+                    size_t kb = std::min(mr.second, span.end);
+                    if (ka >= kb) continue;
+                    int kx1 = innerL + measureSubX(ka - span.start);
+                    int kx2 = innerL + measureSubX(kb - span.start);
+                    if (kx2 > kx1) {
+                        int kDc = SaveDC(hdc);
+                        IntersectClipRect(hdc, kx1, ly, std::min<int>(contentR, kx2), ly + logLineH_);
+                        SetTextColor(hdc, acc.base);
+                        ExtTextOutW(hdc, innerL, textY, 0, nullptr, linePtr, static_cast<UINT>(lineLen), nullptr);
+                        RestoreDC(hdc, kDc);
+                    }
+                }
+            }
+
+            // 4. 用户文本选区（实心强调蓝底 + 白色前景，清晰区分于关键词匹配高亮）
+            if (rowHasSel && lineLen > 0) {
+                size_t sa = std::max(rowSelA, span.start);
+                size_t sb = std::min(rowSelB, span.end);
+                if (sa < sb) {
+                    int sx1 = innerL + measureSubX(sa - span.start);
+                    int sx2 = innerL + measureSubX(sb - span.start);
+                    if (li + 1 == lines.size() && selEnd.row > static_cast<int>(i)) {
+                        sx2 = std::min<int>(contentR, sx2 + res.S(5));
+                    }
+                    sx2 = std::min<int>(contentR, sx2);
+                    if (sx2 > sx1) {
+                        Gdiplus::SolidBrush selFill(ToGpColor(acc.base));
+                        g.FillRectangle(&selFill, sx1, ly, sx2 - sx1, logLineH_);
+                        int sDc = SaveDC(hdc);
+                        IntersectClipRect(hdc, sx1, ly, sx2, ly + logLineH_);
+                        SetTextColor(hdc, RGB(255, 255, 255));
+                        ExtTextOutW(hdc, innerL, textY, 0, nullptr, linePtr, static_cast<UINT>(lineLen), nullptr);
+                        RestoreDC(hdc, sDc);
+                    }
+                }
+            }
+        }
+
+        // 底部分隔细线
+        g.DrawLine(&rowHair,
+            static_cast<float>(innerL),
+            static_cast<float>(rowBot) - 0.5f,
+            static_cast<float>(contentR),
+            static_cast<float>(rowBot) - 0.5f);
+    }
+
+    g.Restore(gState);
+    RestoreDC(hdc, savedDc);
+
+    // 现代细长滚动条（支持点击轨道翻页与鼠标拖拽）
+    if (logsContentH_ > vpH && vpH > res.S(24)) {
+        int sbW = res.S(6);
+        int sbX = rcLogsViewport_.right - res.S(9);
+        int sbTop = rcLogsViewport_.top + res.S(6);
+        int sbH = vpH - res.S(12);
+        rcLogsScrollTrack_ = { sbX - res.S(2), sbTop, sbX + sbW + res.S(2), sbTop + sbH };
+        int thumbH = std::max(res.S(28), static_cast<int>(std::round(static_cast<double>(sbH) * vpH / static_cast<double>(logsContentH_))));
+        int maxScroll = std::max(1, logsContentH_ - vpH);
+        int thumbY = sbTop + static_cast<int>(std::round(static_cast<double>(sbH - thumbH) * logsScrollY_ / static_cast<double>(maxScroll)));
+        rcLogsScrollThumb_ = { sbX, thumbY, sbX + sbW, thumbY + thumbH };
+        COLORREF thumbCol = draggingLogThumb_ ? acc.base : pal.borderStrong;
+        DrawRoundRectAA(g, rcLogsScrollThumb_, res.Sf(3.0f), ToGpColor(thumbCol), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+    }
+
+    SelectObject(hdc, oldF);
+}
+
+void AnalyticsView::PaintLogsActionBar(HDC hdc, Gdiplus::Graphics& g) {
+    if (rcActionBar_.right <= rcActionBar_.left || rcActionBar_.bottom <= rcActionBar_.top) return;
+    auto& res = *host_.res;
+    const auto& pal = ThemeManager::Colors();
+    SetBkMode(hdc, TRANSPARENT);
+
+    {
+        float x = static_cast<float>(rcActionBar_.left);
+        float y = static_cast<float>(rcActionBar_.top);
+        float w = static_cast<float>(rcActionBar_.right - rcActionBar_.left);
+        float h = static_cast<float>(rcActionBar_.bottom - rcActionBar_.top);
+        float r = std::min(res.Sf(5.0f), std::min(w, h) * 0.45f);
+        Gdiplus::GraphicsPath p;
+        p.AddLine(x, y, x + w, y);
+        p.AddLine(x + w, y, x + w, y + h - r);
+        p.AddArc(x + w - r * 2.0f, y + h - r * 2.0f, r * 2.0f, r * 2.0f, 0.0f, 90.0f);
+        p.AddArc(x, y + h - r * 2.0f, r * 2.0f, r * 2.0f, 90.0f, 90.0f);
+        p.CloseFigure();
+        Gdiplus::SolidBrush fillBr(ToGpColor(pal.bgSurfaceAlt));
+        g.FillPath(&fillBr, &p);
+
+        Gdiplus::Pen topPen(ToGpColor(pal.borderSubtle), 1.0f);
+        g.DrawLine(&topPen, x, y + 0.5f, x + w, y + 0.5f);
+    }
+
+    int pad = res.S(14);
+    int leftX = rcActionBar_.left + pad;
+    int maxTextR = rcRowActions_[0].left - res.S(14);
+    HGDIOBJ oldF = SelectObject(hdc, res.fontSmall);
+
+    if (maxTextR > leftX + res.S(40)) {
+        std::wstring summary = Localization::F1W("Audit.Logs.CountSummary", std::to_wstring(logEntries_.size()));
+        bool lockedHeld = false;
+        if (host_.state->analyticsLogsPaused) {
+            summary += L" · " + Localization::TW("Audit.Logs.StreamPaused");
+        } else if (IsLogsAutoUpdateHeld()) {
+            lockedHeld = true;
+            bool newestFirst = host_.state->analyticsLogsNewestFirst;
+            const char* lockKey = logsHasPendingUpdates_
+                ? (newestFirst ? "Audit.Logs.ViewLockedNew" : "Audit.Logs.ViewLockedNewBottom")
+                : (newestFirst ? "Audit.Logs.ViewLocked" : "Audit.Logs.ViewLockedBottom");
+            summary += L" · " + Localization::TW(lockKey);
+        } else {
+            LiveSummary ls = host_.coordinator->GetLiveSummary("ALL");
+            if (ls.proxyHealth.logsStreamConnected) {
+                summary += L" · " + Localization::TW("Audit.Logs.StreamLive");
+            } else {
+                summary += L" · " + Localization::TW("Audit.Logs.StreamHistory");
+            }
+        }
+        SetTextColor(hdc, (lockedHeld && logsHasPendingUpdates_) ? ThemeManager::Accent().base : pal.textSecondary);
+        RECT trc = { leftX, rcActionBar_.top, maxTextR, rcActionBar_.bottom };
+        DrawTextW(hdc, summary.c_str(), -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    const char* btnKeys[3] = {
+        HasLogTextSelection() ? "Audit.Logs.CopySelected" : "Audit.Logs.CopyLine",
+        "Inspector.BtnRule",
+        "Inspector.BtnWatch"
+    };
+    SelectObject(hdc, res.fontSmall);
+    for (int i = 0; i < 3; ++i) {
+        const RECT& br = rcRowActions_[i];
+        bool enabled = IsRowActionEnabled(i);
+        bool hov = enabled && (hoveredRowAction_ == i);
+        COLORREF bg = !enabled ? pal.bgMuted : (hov ? pal.bgHover : pal.bgSurface);
+        COLORREF bd = !enabled ? pal.borderSubtle : (hov ? pal.borderStrong : pal.borderSubtle);
+        COLORREF fg = !enabled ? pal.textMuted : pal.textPrimary;
+        DrawRoundRectAA(g, br, res.Sf(5.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
+        SetTextColor(hdc, fg);
+        RECT tr = { br.left + res.S(8), br.top, br.right - res.S(8), br.bottom };
+        DrawTextW(hdc, Localization::TW(btnKeys[i]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    SelectObject(hdc, oldF);
 }
 
 bool AnalyticsView::IsRowActionEnabled(int actionIdx) const {
+    if (IsLogsMode()) {
+        if (actionIdx == 0) {
+            return HasLogTextSelection() || (selectedLogRow_ >= 0 && selectedLogRow_ < static_cast<int>(logEntries_.size()));
+        }
+        if (selectedLogRow_ < 0 || selectedLogRow_ >= static_cast<int>(logEntries_.size())) return false;
+        RowActionTarget t = BuildLogRowTarget(selectedLogRow_);
+        switch (actionIdx) {
+            case 1: {
+                RuleCandidateContext rctx;
+                rctx.process = t.process;
+                rctx.host = t.host;
+                rctx.destIp = t.destIp;
+                rctx.destPort = t.destPort;
+                rctx.sourceIp = t.sourceIp;
+                return !t.preferredDimension.empty() && ProxyRuleGenerator::CanBuildRule(rctx, t.preferredDimension);
+            }
+            case 2:
+                return ProxyRuleGenerator::IsUsableValue(t.process)
+                    || ProxyRuleGenerator::IsUsableValue(t.host)
+                    || ProxyRuleGenerator::IsUsableValue(t.destIp)
+                    || t.destPort > 0;
+            default:
+                return false;
+        }
+    }
     if (!leftSel_.valid || leftSel_.rowIdx < 0) return false;
     switch (actionIdx) {
         case 0: // 按此筛选
@@ -2140,7 +3361,7 @@ void AnalyticsView::PaintRouteCard(HDC hdc, Gdiplus::Graphics& g) {
     SetBkMode(hdc, TRANSPARENT);
 
     int pad = res.S(14);
-    int hdrH = res.S(42);
+    int hdrH = res.S(48);
     int maxHdrR = rcTabOutbound_.left - res.S(10);
     HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
     SetTextColor(hdc, pal.textPrimary);
@@ -2192,9 +3413,9 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
 
     HGDIOBJ oldF = SelectObject(hdc, res.fontSmall);
     SetTextColor(hdc, pal.textMuted);
-    RECT tagRc = { x, y, r, y + res.S(18) };
+    RECT tagRc = { x, y, r, y + res.S(22) };
     DrawTextW(hdc, Localization::TW("Inspector.Title").c_str(), -1, &tagRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    y += res.S(24);
+    y += res.S(26);
 
     if (!inspector_.valid) {
         rcInspScrollArea_ = {};
@@ -2207,14 +3428,16 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
         return;
     }
 
+    auto hlKws = ActiveHighlightKeywordsW();
+
     // =========================================================================
     // 顶部固定摘要区：标题、副标题/设备档案、总流量与代理/直连/上下行结构
     // =========================================================================
     int titleX = x;
-    int titleH = res.S(24);
+    int titleH = res.S(28);
     if (!inspector_.iconProcess.empty()) {
         HICON ico = host_.iconService->LookupOrQueue(inspector_.iconProcess);
-        int isz = res.S(18);
+        int isz = res.S(20);
         int iy = y + (titleH - isz) / 2;
         if (ico) {
             DrawIconEx(hdc, x, iy, ico, isz, isz, 0, nullptr, DI_NORMAL);
@@ -2224,24 +3447,21 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
         titleX += isz + res.S(8);
     }
     SelectObject(hdc, res.fontSection);
-    SetTextColor(hdc, pal.textPrimary);
     RECT titleRc = { titleX, y, r, y + titleH };
-    DrawTextW(hdc, inspector_.title.c_str(), -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DrawHighlightedTextMultiW(hdc, inspector_.title, hlKws, titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.textPrimary, res.dpi, false);
     y += titleH + res.S(4);
 
     if (!inspector_.subtitle.empty()) {
         SelectObject(hdc, res.fontSmall);
-        SetTextColor(hdc, pal.textMuted);
-        RECT subRc = { x, y, r, y + res.S(18) };
-        DrawTextW(hdc, inspector_.subtitle.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
-        y += res.S(22);
+        RECT subRc = { x, y, r, y + res.S(21) };
+        DrawHighlightedTextMultiW(hdc, inspector_.subtitle, hlKws, subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX, pal.textMuted, res.dpi, false);
+        y += res.S(24);
     }
     if (!inspector_.deviceProfileLine.empty()) {
         SelectObject(hdc, res.fontSmall);
-        SetTextColor(hdc, pal.warnFg);
-        RECT devRc = { x, y, r, y + res.S(18) };
-        DrawTextW(hdc, inspector_.deviceProfileLine.c_str(), -1, &devRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        y += res.S(22);
+        RECT devRc = { x, y, r, y + res.S(21) };
+        DrawHighlightedTextMultiW(hdc, inspector_.deviceProfileLine, hlKws, devRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.warnFg, res.dpi, false);
+        y += res.S(24);
     }
     y += res.S(6);
 
@@ -2252,18 +3472,18 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
     // 总流量与占比
     SelectObject(hdc, res.fontKpiSm);
     SetTextColor(hdc, pal.textPrimary);
-    RECT totRc = { x, y, r - res.S(64), y + res.S(28) };
+    RECT totRc = { x, y, r - res.S(76), y + res.S(32) };
     DrawTextW(hdc, FormatBytesW(inspector_.totalBytes).c_str(), -1, &totRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     SelectObject(hdc, res.fontMedium);
     SetTextColor(hdc, pal.textSecondary);
-    RECT shRc = { r - res.S(64), y, r, y + res.S(28) };
+    RECT shRc = { r - res.S(76), y, r, y + res.S(32) };
     DrawTextW(hdc, FormatSharePercentW(inspector_.sharePercent).c_str(), -1, &shRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    y += res.S(32);
+    y += res.S(36);
 
     // 直连 / 代理 / 系统 / 拦截 融合比例条
     int barW = r - x;
-    int barH = res.S(6);
+    int barH = res.S(7);
     {
         RECT trackRc = { x, y, r, y + barH };
         DrawRoundRectAA(g, trackRc, res.Sf(3.0f), ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
@@ -2299,14 +3519,15 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
     }
     y += barH + res.S(8);
 
-    SelectObject(hdc, res.fontSmall);
-    SetTextColor(hdc, pal.seriesProxy);
-    RECT dr = { x, y, x + barW / 2, y + res.S(18) };
+    SelectObject(hdc, res.fontSmallBold);
+    SetTextColor(hdc, pal.textPrimary);
+    RECT dr = { x, y, x + barW / 2, y + res.S(21) };
     DrawTextW(hdc, (L"↓ " + FormatBytesW(inspector_.downloadBytes)).c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    SetTextColor(hdc, pal.seriesDirect);
-    RECT ur = { x + barW / 2, y, r, y + res.S(18) };
+    SelectObject(hdc, res.fontSmall);
+    SetTextColor(hdc, pal.textSecondary);
+    RECT ur = { x + barW / 2, y, r, y + res.S(21) };
     DrawTextW(hdc, (L"↑ " + FormatBytesW(inspector_.uploadBytes)).c_str(), -1, &ur, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    y += res.S(22);
+    y += res.S(25);
 
     if (inspector_.connCount > 0 || inspector_.failCount > 0) {
         SelectObject(hdc, inspector_.failCount > 0 ? res.fontSmallBold : res.fontSmall);
@@ -2314,9 +3535,9 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
         std::wstring cmText = inspector_.failCount > 0
             ? Localization::F2W("Inspector.ConnMetrics", std::to_wstring(std::max(inspector_.connCount, inspector_.failCount)), std::to_wstring(inspector_.failCount))
             : Localization::F1W("Inspector.ConnMetricsOnly", std::to_wstring(inspector_.connCount));
-        RECT cmRc = { x, y, r, y + res.S(18) };
+        RECT cmRc = { x, y, r, y + res.S(21) };
         DrawTextW(hdc, cmText.c_str(), -1, &cmRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        y += res.S(22);
+        y += res.S(25);
     } else {
         y += res.S(2);
     }
@@ -2338,13 +3559,13 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
 
         auto eventCardHeight = [&](const ConnectionEventRow& ev) {
             bool isErr = (ev.eventKind == "DIAL_ERROR" || ev.eventKind == "RELAY_ERROR");
-            return isErr ? res.S(82) : res.S(64);
+            return isErr ? res.S(98) : res.S(78);
         };
 
         // 先计算总内容高度以准确约束 inspScrollY_
         int calcH = res.S(6);
         if (!inspector_.recentEvents.empty()) {
-            calcH += res.S(26) + res.S(16);
+            calcH += res.S(28) + res.S(16);
             for (const auto& ev : inspector_.recentEvents) {
                 calcH += eventCardHeight(ev) + res.S(6);
             }
@@ -2354,13 +3575,13 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
             if (ir.name != "<direct/legacy>") { showInbounds = true; break; }
         }
         if (showInbounds) {
-            calcH += res.S(24) + static_cast<int>(inspector_.inboundRows.size()) * res.S(24) + res.S(16);
+            calcH += res.S(26) + static_cast<int>(inspector_.inboundRows.size()) * res.S(26) + res.S(16);
         }
         if (!inspector_.outboundRows.empty()) {
-            calcH += res.S(28) + static_cast<int>(inspector_.outboundRows.size()) * res.S(60) + res.S(16);
+            calcH += res.S(30) + static_cast<int>(inspector_.outboundRows.size()) * res.S(64) + res.S(16);
         }
         if (!inspector_.relatedRows.empty()) {
-            calcH += res.S(26) + static_cast<int>(inspector_.relatedRows.size()) * res.S(72) + res.S(8);
+            calcH += res.S(28) + static_cast<int>(inspector_.relatedRows.size()) * res.S(76) + res.S(8);
         }
         inspContentH_ = calcH;
         ClampInspectorScroll();
@@ -2370,14 +3591,14 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, res.fontBadge);
         SIZE flSz{};
         GetTextExtentPoint32W(hdc, filterLbl.c_str(), static_cast<int>(filterLbl.size()), &flSz);
-        int inlineBtnW = std::max<int>(res.S(60), static_cast<int>(flSz.cx) + res.S(16));
-        int inlineBtnH = res.S(22);
+        int inlineBtnW = std::max<int>(res.S(68), static_cast<int>(flSz.cx) + res.S(18));
+        int inlineBtnH = res.S(24);
 
         auto drawInlineFilterBtn = [&](const RECT& brc, bool btnHov) {
-            COLORREF bg = btnHov ? acc.base : pal.bgSurface;
+            Gdiplus::Color bg = btnHov ? ToGpColor(acc.base) : Gdiplus::Color(0, 0, 0, 0);
             COLORREF bd = acc.base;
             COLORREF fg = btnHov ? RGB(255, 255, 255) : acc.base;
-            DrawRoundRectAA(g, brc, res.Sf(4.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
+            DrawRoundRectAA(g, brc, res.Sf(4.0f), bg, ToGpColor(bd), 1.0f);
             SelectObject(hdc, res.fontBadge);
             SetTextColor(hdc, fg);
             RECT tr = { brc.left + res.S(4), brc.top, brc.right - res.S(4), brc.bottom };
@@ -2411,63 +3632,70 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                 int cardH = eventCardHeight(ev);
                 RECT cardRc = { x, cy, contentR, cy + cardH };
                 if (cardRc.bottom >= rcInspScrollArea_.top && cardRc.top <= rcInspScrollArea_.bottom) {
-                    COLORREF cardBg = isErr ? pal.dangerSoft : pal.bgSurfaceAlt;
+                    COLORREF cardBg = pal.bgSurfaceAlt;
                     COLORREF cardBd = isErr ? pal.dangerBorder : pal.hairline;
                     DrawRoundRectAA(g, cardRc, res.Sf(5.0f), ToGpColor(cardBg), ToGpColor(cardBd), 1.0f);
 
                     int innerL = cardRc.left + cardPadX;
                     int innerR = cardRc.right - cardPadX;
 
-                    // 第 1 行：精确时间戳（左）+ 状态徽标（中）+ 协议标签（右）
+                    // 第 1 行：精确时间戳（左）+ 空心状态徽标（中）+ 协议标签（右）
                     std::wstring tsTxt = FormatEventTimeShortW(ev.timestampEpoch, isHist);
                     SelectObject(hdc, res.fontMono ? res.fontMono : res.fontSmall);
                     SIZE tsz{};
                     GetTextExtentPoint32W(hdc, tsTxt.c_str(), static_cast<int>(tsTxt.size()), &tsz);
                     int tsW = static_cast<int>(tsz.cx) + res.S(4);
                     SetTextColor(hdc, pal.textPrimary);
-                    RECT tsRc = { innerL, cy + res.S(6), innerL + tsW, cy + res.S(23) };
+                    RECT tsRc = { innerL, cy + res.S(6), innerL + tsW, cy + res.S(26) };
                     DrawTextW(hdc, tsTxt.c_str(), -1, &tsRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                     std::wstring kindTxt;
-                    COLORREF badgeBg = pal.seriesProxy;
-                    COLORREF badgeFg = RGB(255, 255, 255);
+                    COLORREF badgeBd = pal.seriesProxy;
+                    COLORREF badgeFg = pal.seriesProxy;
                     if (ev.eventKind == "DIAL_ERROR") {
                         kindTxt = Localization::TW("Event.Kind.DialError");
-                        badgeBg = pal.dangerFg;
+                        badgeBd = pal.dangerBorder;
+                        badgeFg = pal.dangerFg;
                     } else if (ev.eventKind == "RELAY_ERROR") {
                         kindTxt = Localization::TW("Event.Kind.RelayError");
-                        badgeBg = pal.dangerFg;
+                        badgeBd = pal.dangerBorder;
+                        badgeFg = pal.dangerFg;
                     } else if (isRej) {
                         kindTxt = Localization::TW("Event.Kind.Reject");
-                        badgeBg = pal.seriesReject;
+                        badgeBd = pal.dangerBorder;
+                        badgeFg = pal.seriesReject;
                     } else if (isHist) {
                         kindTxt = Localization::TW("Event.Kind.HourlyHist");
-                        badgeBg = pal.bgDockTrack;
+                        badgeBd = pal.borderStrong;
                         badgeFg = pal.textSecondary;
                     } else {
                         if (EqualsIgnoreCase(ev.trafficType, "DIRECT")) {
                             kindTxt = Localization::TW("Toolbar.Scope.Direct");
-                            badgeBg = pal.seriesDirect;
+                            badgeBd = pal.seriesDirect;
+                            badgeFg = pal.seriesDirect;
                         } else if (EqualsIgnoreCase(ev.trafficType, "SYSTEM")) {
                             kindTxt = Localization::TW("Toolbar.Scope.System");
-                            badgeBg = pal.seriesSystem;
+                            badgeBd = pal.seriesSystem;
+                            badgeFg = pal.seriesSystem;
                         } else if (EqualsIgnoreCase(ev.trafficType, "REJECT")) {
                             kindTxt = Localization::TW("Toolbar.Scope.Reject");
-                            badgeBg = pal.seriesReject;
+                            badgeBd = pal.dangerBorder;
+                            badgeFg = pal.seriesReject;
                         } else {
                             kindTxt = Localization::TW("Toolbar.Scope.Proxy");
-                            badgeBg = pal.seriesProxy;
+                            badgeBd = pal.seriesProxy;
+                            badgeFg = pal.seriesProxy;
                         }
                     }
 
                     SelectObject(hdc, res.fontBadge);
                     SIZE ksz{};
                     GetTextExtentPoint32W(hdc, kindTxt.c_str(), static_cast<int>(kindTxt.size()), &ksz);
-                    int badgeW = static_cast<int>(ksz.cx) + res.S(12);
+                    int badgeW = static_cast<int>(ksz.cx) + res.S(16);
                     int badgeL = tsRc.right + res.S(6);
-                    RECT bRc = { badgeL, cy + res.S(6), std::min<int>(innerR - res.S(32), badgeL + badgeW), cy + res.S(22) };
-                    if (bRc.right > bRc.left + res.S(14)) {
-                        DrawRoundRectAA(g, bRc, res.Sf(3.0f), ToGpColor(badgeBg), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+                    RECT bRc = { badgeL, cy + res.S(6), std::min<int>(innerR - res.S(34), badgeL + badgeW), cy + res.S(26) };
+                    if (bRc.right > bRc.left + res.S(16)) {
+                        DrawRoundRectAA(g, bRc, res.Sf(4.0f), Gdiplus::Color(0, 0, 0, 0), ToGpColor(badgeBd), 1.0f);
                         SetTextColor(hdc, badgeFg);
                         DrawTextW(hdc, kindTxt.c_str(), -1, &bRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     }
@@ -2475,7 +3703,7 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                     std::wstring protoTxt = L"[" + Utf8ToWide(ev.protocol.empty() ? "TCP" : ev.protocol) + L"]";
                     SelectObject(hdc, res.fontSmall);
                     SetTextColor(hdc, pal.textMuted);
-                    RECT pRc = { innerR - res.S(46), cy + res.S(6), innerR, cy + res.S(23) };
+                    RECT pRc = { innerR - res.S(46), cy + res.S(6), innerR, cy + res.S(26) };
                     DrawTextW(hdc, protoTxt.c_str(), -1, &pRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                     // 第 2 行：来源进程/设备 → 目标域名:端口 (解析 IP)
@@ -2494,9 +3722,8 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                     }
                     std::string flowLine = srcLabel + " → " + dstLabel;
                     SelectObject(hdc, res.fontSmall);
-                    SetTextColor(hdc, pal.textPrimary);
-                    RECT fRc = { innerL, cy + res.S(25), innerR, cy + res.S(42) };
-                    DrawTextW(hdc, Utf8ToWide(flowLine).c_str(), -1, &fRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    RECT fRc = { innerL, cy + res.S(31), innerR, cy + res.S(50) };
+                    DrawHighlightedTextMultiW(hdc, Utf8ToWide(flowLine), hlKws, fRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.textPrimary, res.dpi, false);
 
                     // 第 3 行：命中规则 → 出站策略（附接入方式或历史时段字节摘要）
                     std::string routeLine = ev.rule + " → " + ev.outbound;
@@ -2504,16 +3731,14 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                         routeLine += " · " + ev.errorReason;
                     }
                     SelectObject(hdc, res.fontSmall);
-                    SetTextColor(hdc, isRej ? pal.seriesReject : pal.textSecondary);
-                    RECT mRc = { innerL, cy + res.S(43), innerR, cy + res.S(60) };
-                    DrawTextW(hdc, Utf8ToWide(routeLine).c_str(), -1, &mRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    RECT mRc = { innerL, cy + res.S(52), innerR, cy + res.S(71) };
+                    DrawHighlightedTextMultiW(hdc, Utf8ToWide(routeLine), hlKws, mRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, isRej ? pal.seriesReject : pal.textSecondary, res.dpi, false);
 
                     // 第 4 行（仅异常记录）：原始错误原因
                     if (isErr && !ev.errorReason.empty()) {
                         SelectObject(hdc, res.fontSmall);
-                        SetTextColor(hdc, pal.dangerFg);
-                        RECT eRc = { innerL, cy + res.S(61), innerR, cy + res.S(78) };
-                        DrawTextW(hdc, Utf8ToWide(ev.errorReason).c_str(), -1, &eRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        RECT eRc = { innerL, cy + res.S(73), innerR, cy + res.S(92) };
+                        DrawHighlightedTextMultiW(hdc, Utf8ToWide(ev.errorReason), hlKws, eRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.dangerFg, res.dpi, false);
                     }
                 }
                 cy += cardH + res.S(6);
@@ -2531,17 +3756,16 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
             DrawTextW(hdc, Localization::TW("Inspector.Inbounds").c_str(), -1, &ih, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             cy += res.S(24);
             for (const auto& ir : inspector_.inboundRows) {
-                if (cy + res.S(24) >= rcInspScrollArea_.top && cy <= rcInspScrollArea_.bottom) {
+                if (cy + res.S(26) >= rcInspScrollArea_.top && cy <= rcInspScrollArea_.bottom) {
                     SelectObject(hdc, res.fontSmall);
-                    SetTextColor(hdc, pal.textBody);
-                    RECT nl = { x, cy, contentR - res.S(106), cy + res.S(22) };
-                    DrawTextW(hdc, Utf8ToWide(ir.name).c_str(), -1, &nl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    RECT nl = { x, cy, contentR - res.S(126), cy + res.S(24) };
+                    DrawHighlightedTextMultiW(hdc, Utf8ToWide(ir.name), hlKws, nl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.textBody, res.dpi, false);
                     SetTextColor(hdc, pal.textSecondary);
-                    RECT vl = { contentR - res.S(106), cy, contentR, cy + res.S(22) };
+                    RECT vl = { contentR - res.S(126), cy, contentR, cy + res.S(24) };
                     std::wstring vt = FormatSharePercentW(ir.sharePercent) + L" · " + FormatBytesW(ir.TotalBytes());
                     DrawTextW(hdc, vt.c_str(), -1, &vl, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                 }
-                cy += res.S(24);
+                cy += res.S(26);
             }
             cy += res.S(6);
             g.DrawLine(&sepPen, static_cast<float>(x), static_cast<float>(cy), static_cast<float>(contentR), static_cast<float>(cy));
@@ -2570,7 +3794,7 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                 if (cr.bottom >= rcInspScrollArea_.top && cr.top <= rcInspScrollArea_.bottom) {
                     rcInspClearOutbound_ = cr;
                     DrawRoundRectAA(g, cr, res.Sf(4.0f),
-                        ToGpColor(hoveredInspClearOb_ ? pal.bgHover : acc.soft),
+                        hoveredInspClearOb_ ? ToGpColor(pal.bgHover) : Gdiplus::Color(0, 0, 0, 0),
                         ToGpColor(acc.base), 1.0f);
                     SelectObject(hdc, res.fontSmall);
                     SetTextColor(hdc, acc.base);
@@ -2587,7 +3811,7 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
             }
             for (size_t i = 0; i < inspector_.outboundRows.size(); ++i) {
                 const auto& ob = inspector_.outboundRows[i];
-                RECT rowRc = { x, cy, contentR, cy + res.S(54) };
+                RECT rowRc = { x, cy, contentR, cy + res.S(58) };
                 if (rowRc.bottom >= rcInspScrollArea_.top && rowRc.top <= rcInspScrollArea_.bottom) {
                     bool isSel = !inspector_.selectedOutboundFilter.empty() && EqualsIgnoreCase(inspector_.selectedOutboundFilter, ob.name);
                     bool isHov = (hoveredInspOutbound_ == static_cast<int>(i));
@@ -2598,7 +3822,7 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
 
                     RECT btnRc{};
                     if (showBtn) {
-                        btnRc = { innerR - inlineBtnW, cy + res.S(27), innerR, cy + res.S(27) + inlineBtnH };
+                        btnRc = { innerR - inlineBtnW, cy + res.S(29), innerR, cy + res.S(29) + inlineBtnH };
                     }
                     RECT hitRow = rowRc;
                     hitRow.top = std::max(hitRow.top, rcInspScrollArea_.top);
@@ -2613,7 +3837,7 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
 
                     COLORREF semCol = OutboundSemanticColor(ob.name, pal);
                     if (isSel) {
-                        DrawRoundRectAA(g, rowRc, res.Sf(5.0f), ToGpColor(acc.soft), ToGpColor(acc.base), 1.15f);
+                        DrawRoundRectAA(g, rowRc, res.Sf(5.0f), ToGpColor(pal.bgSurface), ToGpColor(acc.base), 1.15f);
                     } else if (isHov) {
                         DrawRoundRectAA(g, rowRc, res.Sf(5.0f), ToGpColor(pal.bgHover), ToGpColor(pal.borderStrong), 1.0f);
                     } else {
@@ -2621,22 +3845,21 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                     }
 
                     // 第 1 行：完整节点名称 + 占比/流量（不与按钮竞争宽度）
-                    int valW = res.S(114);
+                    int valW = res.S(130);
                     int dSz = res.S(7);
                     Gdiplus::SolidBrush dBr(ToGpColor(semCol));
-                    g.FillEllipse(&dBr, innerL, cy + res.S(6) + (res.S(18) - dSz) / 2, dSz, dSz);
+                    g.FillEllipse(&dBr, innerL, cy + res.S(6) + (res.S(20) - dSz) / 2, dSz, dSz);
 
                     SelectObject(hdc, isSel ? res.fontSmallBold : res.fontSmall);
-                    SetTextColor(hdc, isSel ? acc.base : pal.textPrimary);
-                    RECT nr = { innerL + dSz + res.S(7), cy + res.S(6), std::max<int>(innerL + dSz + res.S(24), innerR - valW), cy + res.S(24) };
-                    DrawTextW(hdc, Utf8ToWide(ob.name).c_str(), -1, &nr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    RECT nr = { innerL + dSz + res.S(7), cy + res.S(6), std::max<int>(innerL + dSz + res.S(24), innerR - valW), cy + res.S(26) };
+                    DrawHighlightedTextMultiW(hdc, Utf8ToWide(ob.name), hlKws, nr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, isSel ? acc.base : pal.textPrimary, res.dpi, isSel);
 
                     SelectObject(hdc, res.fontSmall);
                     SetTextColor(hdc, (ob.TotalBytes() <= 0 && ob.failCount > 0) ? pal.dangerFg : pal.textSecondary);
                     std::wstring vt = (ob.TotalBytes() > 0)
                         ? (FormatSharePercentW(ob.sharePercent) + L" · " + FormatBytesW(ob.TotalBytes()))
                         : FormatUsageOrEventLabelW(0, ob.connCount, ob.failCount);
-                    RECT vr = { nr.right + res.S(4), cy + res.S(6), innerR, cy + res.S(24) };
+                    RECT vr = { nr.right + res.S(4), cy + res.S(6), innerR, cy + res.S(26) };
                     if (vr.right > vr.left + res.S(20)) {
                         DrawTextW(hdc, vt.c_str(), -1, &vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                     }
@@ -2648,19 +3871,19 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                         ? (static_cast<double>(ob.TotalBytes()) / static_cast<double>(maxOb))
                         : (static_cast<double>(ob.failCount > 0 ? ob.failCount : ob.connCount) / static_cast<double>(maxObCnt));
                     int obW = static_cast<int>(std::round(barSpan * std::clamp(obRatio, 0.0, 1.0)));
-                    RECT oTrack = { innerL, cy + res.S(36), barRight, cy + res.S(40) };
-                    DrawRoundRectAA(g, oTrack, res.Sf(2.0f), ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+                    RECT oTrack = { innerL, cy + res.S(39), barRight, cy + res.S(44) };
+                    DrawRoundRectAA(g, oTrack, res.Sf(2.5f), ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
                     if (obW > 0) {
                         COLORREF obBarCol = (ob.TotalBytes() <= 0 && ob.failCount > 0) ? pal.dangerFg : semCol;
-                        RECT oFill = { innerL, cy + res.S(36), std::min<int>(barRight, innerL + std::max<int>(res.S(4), obW)), cy + res.S(40) };
-                        DrawRoundRectAA(g, oFill, res.Sf(2.0f), ToGpColor(obBarCol), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+                        RECT oFill = { innerL, cy + res.S(39), std::min<int>(barRight, innerL + std::max<int>(res.S(4), obW)), cy + res.S(44) };
+                        DrawRoundRectAA(g, oFill, res.Sf(2.5f), ToGpColor(obBarCol), Gdiplus::Color(0, 0, 0, 0), 0.0f);
                     }
 
                     if (showBtn) {
                         drawInlineFilterBtn(btnRc, isHov && hoveredInspOutboundBtn_);
                     }
                 }
-                cy += res.S(60);
+                cy += res.S(64);
             }
             cy += res.S(6);
             g.DrawLine(&sepPen, static_cast<float>(x), static_cast<float>(cy), static_cast<float>(contentR), static_cast<float>(cy));
@@ -2687,7 +3910,7 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
             }
             for (size_t i = 0; i < inspector_.relatedRows.size(); ++i) {
                 const auto& row = inspector_.relatedRows[i];
-                RECT rowRc = { x, cy, contentR, cy + res.S(66) };
+                RECT rowRc = { x, cy, contentR, cy + res.S(70) };
                 if (rowRc.bottom >= rcInspScrollArea_.top && rowRc.top <= rcInspScrollArea_.bottom) {
                     bool isSel = (selectedInspRelated_ == static_cast<int>(i));
                     bool isHov = (hoveredInspRelated_ == static_cast<int>(i));
@@ -2699,7 +3922,7 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
 
                     RECT btnRc{};
                     if (showBtn) {
-                        btnRc = { innerR - inlineBtnW, cy + res.S(29), innerR, cy + res.S(29) + inlineBtnH };
+                        btnRc = { innerR - inlineBtnW, cy + res.S(31), innerR, cy + res.S(31) + inlineBtnH };
                     }
                     RECT hitRow = rowRc;
                     hitRow.top = std::max(hitRow.top, rcInspScrollArea_.top);
@@ -2713,7 +3936,7 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                     inspRelatedHits_.push_back({ hitRow, hitBtn, static_cast<int>(i) });
 
                     if (isSel) {
-                        DrawRoundRectAA(g, rowRc, res.Sf(5.0f), ToGpColor(acc.soft), ToGpColor(acc.base), 1.2f);
+                        DrawRoundRectAA(g, rowRc, res.Sf(5.0f), ToGpColor(pal.bgSurface), ToGpColor(acc.base), 1.2f);
                     } else if (isHov) {
                         DrawRoundRectAA(g, rowRc, res.Sf(5.0f), ToGpColor(pal.bgHover), ToGpColor(pal.borderStrong), 1.0f);
                     } else {
@@ -2725,13 +3948,12 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                         ? Utf8ToWide(LanDeviceService::FormatClientDisplay(row.name, false))
                         : Utf8ToWide(row.name);
                     SelectObject(hdc, isSel ? res.fontMedium : res.fontRegular);
-                    SetTextColor(hdc, isSel ? acc.base : pal.textPrimary);
-                    RECT nr = { innerL, cy + res.S(7), innerR - res.S(82), cy + res.S(27) };
-                    DrawTextW(hdc, dispName.c_str(), -1, &nr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    RECT nr = { innerL, cy + res.S(7), innerR - res.S(94), cy + res.S(29) };
+                    DrawHighlightedTextMultiW(hdc, dispName, hlKws, nr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, isSel ? acc.base : pal.textPrimary, res.dpi, isSel);
 
                     SelectObject(hdc, res.fontSmall);
                     SetTextColor(hdc, pal.textSecondary);
-                    RECT vr = { innerR - res.S(82), cy + res.S(7), innerR, cy + res.S(27) };
+                    RECT vr = { innerR - res.S(94), cy + res.S(7), innerR, cy + res.S(29) };
                     DrawTextW(hdc, FormatUsageOrEventLabelW(row.TotalBytes(), row.connCount, row.failCount).c_str(), -1, &vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
                     // 第 2 行：直连 / 代理分流节点徽标 + 右侧内联「按此筛选」按钮
@@ -2740,12 +3962,11 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                         row.primaryOutbound, row.outboundSummary, pal, row.connCount, row.failCount);
                     int dSz = res.S(7);
                     Gdiplus::SolidBrush dBr(ToGpColor(rb.dotColor));
-                    g.FillEllipse(&dBr, innerL, cy + res.S(31) + (res.S(18) - dSz) / 2, dSz, dSz);
+                    g.FillEllipse(&dBr, innerL, cy + res.S(33) + (res.S(20) - dSz) / 2, dSz, dSz);
                     SelectObject(hdc, res.fontSmall);
-                    SetTextColor(hdc, rb.textColor);
                     int badgeRight = showBtn ? (btnRc.left - res.S(8)) : innerR;
-                    RECT brRc = { innerL + dSz + res.S(6), cy + res.S(31), std::max<int>(innerL + dSz + res.S(24), badgeRight), cy + res.S(49) };
-                    DrawTextW(hdc, rb.text.c_str(), -1, &brRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    RECT brRc = { innerL + dSz + res.S(6), cy + res.S(33), std::max<int>(innerL + dSz + res.S(24), badgeRight), cy + res.S(53) };
+                    DrawHighlightedTextMultiW(hdc, rb.text, hlKws, brRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, rb.textColor, res.dpi, isSel);
 
                     if (showBtn) {
                         drawInlineFilterBtn(btnRc, isHov && hoveredInspRelatedBtn_);
@@ -2756,8 +3977,8 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                         ? (static_cast<double>(row.TotalBytes()) / static_cast<double>(maxRel))
                         : (static_cast<double>(row.failCount > 0 ? row.failCount : row.connCount) / static_cast<double>(maxRelCnt));
                     int rw = static_cast<int>(std::round(innerW * std::clamp(relRatio, 0.0, 1.0)));
-                    RECT rTrack = { innerL, cy + res.S(57), innerR, cy + res.S(60) };
-                    DrawRoundRectAA(g, rTrack, res.Sf(1.5f), ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+                    RECT rTrack = { innerL, cy + res.S(60), innerR, cy + res.S(64) };
+                    DrawRoundRectAA(g, rTrack, res.Sf(2.0f), ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
                     if (rw > 0) {
                         int fillW = std::max<int>(res.S(4), std::min<int>(innerW, rw));
                         int64_t rTot = row.proxyBytes + row.directBytes + row.systemBytes + row.rejectBytes;
@@ -2766,16 +3987,16 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                             if (pw > fillW - 2) pw = fillW - 2;
                             Gdiplus::SolidBrush bp(ToGpColor(pal.seriesProxy));
                             Gdiplus::SolidBrush bd(ToGpColor(pal.seriesDirect));
-                            g.FillRectangle(&bp, innerL, cy + res.S(57), pw, res.S(3));
-                            g.FillRectangle(&bd, innerL + pw, cy + res.S(57), fillW - pw, res.S(3));
+                            g.FillRectangle(&bp, innerL, cy + res.S(60), pw, res.S(4));
+                            g.FillRectangle(&bd, innerL + pw, cy + res.S(60), fillW - pw, res.S(4));
                         } else {
                             COLORREF fillCol = rb.dotColor;
-                            RECT rFill = { innerL, cy + res.S(57), innerL + fillW, cy + res.S(60) };
-                            DrawRoundRectAA(g, rFill, res.Sf(1.5f), ToGpColor(fillCol), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+                            RECT rFill = { innerL, cy + res.S(60), innerL + fillW, cy + res.S(64) };
+                            DrawRoundRectAA(g, rFill, res.Sf(2.0f), ToGpColor(fillCol), Gdiplus::Color(0, 0, 0, 0), 0.0f);
                         }
                     }
                 }
-                cy += res.S(72);
+                cy += res.S(76);
             }
         }
 
@@ -2814,11 +4035,19 @@ bool AnalyticsView::HandleCommand(WORD id, WORD code, HWND) {
             ResetSearchAutoExpandForQuery(next);
             ++refreshGen_;
             if (latestRefreshGen_) latestRefreshGen_->store(refreshGen_, std::memory_order_relaxed);
-            if (wasEmpty != next.empty()) {
-                if (next.empty()) hoveredSearchClear_ = false;
+            if (next.empty()) {
+                KillTimer(host_.hwnd, kIdSearchTimer);
+                hoveredSearchClear_ = false;
                 RelayoutAndRepaintMaster(true, false);
+                RequestDbRefresh();
+            } else {
+                if (wasEmpty != next.empty()) {
+                    RelayoutAndRepaintMaster(true, false);
+                } else if (visible_) {
+                    InvalidateRect(host_.hwnd, &rcSearchBox_, FALSE);
+                }
+                SetTimer(host_.hwnd, kIdSearchTimer, 180, nullptr);
             }
-            SetTimer(host_.hwnd, kIdSearchTimer, 180, nullptr);
         }
         return true;
     }
@@ -3215,6 +4444,7 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
             bool selected = (ListView_GetItemState(lv_, idx, LVIS_SELECTED) & LVIS_SELECTED) != 0;
             RECT cellRc{};
             VirtualListView::GetSubItemRectFixed(lv_, idx, cd->iSubItem, cellRc);
+            auto hlKws = ActiveHighlightKeywordsW();
 
             if (dataIsTree_) {
                 if (idx < 0 || idx >= static_cast<int>(visibleTreeItems_.size())) return CDRF_DODEFAULT;
@@ -3232,18 +4462,16 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                             label = Utf8ToWide(LanDeviceService::FormatClientDisplay(rip, false));
                         }
                         if (it.childCount > 0) label += L"  (" + std::to_wstring(it.childCount) + L")";
-                        DrawProcessCellWithIconAA(cd->nmcd.hdc, cellRc, ico, label, host_.res->fontMedium, host_.res->dpi, true, expanded, it.childCount > 0);
+                        DrawProcessCellWithIconAA(cd->nmcd.hdc, cellRc, ico, label, host_.res->fontMedium, host_.res->dpi, true, expanded, it.childCount > 0, hlKws, selected);
                     } else {
                         DrawTreeChildGuideAA(cd->nmcd.hdc, cellRc, it.isLastChild, host_.res->dpi);
                         std::string h = it.host.empty() ? it.destIp : it.host;
                         if (it.destPort > 0) h += ":" + std::to_string(it.destPort);
                         HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, host_.res->fontRegular);
-                        SetBkMode(cd->nmcd.hdc, TRANSPARENT);
-                        SetTextColor(cd->nmcd.hdc, pal.textBody);
                         RECT tr = cellRc;
                         tr.left += host_.res->S(38);
                         tr.right -= host_.res->S(8);
-                        DrawTextW(cd->nmcd.hdc, Utf8ToWide(h).c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        DrawHighlightedTextMultiW(cd->nmcd.hdc, Utf8ToWide(h), hlKws, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.textBody, host_.res->dpi, selected);
                         SelectObject(cd->nmcd.hdc, oldF);
                     }
                     VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
@@ -3254,7 +4482,7 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                     RouteBadgeInfo rb = BuildRouteBadge(
                         it.proxyBytes, it.directBytes, it.systemBytes, it.rejectBytes,
                         it.primaryOutbound, it.outbound, pal, it.connCount, it.failCount);
-                    DrawRouteBadgeCell(cd->nmcd.hdc, cellRc, rb, host_.res->fontSmall, host_.res->dpi);
+                    DrawRouteBadgeCell(cd->nmcd.hdc, cellRc, rb, host_.res->fontSmall, host_.res->dpi, hlKws, selected);
                     VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                     return CDRF_SKIPDEFAULT;
                 }
@@ -3280,6 +4508,21 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                     VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                     return CDRF_SKIPDEFAULT;
                 }
+                if (cd->iSubItem == 4 || cd->iSubItem == 5) {
+                    VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
+                    bool isDown = (cd->iSubItem == 4);
+                    std::wstring txt = FormatBytesW(isDown ? it.downloadBytes : it.uploadBytes);
+                    HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, isDown ? host_.res->fontMedium : host_.res->fontRegular);
+                    SetBkMode(cd->nmcd.hdc, TRANSPARENT);
+                    SetTextColor(cd->nmcd.hdc, isDown ? pal.textPrimary : pal.textSecondary);
+                    RECT tr = cellRc;
+                    tr.left += host_.res->S(4);
+                    tr.right -= host_.res->S(8);
+                    DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    SelectObject(cd->nmcd.hdc, oldF);
+                    VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                    return CDRF_SKIPDEFAULT;
+                }
                 VirtualListView::ApplySubItemColors(cd, bg, (cd->iSubItem == 3) ? pal.textSecondary : pal.textBody);
                 return CDRF_NEWFONT;
             }
@@ -3289,7 +4532,7 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
             int dim = std::clamp(dataDim_, 0, kDimBtnCount - 1);
             COLORREF bg = selected ? pal.bgRowSelected : ((idx % 2 == 1) ? pal.bgRowAlt : pal.bgSurface);
 
-            if (cd->iSubItem == 0 && (dim == 0 || dim == 6)) {
+            if (cd->iSubItem == 0 && (dim == 0 || dim == 6 || !hlKws.empty())) {
                 VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                 if (dim == 0) {
                     HICON ico = host_.iconService->LookupOrQueue(r.name);
@@ -3298,17 +4541,22 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                         std::string rip = LanDeviceService::ExtractIpFromRemoteProcessTag(r.name);
                         label = Utf8ToWide(LanDeviceService::FormatClientDisplay(rip, false));
                     }
-                    DrawProcessCellWithIconAA(cd->nmcd.hdc, cellRc, ico, label, host_.res->fontMedium, host_.res->dpi, false, false, false);
-                } else {
+                    DrawProcessCellWithIconAA(cd->nmcd.hdc, cellRc, ico, label, host_.res->fontMedium, host_.res->dpi, false, false, false, hlKws, selected);
+                } else if (dim == 6) {
                     ClientKind ck = LanDeviceService::ClassifyClient(r.name);
                     COLORREF fg = (ck == ClientKind::Hotspot) ? pal.warnFg : (ck == ClientKind::Lan ? ThemeManager::Accent().base : pal.textPrimary);
                     HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, ck != ClientKind::Local ? host_.res->fontMedium : host_.res->fontRegular);
-                    SetBkMode(cd->nmcd.hdc, TRANSPARENT);
-                    SetTextColor(cd->nmcd.hdc, fg);
                     RECT tr = cellRc;
                     tr.left += host_.res->S(10);
                     tr.right -= host_.res->S(8);
-                    DrawTextW(cd->nmcd.hdc, Utf8ToWide(LanDeviceService::FormatClientDisplay(r.name, false)).c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    DrawHighlightedTextMultiW(cd->nmcd.hdc, Utf8ToWide(LanDeviceService::FormatClientDisplay(r.name, false)), hlKws, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, fg, host_.res->dpi, selected);
+                    SelectObject(cd->nmcd.hdc, oldF);
+                } else {
+                    HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, host_.res->fontRegular);
+                    RECT tr = cellRc;
+                    tr.left += host_.res->S(6);
+                    tr.right -= host_.res->S(6);
+                    DrawHighlightedTextMultiW(cd->nmcd.hdc, Utf8ToWide(r.name), hlKws, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.textPrimary, host_.res->dpi, selected);
                     SelectObject(cd->nmcd.hdc, oldF);
                 }
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
@@ -3319,7 +4567,7 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                 RouteBadgeInfo rb = BuildRouteBadge(
                     r.proxyBytes, r.directBytes, r.systemBytes, r.rejectBytes,
                     r.primaryOutbound, r.outboundSummary, pal, r.connCount, r.failCount);
-                DrawRouteBadgeCell(cd->nmcd.hdc, cellRc, rb, host_.res->fontSmall, host_.res->dpi);
+                DrawRouteBadgeCell(cd->nmcd.hdc, cellRc, rb, host_.res->fontSmall, host_.res->dpi, hlKws, selected);
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
@@ -3340,6 +4588,21 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                     DrawEventCountBarCell(cd->nmcd.hdc, cellRc, ratio, barCol, txtCol,
                         FormatUsageOrEventLabelW(0, r.connCount, r.failCount), host_.res->fontRegular, host_.res->dpi);
                 }
+                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                return CDRF_SKIPDEFAULT;
+            }
+            if (cd->iSubItem == 4 || cd->iSubItem == 5) {
+                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
+                bool isDown = (cd->iSubItem == 4);
+                std::wstring txt = FormatBytesW(isDown ? r.downloadBytes : r.uploadBytes);
+                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, isDown ? host_.res->fontMedium : host_.res->fontRegular);
+                SetBkMode(cd->nmcd.hdc, TRANSPARENT);
+                SetTextColor(cd->nmcd.hdc, isDown ? pal.textPrimary : pal.textSecondary);
+                RECT tr = cellRc;
+                tr.left += host_.res->S(4);
+                tr.right -= host_.res->S(8);
+                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(cd->nmcd.hdc, oldF);
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
@@ -3365,6 +4628,19 @@ LRESULT AnalyticsView::OnRouteCustomDraw(NMLVCUSTOMDRAW* cd) {
             COLORREF bg = selected ? pal.bgRowSelected : ((idx % 2 == 1) ? pal.bgRowAlt : pal.bgSurface);
             RECT cellRc{};
             VirtualListView::GetSubItemRectFixed(lvRoute_, idx, cd->iSubItem, cellRc);
+
+            auto hlKws = ActiveHighlightKeywordsW();
+            if (cd->iSubItem == 0 && !hlKws.empty()) {
+                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
+                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, host_.res->fontRegular);
+                RECT tr = cellRc;
+                tr.left += host_.res->S(6);
+                tr.right -= host_.res->S(6);
+                DrawHighlightedTextMultiW(cd->nmcd.hdc, Utf8ToWide(r.name), hlKws, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.textPrimary, host_.res->dpi, selected);
+                SelectObject(cd->nmcd.hdc, oldF);
+                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                return CDRF_SKIPDEFAULT;
+            }
 
             if (cd->iSubItem == 1) {
                 VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
@@ -3425,22 +4701,79 @@ bool AnalyticsView::HandleMouseMove(POINT pt) {
     bool mDirty = false;
     bool iDirty = false;
 
+    // 统一日志模式滚动条滑块拖拽处理
+    if (draggingLogThumb_ && IsLogsMode()) {
+        int vpH = std::max(1, static_cast<int>(rcLogsViewport_.bottom - rcLogsViewport_.top));
+        int trackTop = rcLogsScrollTrack_.top;
+        int trackH = std::max(1, static_cast<int>(rcLogsScrollTrack_.bottom - rcLogsScrollTrack_.top));
+        int thumbH = std::max(1, static_cast<int>(rcLogsScrollThumb_.bottom - rcLogsScrollThumb_.top));
+        int avail = std::max(1, trackH - thumbH);
+        int relY = std::clamp<int>(static_cast<int>(pt.y) - dragLogThumbOffsetY_ - trackTop, 0, avail);
+        int maxScroll = std::max(0, logsContentH_ - vpH);
+        int nextY = static_cast<int>(std::round(static_cast<double>(relY) * maxScroll / static_cast<double>(avail)));
+        if (nextY != logsScrollY_) {
+            logsScrollY_ = nextY;
+            InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+            InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+        }
+        return true;
+    }
+
+    // 统一日志模式鼠标拖拽框选文本
+    if (draggingLogText_ && IsLogsMode()) {
+        int vpH = std::max(1, static_cast<int>(rcLogsViewport_.bottom - rcLogsViewport_.top));
+        int maxScroll = std::max(0, logsContentH_ - vpH);
+        if (pt.y < rcLogsViewport_.top && logsScrollY_ > 0) {
+            logsScrollY_ = std::max(0, logsScrollY_ - host_.res->S(28));
+        } else if (pt.y > rcLogsViewport_.bottom && logsScrollY_ < maxScroll) {
+            logsScrollY_ = std::min(maxScroll, logsScrollY_ + host_.res->S(28));
+        }
+        LogTextPos nextPos = HitTestLogTextPos(pt);
+        if (nextPos.IsValid() && nextPos != logSelCaret_) {
+            logSelCaret_ = nextPos;
+            selectedLogRow_ = nextPos.row;
+            InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+            InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+        }
+        return true;
+    }
+
     int nd = -1;
     for (int i = 0; i < kDimBtnCount; ++i) if (PtIn(rcDimBtns_[i], pt)) { nd = i; break; }
     if (nd != hoveredDim_) { hoveredDim_ = nd; mDirty = true; }
 
-    int nm = -1;
-    if (host_.state->analyticsDim == 0) {
-        if (PtIn(rcTreeBtn_, pt)) nm = 0;
-        else if (PtIn(rcFlatBtn_, pt)) nm = 1;
-    }
-    if (nm != hoveredMode_) { hoveredMode_ = nm; mDirty = true; }
+    bool logsMode = IsLogsMode();
+    if (logsMode) {
+        int nll = -1;
+        for (int i = 0; i < kLogLevelCount; ++i) if (PtIn(rcLogLevelBtns_[i], pt)) { nll = i; break; }
+        if (nll != hoveredLogLevel_) { hoveredLogLevel_ = nll; mDirty = true; }
 
-    bool nl = PtIn(rcLimitBtn_, pt);
-    if (nl != hoveredLimit_) { hoveredLimit_ = nl; mDirty = true; }
+        int nlb = -1;
+        if (PtIn(rcLogPauseBtn_, pt)) nlb = 0;
+        else if (PtIn(rcLogOrderBtn_, pt)) nlb = 1;
+        else if (rcLogRestoreBtn_.right > rcLogRestoreBtn_.left && PtIn(rcLogRestoreBtn_, pt)) nlb = 2;
+        else if (PtIn(rcLogClearBtn_, pt)) nlb = 3;
+        if (nlb != hoveredLogBtn_) { hoveredLogBtn_ = nlb; mDirty = true; }
+
+        int nlr = HitTestLogRow(pt);
+        if (nlr != hoveredLogRow_) { hoveredLogRow_ = nlr; mDirty = true; }
+    } else {
+        int nm = -1;
+        if (host_.state->analyticsDim == 0) {
+            if (PtIn(rcTreeBtn_, pt)) nm = 0;
+            else if (PtIn(rcFlatBtn_, pt)) nm = 1;
+        }
+        if (nm != hoveredMode_) { hoveredMode_ = nm; mDirty = true; }
+
+        bool nl = PtIn(rcLimitBtn_, pt);
+        if (nl != hoveredLimit_) { hoveredLimit_ = nl; mDirty = true; }
+    }
 
     bool nc = !host_.state->analyticsSearch.empty() && PtIn(rcSearchClear_, pt);
     if (nc != hoveredSearchClear_) { hoveredSearchClear_ = nc; mDirty = true; }
+
+    bool ns = rcSearchSubmit_.right > rcSearchSubmit_.left && PtIn(rcSearchSubmit_, pt);
+    if (ns != hoveredSearchSubmit_) { hoveredSearchSubmit_ = ns; mDirty = true; }
 
     int nchip = -1;
     bool nchipClose = false;
@@ -3458,8 +4791,10 @@ bool AnalyticsView::HandleMouseMove(POINT pt) {
     }
 
     int nrt = -1;
-    if (PtIn(rcTabOutbound_, pt)) nrt = 0;
-    else if (PtIn(rcTabHost_, pt)) nrt = 1;
+    if (!logsMode) {
+        if (PtIn(rcTabOutbound_, pt)) nrt = 0;
+        else if (PtIn(rcTabHost_, pt)) nrt = 1;
+    }
     bool rDirty = (nrt != hoveredRouteTab_);
     if (rDirty) hoveredRouteTab_ = nrt;
 
@@ -3475,7 +4810,7 @@ bool AnalyticsView::HandleMouseMove(POINT pt) {
     int niRel = -1;
     bool niRelBtn = false;
     bool niClr = false;
-    if (inspector_.valid && PtIn(rcInspScrollArea_, pt)) {
+    if (!logsMode && inspector_.valid && PtIn(rcInspScrollArea_, pt)) {
         if (rcInspClearOutbound_.right > rcInspClearOutbound_.left && PtIn(rcInspClearOutbound_, pt)) {
             niClr = true;
         }
@@ -3507,20 +4842,22 @@ bool AnalyticsView::HandleMouseMove(POINT pt) {
 
     if (mDirty) InvalidateRect(host_.hwnd, &rcMasterCard_, FALSE);
     else if (aDirty) InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
-    if (rDirty) InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
-    if (iDirty) InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
+    if (rDirty && !logsMode) InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+    if (iDirty && !logsMode) InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
     return mDirty || aDirty || rDirty || iDirty;
 }
 
 void AnalyticsView::HandleMouseLeave() {
-    bool dirty = (hoveredDim_ != -1 || hoveredMode_ != -1 || hoveredLimit_ || hoveredSearchClear_ ||
+    bool dirty = (hoveredDim_ != -1 || hoveredMode_ != -1 || hoveredLimit_ || hoveredSearchClear_ || hoveredSearchSubmit_ ||
                   hoveredChip_ != -1 || hoveredChipClose_ || hoveredRouteTab_ != -1 || hoveredRowAction_ != -1 ||
                   hoveredInspOutbound_ != -1 || hoveredInspOutboundBtn_ ||
-                  hoveredInspRelated_ != -1 || hoveredInspRelatedBtn_ || hoveredInspClearOb_);
+                  hoveredInspRelated_ != -1 || hoveredInspRelatedBtn_ || hoveredInspClearOb_ ||
+                  hoveredLogLevel_ != -1 || hoveredLogBtn_ != -1 || hoveredLogRow_ != -1);
     hoveredDim_ = -1;
     hoveredMode_ = -1;
     hoveredLimit_ = false;
     hoveredSearchClear_ = false;
+    hoveredSearchSubmit_ = false;
     hoveredChip_ = -1;
     hoveredChipClose_ = false;
     hoveredRouteTab_ = -1;
@@ -3530,11 +4867,39 @@ void AnalyticsView::HandleMouseLeave() {
     hoveredInspRelated_ = -1;
     hoveredInspRelatedBtn_ = false;
     hoveredInspClearOb_ = false;
+    hoveredLogLevel_ = -1;
+    hoveredLogBtn_ = -1;
+    hoveredLogRow_ = -1;
     if (dirty && visible_) InvalidateRect(host_.hwnd, &bounds_, FALSE);
 }
 
 bool AnalyticsView::HandleMouseWheel(POINT clientPt, int wheelDelta) {
-    if (!visible_ || !inspector_.valid) return false;
+    if (!visible_) return false;
+    if (IsLogsMode()) {
+        if (!PtIn(rcLogsViewport_, clientPt)) return false;
+        int vpH = std::max(0, static_cast<int>(rcLogsViewport_.bottom - rcLogsViewport_.top));
+        int step = host_.res->S(64);
+        int lines = -wheelDelta / WHEEL_DELTA;
+        if (lines == 0) lines = (wheelDelta > 0) ? -1 : 1;
+        bool newestFirst = host_.state->analyticsLogsNewestFirst;
+        bool movingTowardNewest = newestFirst ? (lines < 0) : (lines > 0);
+        int maxScroll = std::max(0, logsContentH_ - vpH);
+        int nextY = (maxScroll > 0) ? std::clamp(logsScrollY_ + lines * step, 0, maxScroll) : 0;
+        bool reachedNewest = newestFirst ? (nextY <= 0) : (nextY >= maxScroll);
+
+        if (nextY != logsScrollY_) {
+            logsScrollY_ = nextY;
+            InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+            InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+        }
+        // 拉回最上层/最新处时自动解除视图锁定并同步新日志；下滑或离开最新处则自动保持静止
+        if (movingTowardNewest && reachedNewest) {
+            UnlockLogsLiveAndCatchUp();
+        }
+        return true;
+    }
+
+    if (!inspector_.valid) return false;
     if (!PtIn(rcInspectorCard_, clientPt)) return false;
 
     int vpH = std::max(0, static_cast<int>(rcInspScrollArea_.bottom - rcInspScrollArea_.top));
@@ -3551,6 +4916,41 @@ bool AnalyticsView::HandleMouseWheel(POINT clientPt, int wheelDelta) {
     return true;
 }
 
+bool AnalyticsView::HandleLButtonUp() {
+    if (draggingLogThumb_) {
+        draggingLogThumb_ = false;
+        ReleaseCapture();
+        if (IsLogsAtNewestEdge()) {
+            UnlockLogsLiveAndCatchUp();
+        }
+        if (visible_) {
+            InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+            InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+        }
+        return true;
+    }
+    if (draggingLogText_) {
+        draggingLogText_ = false;
+        ReleaseCapture();
+        if (visible_) {
+            InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+            InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+        }
+        return true;
+    }
+    return false;
+}
+
+void AnalyticsView::HandleCaptureLost() {
+    bool changed = draggingLogThumb_ || draggingLogText_;
+    draggingLogThumb_ = false;
+    draggingLogText_ = false;
+    if (changed && visible_) {
+        InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+        InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+    }
+}
+
 bool AnalyticsView::HandleLButtonDown(POINT pt) {
     if (!visible_) return false;
 
@@ -3558,67 +4958,161 @@ bool AnalyticsView::HandleLButtonDown(POINT pt) {
         if (PtIn(rcDimBtns_[i], pt)) {
             int dimId = kDimBtnOrder[i];
             if (host_.state->analyticsDim != dimId) {
+                bool wasLogs = IsLogsMode();
                 host_.state->analyticsDim = dimId;
+                bool nowLogs = IsLogsMode();
                 hoveredMode_ = -1;
                 hoveredLimit_ = false;
                 hoveredSearchClear_ = false;
-                // 切换维度页时清空左表选中态，但保持右侧取证检视与去向分布不变，等待用户手动点选
-                ClearLeftSelection();
-                UpdateColumnHeadersForCurrentDim();
-                RelayoutAndRepaintMaster(false, true);
-                RequestMasterTableRefresh();
+                hoveredSearchSubmit_ = false;
+                hoveredLogLevel_ = -1;
+                hoveredLogBtn_ = -1;
+                hoveredLogRow_ = -1;
+                if (wasLogs != nowLogs) {
+                    UpdateSearchCueBanner();
+                }
+                if (nowLogs) {
+                    ClearLeftSelection();
+                    RelayoutAndRepaintMaster(true, false);
+                    RequestLogsRefresh(false);
+                } else {
+                    // 切换维度页时清空左表选中态，但保持右侧取证检视与去向分布不变，等待用户手动点选
+                    ClearLeftSelection();
+                    UpdateColumnHeadersForCurrentDim();
+                    RelayoutAndRepaintMaster(true, true);
+                    if (wasLogs) {
+                        RequestDbRefresh();
+                        InvalidateRect(host_.hwnd, &bounds_, FALSE);
+                    } else {
+                        RequestMasterTableRefresh();
+                    }
+                }
             }
             return true;
         }
     }
 
-    if (host_.state->analyticsDim == 0) {
-        if (PtIn(rcTreeBtn_, pt) && !host_.state->analyticsTreeMode) {
-            host_.state->analyticsTreeMode = true;
-            ClearLeftSelection();
-            UpdateColumnHeadersForCurrentDim();
-            RelayoutAndRepaintMaster(false, true);
-            RequestMasterTableRefresh();
+    bool logsMode = IsLogsMode();
+    if (logsMode) {
+        for (int i = 0; i < kLogLevelCount; ++i) {
+            if (PtIn(rcLogLevelBtns_[i], pt)) {
+                if (!EqualsIgnoreCase(host_.state->analyticsLogLevel, kLogLevelValues[i])) {
+                    host_.state->analyticsLogLevel = kLogLevelValues[i];
+                    InvalidateRect(host_.hwnd, &rcLogLevelDock_, FALSE);
+                    RequestLogsRefresh(false);
+                }
+                return true;
+            }
+        }
+        if (PtIn(rcLogPauseBtn_, pt)) {
+            host_.state->analyticsLogsPaused = !host_.state->analyticsLogsPaused;
+            RelayoutAndRepaintMaster(false, false);
+            if (!host_.state->analyticsLogsPaused) {
+                logsLockedByClick_ = false;
+                RequestLogsRefresh(false, false);
+            }
             return true;
         }
-        if (PtIn(rcFlatBtn_, pt) && host_.state->analyticsTreeMode) {
-            host_.state->analyticsTreeMode = false;
-            ClearLeftSelection();
-            UpdateColumnHeadersForCurrentDim();
-            RelayoutAndRepaintMaster(false, true);
-            RequestMasterTableRefresh();
+        if (PtIn(rcLogOrderBtn_, pt)) {
+            host_.state->analyticsLogsNewestFirst = !host_.state->analyticsLogsNewestFirst;
+            RelayoutAndRepaintMaster(false, false);
+            RequestLogsRefresh(false, false);
             return true;
         }
+        if (rcLogRestoreBtn_.right > rcLogRestoreBtn_.left && PtIn(rcLogRestoreBtn_, pt)) {
+            host_.state->analyticsLogsMinSeq = 0;
+            host_.state->analyticsLogsMinEpoch = 0;
+            RelayoutAndRepaintMaster(false, false);
+            RequestLogsRefresh(false, false);
+            return true;
+        }
+        if (PtIn(rcLogClearBtn_, pt)) {
+            host_.state->analyticsLogsMinSeq = host_.coordinator->GetLatestLogSeq();
+            host_.state->analyticsLogsMinEpoch = CurrentUtcEpochSeconds();
+            logEntries_.clear();
+            logRowTextsW_.clear();
+            logRowLines_.clear();
+            logRowTops_.clear();
+            logRowHeights_.clear();
+            ClearLogTextSelection();
+            logsLockedByClick_ = false;
+            logsHasPendingUpdates_ = false;
+            logsContentH_ = 0;
+            logsScrollY_ = 0;
+            selectedLogRow_ = -1;
+            hoveredLogRow_ = -1;
+            RelayoutAndRepaintMaster(false, false);
+            return true;
+        }
+    } else {
+        if (host_.state->analyticsDim == 0) {
+            if (PtIn(rcTreeBtn_, pt) && !host_.state->analyticsTreeMode) {
+                host_.state->analyticsTreeMode = true;
+                ClearLeftSelection();
+                UpdateColumnHeadersForCurrentDim();
+                RelayoutAndRepaintMaster(false, true);
+                RequestMasterTableRefresh();
+                return true;
+            }
+            if (PtIn(rcFlatBtn_, pt) && host_.state->analyticsTreeMode) {
+                host_.state->analyticsTreeMode = false;
+                ClearLeftSelection();
+                UpdateColumnHeadersForCurrentDim();
+                RelayoutAndRepaintMaster(false, true);
+                RequestMasterTableRefresh();
+                return true;
+            }
+        }
+        if (PtIn(rcLimitBtn_, pt)) { ShowLimitPopupMenu(); return true; }
     }
 
-    if (PtIn(rcLimitBtn_, pt)) { ShowLimitPopupMenu(); return true; }
+    if (rcSearchSubmit_.right > rcSearchSubmit_.left && PtIn(rcSearchSubmit_, pt)) {
+        CommitSearchToFilterChip(true);
+        return true;
+    }
 
     if (!host_.state->analyticsSearch.empty() && PtIn(rcSearchClear_, pt)) {
-        KillTimer(host_.hwnd, kIdSearchTimer);
-        host_.state->analyticsSearch.clear();
-        ResetSearchAutoExpandForQuery("");
-        hoveredSearchClear_ = false;
-        suppressSearchChange_ = true;
-        if (editSearch_) SetWindowTextW(editSearch_, L"");
-        suppressSearchChange_ = false;
-        RelayoutAndRepaintMaster(true, false);
-        RequestDbRefresh();
+        ClearSearchInputOnly();
+        return true;
+    }
+
+    if (PtIn(rcSearchBox_, pt)) {
+        // 点击左侧放大镜图标且有输入时直接提交搜索标签，否则聚焦输入框
+        if (!host_.state->analyticsSearch.empty() && pt.x <= rcSearchBox_.left + host_.res->S(26)) {
+            CommitSearchToFilterChip(true);
+        } else if (editSearch_) {
+            SetFocus(editSearch_);
+        }
         return true;
     }
 
     for (const auto& c : chips_) {
         if (!PtIn(c.rect, pt)) continue;
         if (c.field == "clearAll") {
+            KillTimer(host_.hwnd, kIdSearchTimer);
             host_.state->drill.Clear();
+            host_.state->analyticsSearch.clear();
+            ResetSearchAutoExpandForQuery("");
+            suppressSearchChange_ = true;
+            if (editSearch_) SetWindowTextW(editSearch_, L"");
+            suppressSearchChange_ = false;
             host_.onClearExactTime();
             hoveredChip_ = -1;
             hoveredChipClose_ = false;
-            RelayoutAndRepaintMaster(false, false);
+            RelayoutAndRepaintMaster(true, false);
             RequestDbRefresh();
             return true;
         }
         // 仅点击标签右侧 × 热区时关闭/移除筛选条件
         if (c.closeRect.right > c.closeRect.left && PtIn(c.closeRect, pt)) {
+            if (c.field == "keyword") {
+                host_.state->drill.RemoveKeyword(c.rawValue);
+                hoveredChip_ = -1;
+                hoveredChipClose_ = false;
+                RelayoutAndRepaintMaster(false, false);
+                RequestDbRefresh();
+                return true;
+            }
             if (c.field == "time") host_.onClearExactTime();
             else if (c.field == "process") host_.state->drill.process.reset();
             else if (c.field == "host") host_.state->drill.host.reset();
@@ -3634,12 +5128,89 @@ bool AnalyticsView::HandleLButtonDown(POINT pt) {
             RequestDbRefresh();
             return true;
         }
-        // 点击标签本体时，不移除筛选，而是将取证检视与去向分布跳转至该标签对应实体
+        // 点击标签本体时，不移除筛选，而是将取证检视与去向分布跳转至该标签对应实体（关键词标签则聚焦搜索框）
         if (c.clickableBody && PtIn(c.bodyRect, pt)) {
             InspectChipEntity(c);
             return true;
         }
         return true;
+    }
+
+    if (logsMode) {
+        // 日志视口滚动条滑块拖拽或轨道翻页
+        if (rcLogsScrollThumb_.right > rcLogsScrollThumb_.left && PtIn(rcLogsScrollThumb_, pt)) {
+            draggingLogThumb_ = true;
+            dragLogThumbOffsetY_ = pt.y - rcLogsScrollThumb_.top;
+            SetCapture(host_.hwnd);
+            InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+            return true;
+        }
+        if (rcLogsScrollTrack_.right > rcLogsScrollTrack_.left && PtIn(rcLogsScrollTrack_, pt)) {
+            int vpH = std::max(1, static_cast<int>(rcLogsViewport_.bottom - rcLogsViewport_.top));
+            if (pt.y < rcLogsScrollThumb_.top) logsScrollY_ -= vpH * 3 / 4;
+            else if (pt.y > rcLogsScrollThumb_.bottom) logsScrollY_ += vpH * 3 / 4;
+            ClampLogsScroll();
+            if (IsLogsAtNewestEdge()) {
+                UnlockLogsLiveAndCatchUp();
+            }
+            InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+            InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+            return true;
+        }
+
+        if (PtIn(rcLogsViewport_, pt)) {
+            // 将键盘焦点切回主窗口，确保框选后 Ctrl+C 直接复制日志而非搜索框内容
+            if (GetFocus() != host_.hwnd) SetFocus(host_.hwnd);
+            int row = HitTestLogRow(pt);
+            if (row >= 0) {
+                selectedLogRow_ = row;
+                logsLockedByClick_ = true;
+                LogTextPos pos = HitTestLogTextPos(pt);
+                bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (shift && logSelAnchor_.IsValid()) {
+                    logSelCaret_ = pos;
+                } else {
+                    logSelAnchor_ = pos;
+                    logSelCaret_ = pos;
+                }
+                draggingLogText_ = true;
+                SetCapture(host_.hwnd);
+                InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+                InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+            } else {
+                selectedLogRow_ = -1;
+                ClearLogTextSelection();
+                if (IsLogsAtNewestEdge()) {
+                    UnlockLogsLiveAndCatchUp();
+                } else {
+                    logsLockedByClick_ = false;
+                }
+                InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+                InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+            }
+            return true;
+        }
+
+        if (PtIn(rcRowActions_[0], pt) && IsRowActionEnabled(0)) {
+            if (HasLogTextSelection()) {
+                CopyLogSelectionToClipboard();
+            } else {
+                CopyLogRowToClipboard(selectedLogRow_);
+            }
+            return true;
+        }
+        if (selectedLogRow_ >= 0 && selectedLogRow_ < static_cast<int>(logEntries_.size())) {
+            RowActionTarget t = BuildLogRowTarget(selectedLogRow_);
+            if (PtIn(rcRowActions_[1], pt) && IsRowActionEnabled(1) && host_.onOpenRuleBuilder) {
+                host_.onOpenRuleBuilder(t);
+                return true;
+            }
+            if (PtIn(rcRowActions_[2], pt) && IsRowActionEnabled(2) && host_.onAddToWatchlist) {
+                host_.onAddToWatchlist(t);
+                return true;
+            }
+        }
+        return false;
     }
 
     if (PtIn(rcTabOutbound_, pt)) {
@@ -3724,7 +5295,16 @@ bool AnalyticsView::HandleLButtonDown(POINT pt) {
 }
 
 bool AnalyticsView::HandleLButtonDblClk(POINT pt) {
-    if (!visible_ || !inspector_.valid) return false;
+    if (!visible_) return false;
+    if (IsLogsMode()) {
+        if (PtIn(rcLogsViewport_, pt) && HitTestLogRow(pt) >= 0) {
+            if (GetFocus() != host_.hwnd) SetFocus(host_.hwnd);
+            SelectLogWordAt(pt);
+            return true;
+        }
+        return false;
+    }
+    if (!inspector_.valid) return false;
     if (!PtIn(rcInspScrollArea_, pt)) return false;
     for (const auto& h : inspRelatedHits_) {
         if (PtIn(h.rowRect, pt)) {
@@ -3736,7 +5316,22 @@ bool AnalyticsView::HandleLButtonDblClk(POINT pt) {
 }
 
 bool AnalyticsView::HandleRButtonDown(POINT pt) {
-    if (!visible_ || !inspector_.valid) return false;
+    if (!visible_) return false;
+    if (IsLogsMode()) {
+        int row = HitTestLogRow(pt);
+        if (row >= 0 && row < static_cast<int>(logEntries_.size())) {
+            selectedLogRow_ = row;
+            logsLockedByClick_ = true;
+            InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+            InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+            POINT screenPt = pt;
+            ClientToScreen(host_.hwnd, &screenPt);
+            ShowLogRowContextMenu(row, screenPt);
+            return true;
+        }
+        return false;
+    }
+    if (!inspector_.valid) return false;
     if (!PtIn(rcInspScrollArea_, pt)) return false;
     for (const auto& h : inspOutboundHits_) {
         if (PtIn(h.rowRect, pt)) {
@@ -3762,8 +5357,7 @@ bool AnalyticsView::HandleRButtonDown(POINT pt) {
 bool AnalyticsView::HandleSetCursor(POINT clientPt) {
     if (!visible_) return false;
     for (int i = 0; i < kDimBtnCount; ++i) if (PtIn(rcDimBtns_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
-    if (host_.state->analyticsDim == 0 && (PtIn(rcTreeBtn_, clientPt) || PtIn(rcFlatBtn_, clientPt))) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
-    if (PtIn(rcLimitBtn_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+    if (rcSearchSubmit_.right > rcSearchSubmit_.left && PtIn(rcSearchSubmit_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
     if (!host_.state->analyticsSearch.empty() && PtIn(rcSearchClear_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
     for (const auto& c : chips_) {
         if (PtIn(c.rect, clientPt)) {
@@ -3773,6 +5367,24 @@ bool AnalyticsView::HandleSetCursor(POINT clientPt) {
             }
         }
     }
+    if (IsLogsMode()) {
+        for (int i = 0; i < kLogLevelCount; ++i) if (PtIn(rcLogLevelBtns_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+        if (PtIn(rcLogPauseBtn_, clientPt) || PtIn(rcLogOrderBtn_, clientPt) || PtIn(rcLogClearBtn_, clientPt) ||
+            (rcLogRestoreBtn_.right > rcLogRestoreBtn_.left && PtIn(rcLogRestoreBtn_, clientPt))) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return true;
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (IsRowActionEnabled(i) && PtIn(rcRowActions_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+        }
+        if (PtIn(rcLogsViewport_, clientPt) && HitTestLogRow(clientPt) >= 0) {
+            SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
+            return true;
+        }
+        return false;
+    }
+    if (host_.state->analyticsDim == 0 && (PtIn(rcTreeBtn_, clientPt) || PtIn(rcFlatBtn_, clientPt))) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+    if (PtIn(rcLimitBtn_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
     if (PtIn(rcTabOutbound_, clientPt) || PtIn(rcTabHost_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
     for (int i = 0; i < 4; ++i) {
         if (IsRowActionEnabled(i) && PtIn(rcRowActions_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }

@@ -123,21 +123,21 @@ void OverviewView::FitAllTableColumns() {
         RECT r{};
         GetClientRect(lvTopProc_, &r);
         VirtualListView::FitColumnsToWidth(lvTopProc_, {
-            { 0.30, res.S(126), 0 },
-            { 0.32, res.S(158), 0 },
-            { 0.10, res.S(54),  res.S(78) },
-            { 0.14, res.S(78),  res.S(118) },
-            { 0.14, res.S(74),  res.S(114) }
+            { 0.28, res.S(134), 0 },
+            { 0.34, res.S(172), 0 },
+            { 0.10, res.S(64),  res.S(86) },
+            { 0.14, res.S(92),  res.S(130) },
+            { 0.14, res.S(88),  res.S(126) }
         }, r.right - r.left, res.dpi);
     }
     if (lvLive_) {
         RECT r{};
         GetClientRect(lvLive_, &r);
         VirtualListView::FitColumnsToWidth(lvLive_, {
-            { 0.27, res.S(104), res.S(184) },
-            { 0.36, res.S(126), 0 },
-            { 0.20, res.S(86),  res.S(120) },
-            { 0.17, res.S(72),  res.S(144) }
+            { 0.26, res.S(112), res.S(196) },
+            { 0.35, res.S(136), 0 },
+            { 0.21, res.S(102), res.S(138) },
+            { 0.18, res.S(82),  res.S(156) }
         }, r.right - r.left, res.dpi);
     }
 }
@@ -151,38 +151,39 @@ void OverviewView::Layout(const RECT& rc) {
 
     int gap = res.S(12);
 
-    // 1. 顶部双联遥测主带：左 60% 历史统计 4 列 KPI | 右 40% 集成实时带宽波形
-    int heroH = res.S(116);
-    int kpiW = std::max<int>(res.S(480), (W - gap) * 60 / 100);
-    if (kpiW > W - gap - res.S(300)) kpiW = std::max<int>(res.S(380), W - gap - res.S(300));
+    // 1. 顶部双联遥测主带：左 63% 历史统计 KPI | 右 37% 集成实时带宽波形
+    int heroH = res.S(130);
+    int kpiW = std::max<int>(res.S(500), (W - gap) * 63 / 100);
+    if (kpiW > W - gap - res.S(330)) kpiW = std::max<int>(res.S(400), W - gap - res.S(330));
 
     rcKpiStrip_ = { rc.left, rc.top, rc.left + kpiW, rc.top + heroH };
     rcLiveHero_ = { rcKpiStrip_.right + gap, rc.top, rc.right, rc.top + heroH };
 
     if (kpiSlots_.empty()) RebuildKpiSlots();
-    int slotW = (rcKpiStrip_.right - rcKpiStrip_.left) / 4;
-    for (size_t i = 0; i < kpiSlots_.size() && i < 4; ++i) {
+    int slotCount = std::max<int>(1, static_cast<int>(kpiSlots_.size()));
+    int slotW = (rcKpiStrip_.right - rcKpiStrip_.left) / slotCount;
+    for (size_t i = 0; i < kpiSlots_.size(); ++i) {
         int sx = rcKpiStrip_.left + static_cast<int>(i) * slotW;
-        int ex = (i == 3) ? rcKpiStrip_.right : (sx + slotW);
+        int ex = (static_cast<int>(i) == slotCount - 1) ? rcKpiStrip_.right : (sx + slotW);
         kpiSlots_[i].rect = { sx, rcKpiStrip_.top, ex, rcKpiStrip_.bottom };
     }
 
     int liveW = rcLiveHero_.right - rcLiveHero_.left;
-    int rateColW = std::clamp<int>(liveW * 36 / 100, res.S(130), res.S(172));
+    int rateColW = std::clamp<int>(liveW * 39 / 100, res.S(150), res.S(204));
     rcLiveSpark_ = {
         rcLiveHero_.left + rateColW + res.S(12),
-        rcLiveHero_.top + res.S(32),
+        rcLiveHero_.top + res.S(38),
         rcLiveHero_.right - res.S(12),
         rcLiveHero_.bottom - res.S(10)
     };
 
     // 2. 中部：历史流量时序趋势柱状图
     int trendY = rcKpiStrip_.bottom + gap;
-    int trendH = std::clamp<int>((H - heroH - gap * 2) * 28 / 100, res.S(160), res.S(208));
+    int trendH = std::clamp<int>((H - heroH - gap * 2) * 28 / 100, res.S(168), res.S(216));
     rcTrendCard_ = { rc.left, trendY, rc.right, trendY + trendH };
     rcTrendPlot_ = {
         rcTrendCard_.left + res.S(14),
-        rcTrendCard_.top + res.S(38),
+        rcTrendCard_.top + res.S(44),
         rcTrendCard_.right - res.S(14),
         rcTrendCard_.bottom - res.S(10)
     };
@@ -190,14 +191,14 @@ void OverviewView::Layout(const RECT& rc) {
     // 3. 下半区全高双栏：左 55% 应用流量排行（Top 100） | 右 45% 实时活跃连接（全高铺满）
     int botY = rcTrendCard_.bottom + gap;
     int botH = std::max<int>(res.S(200), static_cast<int>(rc.bottom - botY));
-    int leftW = std::max<int>(res.S(430), (W - gap) * 55 / 100);
+    int leftW = std::max<int>(res.S(450), (W - gap) * 55 / 100);
     rcProcCard_     = { rc.left, botY, rc.left + leftW, botY + botH };
     rcLiveListCard_ = { rcProcCard_.right + gap, botY, rc.right, botY + botH };
 
-    int hdrH = res.S(42);
+    int hdrH = res.S(48);
     int pad = res.S(14);
-    int btnW = res.S(98);
-    int btnH = res.S(28);
+    int btnW = res.S(112);
+    int btnH = res.S(32);
 
     if (btnViewAllProc_) {
         VirtualListView::SetChildRect(btnViewAllProc_, rcProcCard_.right - pad - btnW, rcProcCard_.top + (hdrH - btnH) / 2, btnW, btnH);
@@ -273,7 +274,7 @@ void OverviewView::RefreshLive() {
     SyncLiveList();
     if (visible_) {
         InvalidateRect(host_.hwnd, &rcLiveHero_, FALSE);
-        RECT liveHdr{ rcLiveListCard_.left, rcLiveListCard_.top, rcLiveListCard_.right, rcLiveListCard_.top + host_.res->S(42) };
+        RECT liveHdr{ rcLiveListCard_.left, rcLiveListCard_.top, rcLiveListCard_.right, rcLiveListCard_.top + host_.res->S(48) };
         InvalidateRect(host_.hwnd, &liveHdr, FALSE);
     }
 }
@@ -298,10 +299,10 @@ void OverviewView::RebuildKpiSlots() {
         slots.push_back({ {}, "ALL", Localization::TW("Col.Upload"), stats_.systemUploadBytes, 0, stats_.systemUploadBytes, sysTotal > 0 ? stats_.systemUploadBytes * 100.0 / sysTotal : 0.0, false });
         slots.push_back({ {}, "ALL", Localization::TW("Kpi.AllTotal"), allTotal, allDown, allUp, 100.0, true });
     } else if (cfg.probeMode == ProbeMode::ProxyOnly) {
+        // 移除「规则拦截」无效零流量卡片，保留核心 3 槽均分展示空间
         slots.push_back({ {}, "ALL", Localization::TW("Kpi.AllTotal"), allTotal, allDown, allUp, 100.0, true });
         slots.push_back({ {}, "PROXY", Localization::TW("Kpi.ProxyTotal"), stats_.ProxyTotalBytes(), stats_.proxyDownloadBytes, stats_.proxyUploadBytes, pct(stats_.ProxyTotalBytes()), true });
         slots.push_back({ {}, "DIRECT", Localization::TW("Kpi.DirectTotal"), stats_.DirectTotalBytes(), stats_.directDownloadBytes, stats_.directUploadBytes, pct(stats_.DirectTotalBytes()), true });
-        slots.push_back({ {}, "REJECT", Localization::TW("Kpi.RejectTotal"), stats_.RejectTotalBytes(), stats_.rejectDownloadBytes, stats_.rejectUploadBytes, pct(stats_.RejectTotalBytes()), true });
     } else {
         slots.push_back({ {}, "ALL", Localization::TW("Kpi.AllTotal"), allTotal, allDown, allUp, 100.0, true });
         slots.push_back({ {}, "PROXY", Localization::TW("Kpi.ProxyTotal"), stats_.ProxyTotalBytes(), stats_.proxyDownloadBytes, stats_.proxyUploadBytes, pct(stats_.ProxyTotalBytes()), true });
@@ -309,8 +310,14 @@ void OverviewView::RebuildKpiSlots() {
         slots.push_back({ {}, "SYSTEM", Localization::TW("Kpi.SystemTotal"), stats_.SystemTotalBytes(), stats_.systemDownloadBytes, stats_.systemUploadBytes, pct(stats_.SystemTotalBytes()), true });
     }
 
-    for (size_t i = 0; i < slots.size() && i < kpiSlots_.size(); ++i) {
-        slots[i].rect = kpiSlots_[i].rect;
+    if (rcKpiStrip_.right > rcKpiStrip_.left && !slots.empty()) {
+        int slotCount = static_cast<int>(slots.size());
+        int slotW = (rcKpiStrip_.right - rcKpiStrip_.left) / slotCount;
+        for (int i = 0; i < slotCount; ++i) {
+            int sx = rcKpiStrip_.left + i * slotW;
+            int ex = (i == slotCount - 1) ? rcKpiStrip_.right : (sx + slotW);
+            slots[static_cast<size_t>(i)].rect = { sx, rcKpiStrip_.top, ex, rcKpiStrip_.bottom };
+        }
     }
     kpiSlots_ = std::move(slots);
 }
@@ -384,36 +391,37 @@ void OverviewView::PaintKpiStrip(HDC hdc, Gdiplus::Graphics& g) {
         int pad = res.S(14);
         HGDIOBJ oldF = SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, active ? accentCol : pal.textSecondary);
-        RECT tr = { s.rect.left + pad, s.rect.top + res.S(13), s.rect.right - res.S(54), s.rect.top + res.S(33) };
+        RECT tr = { s.rect.left + pad, s.rect.top + res.S(14), s.rect.right - res.S(64), s.rect.top + res.S(38) };
         DrawTextW(hdc, s.title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         SelectObject(hdc, res.fontBadge);
         SetTextColor(hdc, active ? pal.textPrimary : pal.textMuted);
         std::wstring pctTxt = FormatSharePercentW(s.sharePct);
-        RECT pr = { s.rect.right - res.S(54), s.rect.top + res.S(13), s.rect.right - pad, s.rect.top + res.S(33) };
+        RECT pr = { s.rect.right - res.S(64), s.rect.top + res.S(14), s.rect.right - pad, s.rect.top + res.S(38) };
         DrawTextW(hdc, pctTxt.c_str(), -1, &pr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         SelectObject(hdc, res.fontKpiSm);
         SetTextColor(hdc, pal.textPrimary);
         std::wstring valTxt = FormatBytesW(s.totalBytes);
-        RECT vr = { s.rect.left + pad, s.rect.top + res.S(38), s.rect.right - pad, s.rect.top + res.S(74) };
+        RECT vr = { s.rect.left + pad, s.rect.top + res.S(42), s.rect.right - pad, s.rect.top + res.S(84) };
         DrawTextW(hdc, valTxt.c_str(), -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-        SelectObject(hdc, res.fontSmall);
-        int subY1 = s.rect.bottom - res.S(30);
-        int subY2 = s.rect.bottom - res.S(10);
+        int subY1 = s.rect.bottom - res.S(34);
+        int subY2 = s.rect.bottom - res.S(12);
         std::wstring dnStr = L"↓ " + FormatBytesW(s.downBytes);
         std::wstring upStr = L"↑ " + FormatBytesW(s.upBytes);
+        SelectObject(hdc, res.fontSmallBold);
         SIZE dsz{};
         GetTextExtentPoint32W(hdc, dnStr.c_str(), static_cast<int>(dnStr.size()), &dsz);
         int dnEnd = std::min<int>(s.rect.left + pad + dsz.cx + res.S(2), s.rect.right - pad);
         RECT dr = { s.rect.left + pad, subY1, dnEnd, subY2 };
-        SetTextColor(hdc, pal.textSecondary);
+        SetTextColor(hdc, pal.textPrimary);
         DrawTextW(hdc, dnStr.c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-        if (dnEnd + res.S(10) < s.rect.right - pad) {
-            RECT ur = { dnEnd + res.S(10), subY1, s.rect.right - pad, subY2 };
-            SetTextColor(hdc, pal.textMuted);
+        if (dnEnd + res.S(8) < s.rect.right - pad) {
+            SelectObject(hdc, res.fontSmall);
+            RECT ur = { dnEnd + res.S(8), subY1, s.rect.right - pad, subY2 };
+            SetTextColor(hdc, pal.textSecondary);
             DrawTextW(hdc, upStr.c_str(), -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
         SelectObject(hdc, oldF);
@@ -434,30 +442,30 @@ void OverviewView::PaintLiveHeroCard(HDC hdc, Gdiplus::Graphics& g) {
     std::wstring title = Localization::TW("Overview.LiveBandwidth");
     SIZE tsz{};
     GetTextExtentPoint32W(hdc, title.c_str(), static_cast<int>(title.size()), &tsz);
-    RECT tr = { rcLiveHero_.left + pad, rcLiveHero_.top + res.S(8), rcLiveHero_.left + pad + tsz.cx + res.S(6), rcLiveHero_.top + res.S(28) };
+    RECT tr = { rcLiveHero_.left + pad, rcLiveHero_.top + res.S(10), rcLiveHero_.left + pad + tsz.cx + res.S(6), rcLiveHero_.top + res.S(34) };
     DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(hdc, res.fontSmall);
     SetTextColor(hdc, pal.textMuted);
     std::wstring activeTxt = Localization::F1W("Overview.ActiveBadge", std::to_wstring(liveSummary_.activeConnections));
-    RECT ar = { tr.right + res.S(4), rcLiveHero_.top + res.S(9), rcLiveHero_.right - pad, rcLiveHero_.top + res.S(28) };
+    RECT ar = { tr.right + res.S(6), rcLiveHero_.top + res.S(11), rcLiveHero_.right - pad, rcLiveHero_.top + res.S(34) };
     DrawTextW(hdc, activeTxt.c_str(), -1, &ar, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     SelectObject(hdc, res.fontKpiSm);
-    SetTextColor(hdc, liveSummary_.liveDownloadBps > 0 ? pal.seriesProxy : pal.textPrimary);
+    SetTextColor(hdc, pal.textPrimary);
     std::wstring dnTxt = L"↓ " + FormatRateW(liveSummary_.liveDownloadBps);
-    RECT drc = { rcLiveHero_.left + pad, rcLiveHero_.top + res.S(36), splitX - res.S(4), rcLiveHero_.top + res.S(68) };
+    RECT drc = { rcLiveHero_.left + pad, rcLiveHero_.top + res.S(42), splitX - res.S(4), rcLiveHero_.top + res.S(78) };
     DrawTextW(hdc, dnTxt.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-    SelectObject(hdc, res.fontMedium);
-    SetTextColor(hdc, liveSummary_.liveUploadBps > 0 ? pal.seriesDirect : pal.textSecondary);
+    SelectObject(hdc, res.fontRegular);
+    SetTextColor(hdc, pal.textSecondary);
     std::wstring upTxt = L"↑ " + FormatRateW(liveSummary_.liveUploadBps);
-    RECT urc = { rcLiveHero_.left + pad, rcLiveHero_.top + res.S(70), splitX - res.S(4), rcLiveHero_.bottom - res.S(10) };
+    RECT urc = { rcLiveHero_.left + pad, rcLiveHero_.top + res.S(82), splitX - res.S(4), rcLiveHero_.bottom - res.S(12) };
     DrawTextW(hdc, upTxt.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     Gdiplus::Pen divPen(ToGpColor(pal.hairline), 1.0f);
     g.DrawLine(&divPen,
-        static_cast<float>(splitX), static_cast<float>(rcLiveHero_.top + res.S(34)),
+        static_cast<float>(splitX), static_cast<float>(rcLiveHero_.top + res.S(40)),
         static_cast<float>(splitX), static_cast<float>(rcLiveHero_.bottom - res.S(12)));
 
     SelectObject(hdc, oldF);
@@ -476,14 +484,14 @@ void OverviewView::PaintTrendCard(HDC hdc, Gdiplus::Graphics& g) {
     std::wstring title = Localization::TW("Overview.TrendTitle");
     SIZE tsz{};
     GetTextExtentPoint32W(hdc, title.c_str(), static_cast<int>(title.size()), &tsz);
-    RECT tr = { rcTrendCard_.left + pad, rcTrendCard_.top + res.S(8), rcTrendCard_.left + pad + tsz.cx + res.S(8), rcTrendCard_.top + res.S(30) };
+    RECT tr = { rcTrendCard_.left + pad, rcTrendCard_.top + res.S(10), rcTrendCard_.left + pad + tsz.cx + res.S(8), rcTrendCard_.top + res.S(36) };
     DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(hdc, res.fontSmall);
     std::wstring meta = Localization::TW(trendHourly_ ? "Overview.TrendHourly" : "Overview.TrendDaily")
         + L"  ·  " + Localization::TW("Overview.TrendHint");
     SetTextColor(hdc, pal.textMuted);
-    RECT hr = { tr.right + res.S(4), rcTrendCard_.top + res.S(9), rcTrendCard_.right - res.S(230), rcTrendCard_.top + res.S(29) };
+    RECT hr = { tr.right + res.S(4), rcTrendCard_.top + res.S(11), rcTrendCard_.right - res.S(250), rcTrendCard_.top + res.S(35) };
     if (hr.right > hr.left + res.S(60)) {
         DrawTextW(hdc, meta.c_str(), -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
@@ -499,14 +507,14 @@ void OverviewView::PaintTrendCard(HDC hdc, Gdiplus::Graphics& g) {
         SIZE lsz{};
         GetTextExtentPoint32W(hdc, legends[i].label.c_str(), static_cast<int>(legends[i].label.size()), &lsz);
         int textL = lx - lsz.cx;
-        RECT lr = { textL, rcTrendCard_.top + res.S(9), lx, rcTrendCard_.top + res.S(29) };
+        RECT lr = { textL, rcTrendCard_.top + res.S(11), lx, rcTrendCard_.top + res.S(35) };
         SetTextColor(hdc, pal.textSecondary);
         DrawTextW(hdc, legends[i].label.c_str(), -1, &lr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         Gdiplus::SolidBrush swBr(ToGpColor(legends[i].color));
         Gdiplus::GraphicsPath sp;
-        AddRoundRectPath(sp, static_cast<float>(textL - res.S(15)), static_cast<float>(rcTrendCard_.top + res.S(17)), res.Sf(10.0f), res.Sf(4.0f), res.Sf(2.0f));
+        AddRoundRectPath(sp, static_cast<float>(textL - res.S(16)), static_cast<float>(rcTrendCard_.top + res.S(21)), res.Sf(11.0f), res.Sf(4.5f), res.Sf(2.2f));
         g.FillPath(&swBr, &sp);
-        lx = textL - res.S(24);
+        lx = textL - res.S(26);
     }
     SelectObject(hdc, oldF);
 
@@ -518,7 +526,7 @@ void OverviewView::PaintBottomHeaders(HDC hdc, Gdiplus::Graphics& g) {
     const auto& pal = ThemeManager::Colors();
     const auto& acc = ThemeManager::Accent();
     int pad = res.S(14);
-    int hdrH = res.S(42);
+    int hdrH = res.S(48);
     SetBkMode(hdc, TRANSPARENT);
 
     // 1. 左侧应用流量排行卡片头
@@ -734,8 +742,24 @@ LRESULT OverviewView::OnTopProcCustomDraw(NMLVCUSTOMDRAW* cd) {
                 VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                 int64_t maxVal = topProcs_.empty() ? 1 : std::max<int64_t>(1, topProcs_[0].TotalBytes());
                 double ratio = static_cast<double>(r.TotalBytes()) / static_cast<double>(maxVal);
-                COLORREF barEnd = BlendRgb(pal.seriesProxy, pal.seriesDirect, 0.25);
-                DrawUsageBarCellAA(cd->nmcd.hdc, cellRc, ratio, FormatBytesW(r.TotalBytes()), pal.seriesProxy, barEnd, host_.res->fontRegular, host_.res->dpi);
+                DrawStackedUsageBarCellAA(cd->nmcd.hdc, cellRc, ratio,
+                    r.proxyBytes, r.directBytes, r.systemBytes, r.rejectBytes,
+                    FormatBytesW(r.TotalBytes()), host_.res->fontRegular, host_.res->dpi);
+                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                return CDRF_SKIPDEFAULT;
+            }
+            if (cd->iSubItem == 3 || cd->iSubItem == 4) {
+                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
+                bool isDown = (cd->iSubItem == 3);
+                std::wstring txt = FormatBytesW(isDown ? r.downloadBytes : r.uploadBytes);
+                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, isDown ? host_.res->fontMedium : host_.res->fontRegular);
+                SetBkMode(cd->nmcd.hdc, TRANSPARENT);
+                SetTextColor(cd->nmcd.hdc, isDown ? pal.textPrimary : pal.textSecondary);
+                RECT tr = cellRc;
+                tr.left += host_.res->S(4);
+                tr.right -= host_.res->S(8);
+                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(cd->nmcd.hdc, oldF);
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
@@ -782,14 +806,27 @@ LRESULT OverviewView::OnLiveCustomDraw(NMLVCUSTOMDRAW* cd) {
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
-            COLORREF fg = pal.textBody;
             if (cd->iSubItem == 2) {
-                if (c.downloadRateBps > 0 && c.downloadRateBps >= c.uploadRateBps) fg = pal.seriesProxy;
-                else if (c.uploadRateBps > 0) fg = pal.seriesDirect;
-                else fg = pal.textMuted;
-            } else if (cd->iSubItem == 3) {
-                fg = pal.textSecondary;
+                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
+                bool downDom = (c.downloadRateBps > 0 && c.downloadRateBps >= c.uploadRateBps);
+                bool upOnly = (!downDom && c.uploadRateBps > 0);
+                std::wstring txt = downDom
+                    ? (L"↓ " + FormatRateW(c.downloadRateBps))
+                    : (upOnly ? (L"↑ " + FormatRateW(c.uploadRateBps)) : L"-");
+                HFONT useFont = downDom ? host_.res->fontMedium : host_.res->fontRegular;
+                COLORREF fg = downDom ? pal.textPrimary : (upOnly ? pal.textSecondary : pal.textMuted);
+                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, useFont);
+                SetBkMode(cd->nmcd.hdc, TRANSPARENT);
+                SetTextColor(cd->nmcd.hdc, fg);
+                RECT tr = cellRc;
+                tr.left += host_.res->S(6);
+                tr.right -= host_.res->S(6);
+                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(cd->nmcd.hdc, oldF);
+                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                return CDRF_SKIPDEFAULT;
             }
+            COLORREF fg = (cd->iSubItem == 3) ? pal.textSecondary : pal.textBody;
             VirtualListView::ApplySubItemColors(cd, bg, fg);
             return CDRF_NEWFONT;
         }

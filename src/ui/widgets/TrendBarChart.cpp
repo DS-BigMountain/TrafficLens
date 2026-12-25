@@ -40,10 +40,10 @@ void TrendBarChart::Draw(
         return;
     }
 
-    int leftPad = res.S(70);
+    int leftPad = res.S(82);
     int rightPad = res.S(12);
-    int topPad = res.S(8);
-    int botPad = res.S(24);
+    int topPad = res.S(10);
+    int botPad = res.S(28);
 
     RECT plot{ rc.left + leftPad, rc.top + topPad, rc.right - rightPad, rc.bottom - botPad };
     int plotW = plot.right - plot.left;
@@ -73,14 +73,14 @@ void TrendBarChart::Draw(
         }
         int64_t val = static_cast<int64_t>((maxVal * i) / 2.0);
         std::wstring lbl = (i == 0) ? L"0" : FormatBytesW(val);
-        RECT yRc{ rc.left, static_cast<LONG>(y) - res.S(9), plot.left - res.S(10), static_cast<LONG>(y) + res.S(9) };
+        RECT yRc{ rc.left, static_cast<LONG>(y) - res.S(11), plot.left - res.S(10), static_cast<LONG>(y) + res.S(11) };
         DrawTextW(hdc, lbl.c_str(), -1, &yRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     size_t n = points.size();
     double slotW = static_cast<double>(plotW) / static_cast<double>(n);
     int barW = std::clamp(static_cast<int>(slotW * 0.56), res.S(5), res.S(28));
-    int labelStep = std::max(1, static_cast<int>(std::ceil(static_cast<double>(res.S(48)) / std::max(1.0, slotW))));
+    int labelStep = std::max(1, static_cast<int>(std::ceil(static_cast<double>(res.S(56)) / std::max(1.0, slotW))));
 
     outHits.reserve(n);
     std::vector<int> barTops(n, plot.bottom);

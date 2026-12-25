@@ -561,20 +561,16 @@ void DrawTrafficPillAA(HDC hdc, const RECT& cellRc, const std::string& type, HFO
     const auto& th = ThemeManager::Colors();
     const auto& acc = ThemeManager::Accent();
 
-    // 现代克制微染标签：低饱和底纹 + 细描边，无圆点堆砌
-    COLORREF bg = acc.soft;
-    COLORREF border = BlendRgb(acc.base, th.bgSurface, th.isDark ? 0.56 : 0.72);
+    // 极简空心描边胶囊：内部统统留空，仅保留语义细描边与文字
+    COLORREF border = BlendRgb(acc.base, th.bgSurface, th.isDark ? 0.35 : 0.45);
     COLORREF fg = acc.base;
     if (type == "DIRECT") {
-        bg = th.successSoft;
         border = th.successBorder;
         fg = th.successFg;
     } else if (type == "SYSTEM") {
-        bg = th.bgSurfaceAlt;
-        border = th.borderSubtle;
+        border = th.borderStrong;
         fg = th.textSecondary;
     } else if (type == "REJECT" || type == "REJECT-DROP") {
-        bg = th.dangerSoft;
         border = th.dangerBorder;
         fg = th.dangerFg;
     }
@@ -586,9 +582,9 @@ void DrawTrafficPillAA(HDC hdc, const RECT& cellRc, const std::string& type, HFO
     SelectObject(hdc, oldFont);
 
     float sf = static_cast<float>(dpi) / 96.0f;
-    int padX = MulDiv(7, static_cast<int>(dpi), 96);
+    int padX = MulDiv(10, static_cast<int>(dpi), 96);
     int pillW = sz.cx + padX * 2;
-    int pillH = MulDiv(20, static_cast<int>(dpi), 96);
+    int pillH = MulDiv(25, static_cast<int>(dpi), 96);
     int left = cellRc.left + MulDiv(6, static_cast<int>(dpi), 96);
     int top = cellRc.top + ((cellRc.bottom - cellRc.top) - pillH) / 2;
     RECT pillRc{ left, top, std::min<LONG>(left + pillW, cellRc.right - MulDiv(4, static_cast<int>(dpi), 96)), top + pillH };
@@ -598,7 +594,7 @@ void DrawTrafficPillAA(HDC hdc, const RECT& cellRc, const std::string& type, HFO
         Gdiplus::Graphics g(hdc);
         g.SetClip(Gdiplus::Rect(cellRc.left, cellRc.top, cellRc.right - cellRc.left, cellRc.bottom - cellRc.top));
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        DrawRoundRectAA(g, pillRc, 4.0f * sf, ToGpColor(bg), ToGpColor(border), 1.0f);
+        DrawRoundRectAA(g, pillRc, 4.0f * sf, Gdiplus::Color(0, 0, 0, 0), ToGpColor(border), 1.0f);
     }
 
     oldFont = SelectObject(hdc, badgeFont);
@@ -671,6 +667,116 @@ void DrawUsageBarCellAA(HDC hdc, const RECT& cellRc, double ratio01, const std::
     }
 }
 
+void DrawStackedUsageBarCellAA(
+    HDC hdc,
+    const RECT& cellRc,
+    double totalRatio01,
+    int64_t proxyBytes,
+    int64_t directBytes,
+    int64_t systemBytes,
+    int64_t rejectBytes,
+    const std::wstring& valueText,
+    HFONT textFont,
+    UINT dpi) {
+    if (cellRc.right <= cellRc.left || cellRc.bottom <= cellRc.top) return;
+    const auto& th = ThemeManager::Colors();
+    int padX = MulDiv(10, static_cast<int>(dpi), 96);
+    int gap = MulDiv(10, static_cast<int>(dpi), 96);
+    int barH = MulDiv(7, static_cast<int>(dpi), 96);
+    int availW = static_cast<int>(cellRc.right - cellRc.left) - padX * 2;
+    if (availW <= 4) return;
+
+    int textReserve = 0;
+    if (!valueText.empty()) {
+        HGDIOBJ of = SelectObject(hdc, textFont);
+        SIZE tsz{};
+        GetTextExtentPoint32W(hdc, valueText.c_str(), static_cast<int>(valueText.size()), &tsz);
+        SelectObject(hdc, of);
+        textReserve = std::max<int>(MulDiv(84, static_cast<int>(dpi), 96), static_cast<int>(tsz.cx) + MulDiv(6, static_cast<int>(dpi), 96));
+    }
+
+    int trackW = valueText.empty() ? availW : (availW - textReserve - gap);
+    int trackLeft = static_cast<int>(cellRc.left) + padX;
+    if (trackW >= MulDiv(20, static_cast<int>(dpi), 96)) {
+        int trackRight = trackLeft + trackW;
+        int trackY = static_cast<int>(cellRc.top) + (static_cast<int>(cellRc.bottom - cellRc.top) - barH) / 2;
+        float rad = static_cast<float>(barH) * 0.5f;
+
+        Gdiplus::Graphics g(hdc);
+        g.SetClip(Gdiplus::Rect(cellRc.left, cellRc.top, cellRc.right - cellRc.left, cellRc.bottom - cellRc.top));
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        RECT trackRc{ trackLeft, trackY, trackRight, trackY + barH };
+        DrawRoundRectAA(g, trackRc, rad, ToGpColor(th.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+
+        double clamped = std::clamp(totalRatio01, 0.0, 1.0);
+        int fillW = static_cast<int>(std::round(trackW * clamped));
+        if (clamped > 0.0 && fillW < MulDiv(5, static_cast<int>(dpi), 96)) fillW = MulDiv(5, static_cast<int>(dpi), 96);
+        fillW = std::min<int>(fillW, trackW);
+
+        if (fillW > 0) {
+            int64_t tot = std::max<int64_t>(0, proxyBytes) + std::max<int64_t>(0, directBytes)
+                + std::max<int64_t>(0, systemBytes) + std::max<int64_t>(0, rejectBytes);
+            if (tot <= 0) {
+                RECT seg{ trackLeft, trackY, trackLeft + fillW, trackY + barH };
+                DrawRoundRectAA(g, seg, rad, ToGpColor(th.seriesProxy), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+            } else {
+                // 使用圆角胶囊裁剪路径绘制多段比例色块，确保两端平滑圆角且内部比例切分精确
+                Gdiplus::GraphicsPath pillClip;
+                AddRoundRectPath(pillClip,
+                    static_cast<float>(trackLeft), static_cast<float>(trackY),
+                    static_cast<float>(fillW), static_cast<float>(barH), rad);
+                Gdiplus::GraphicsState st = g.Save();
+                g.SetClip(&pillClip, Gdiplus::CombineModeIntersect);
+
+                struct Seg { int64_t b; COLORREF col; };
+                Seg segs[4] = {
+                    { std::max<int64_t>(0, proxyBytes),  th.seriesProxy  },
+                    { std::max<int64_t>(0, directBytes), th.seriesDirect },
+                    { std::max<int64_t>(0, systemBytes), th.seriesSystem },
+                    { std::max<int64_t>(0, rejectBytes), th.seriesReject }
+                };
+                int nonZeroCount = 0;
+                for (const auto& s : segs) if (s.b > 0) ++nonZeroCount;
+
+                int cx = trackLeft;
+                int endX = trackLeft + fillW;
+                int drawn = 0;
+                for (const auto& s : segs) {
+                    if (s.b <= 0) continue;
+                    ++drawn;
+                    int remain = endX - cx;
+                    if (remain <= 0) break;
+                    int sw = remain;
+                    if (drawn < nonZeroCount) {
+                        double frac = static_cast<double>(s.b) / static_cast<double>(tot);
+                        sw = static_cast<int>(std::round(static_cast<double>(fillW) * frac));
+                        int minSeg = (fillW >= MulDiv(6, static_cast<int>(dpi), 96) && frac >= 0.01) ? 2 : 1;
+                        sw = std::clamp<int>(sw, minSeg, std::max<int>(1, remain - (nonZeroCount - drawn)));
+                    }
+                    Gdiplus::SolidBrush br(ToGpColor(s.col));
+                    g.FillRectangle(&br, cx, trackY, sw, barH);
+                    cx += sw;
+                }
+                g.Restore(st);
+            }
+        }
+    } else {
+        trackW = 0;
+    }
+
+    if (!valueText.empty()) {
+        int txtLeft = (trackW > 0) ? (trackLeft + trackW + gap) : trackLeft;
+        RECT txtRc{ txtLeft, cellRc.top, cellRc.right - padX, cellRc.bottom };
+        if (txtRc.right > txtRc.left) {
+            HGDIOBJ oldFont = SelectObject(hdc, textFont);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, th.textPrimary);
+            DrawTextW(hdc, valueText.c_str(), -1, &txtRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(hdc, oldFont);
+        }
+    }
+}
+
 void DrawSpeedBarCellAA(HDC hdc, const RECT& cellRc, double ratio01, COLORREF cStart, COLORREF cEnd, UINT dpi) {
     if (cellRc.right <= cellRc.left || cellRc.bottom <= cellRc.top) return;
     const auto& th = ThemeManager::Colors();
@@ -704,6 +810,366 @@ void DrawSpeedBarCellAA(HDC hdc, const RECT& cellRc, double ratio01, COLORREF cS
     }
 }
 
+namespace {
+
+std::wstring ToLowerFixedLengthW(const std::wstring& s) {
+    std::wstring out = s;
+    for (wchar_t& ch : out) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        } else if (ch >= 0x80) {
+            wchar_t tmp[2] = { ch, L'\0' };
+            CharLowerBuffW(tmp, 1);
+            ch = tmp[0];
+        }
+    }
+    return out;
+}
+
+void GetKeywordHighlightColors(bool isSelectedRow, COLORREF& outBg, COLORREF& outFg) {
+    const auto& pal = ThemeManager::Colors();
+    const auto& acc = ThemeManager::Accent();
+    if (!pal.isDark) {
+        outBg = isSelectedRow
+            ? BlendRgb(acc.base, RGB(255, 255, 255), 0.62)
+            : BlendRgb(acc.base, RGB(255, 255, 255), 0.76);
+        outFg = isSelectedRow ? RGB(18, 63, 168) : acc.pressed;
+    } else {
+        outBg = isSelectedRow
+            ? BlendRgb(acc.base, pal.bgRowSelected, 0.32)
+            : BlendRgb(acc.base, pal.bgSurface, 0.48);
+        outFg = isSelectedRow ? RGB(255, 255, 255) : RGB(224, 242, 254);
+    }
+}
+
+void FindAllMatchRangesMultiW(
+    const std::wstring& text,
+    const std::vector<std::wstring>& keywords,
+    std::vector<std::pair<size_t, size_t>>& outRanges) {
+    outRanges.clear();
+    if (text.empty() || keywords.empty()) return;
+    std::wstring lowText = ToLowerFixedLengthW(text);
+    for (const auto& kw : keywords) {
+        if (kw.empty()) continue;
+        std::wstring lowKw = ToLowerFixedLengthW(kw);
+        if (lowKw.empty() || lowKw.size() > lowText.size()) continue;
+        size_t pos = 0;
+        while ((pos = lowText.find(lowKw, pos)) != std::wstring::npos) {
+            outRanges.emplace_back(pos, pos + lowKw.size());
+            pos += lowKw.size();
+        }
+    }
+    if (outRanges.size() <= 1) return;
+    std::sort(outRanges.begin(), outRanges.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first < b.first;
+        return a.second < b.second;
+    });
+    std::vector<std::pair<size_t, size_t>> merged;
+    merged.reserve(outRanges.size());
+    for (const auto& rng : outRanges) {
+        if (merged.empty() || rng.first > merged.back().second) {
+            merged.push_back(rng);
+        } else if (rng.second > merged.back().second) {
+            merged.back().second = rng.second;
+        }
+    }
+    outRanges = std::move(merged);
+}
+
+int MeasurePrefixWidthW(HDC hdc, const std::wstring& text, size_t count) {
+    if (count == 0) return 0;
+    SIZE sz{};
+    GetTextExtentPoint32W(hdc, text.c_str(), static_cast<int>(std::min(count, text.size())), &sz);
+    return sz.cx;
+}
+
+void DrawSingleLineHighlightedSpanW(
+    HDC hdc,
+    const std::wstring& dispText,
+    size_t searchableLen,
+    const std::vector<std::pair<size_t, size_t>>& matches,
+    int startX,
+    int textTop,
+    int textH,
+    const RECT& clipRc,
+    COLORREF normalColor,
+    UINT dpi,
+    bool isSelectedRow) {
+    COLORREF hlBg = 0, hlFg = 0;
+    GetKeywordHighlightColors(isSelectedRow, hlBg, hlFg);
+    float sf = static_cast<float>(dpi) / 96.0f;
+    int padX = std::max(1, MulDiv(2, static_cast<int>(dpi), 96));
+    int padY = std::max(0, MulDiv(1, static_cast<int>(dpi), 96));
+
+    // 先绘制所有命中的蓝色高亮底框，确保相邻片段边缘不互相遮挡字形
+    {
+        Gdiplus::Graphics g(hdc);
+        g.SetClip(Gdiplus::Rect(clipRc.left, clipRc.top, clipRc.right - clipRc.left, clipRc.bottom - clipRc.top));
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        for (const auto& [mStart, mEndRaw] : matches) {
+            if (mStart >= searchableLen) break;
+            size_t mEnd = std::min(mEndRaw, searchableLen);
+            if (mEnd <= mStart) continue;
+            int x0 = startX + MeasurePrefixWidthW(hdc, dispText, mStart);
+            int x1 = startX + MeasurePrefixWidthW(hdc, dispText, mEnd);
+            if (x1 <= x0) continue;
+            RECT hlRc{
+                std::max<LONG>(clipRc.left, x0 - padX),
+                std::max<LONG>(clipRc.top, textTop - padY),
+                std::min<LONG>(clipRc.right, x1 + padX),
+                std::min<LONG>(clipRc.bottom, textTop + textH + padY)
+            };
+            if (hlRc.right > hlRc.left && hlRc.bottom > hlRc.top) {
+                DrawRoundRectAA(g, hlRc, 2.5f * sf, ToGpColor(hlBg), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+            }
+        }
+    }
+
+    int saved = SaveDC(hdc);
+    IntersectClipRect(hdc, clipRc.left, clipRc.top, clipRc.right, clipRc.bottom);
+    SetBkMode(hdc, TRANSPARENT);
+    size_t cursor = 0;
+    for (const auto& [mStart, mEndRaw] : matches) {
+        if (mStart >= searchableLen) break;
+        size_t mEnd = std::min(mEndRaw, searchableLen);
+        if (mEnd <= mStart) continue;
+        if (mStart > cursor) {
+            int x0 = startX + MeasurePrefixWidthW(hdc, dispText, cursor);
+            SetTextColor(hdc, normalColor);
+            ExtTextOutW(hdc, x0, textTop, ETO_CLIPPED, &clipRc, dispText.c_str() + cursor, static_cast<UINT>(mStart - cursor), nullptr);
+        }
+        int mx0 = startX + MeasurePrefixWidthW(hdc, dispText, mStart);
+        SetTextColor(hdc, hlFg);
+        ExtTextOutW(hdc, mx0, textTop, ETO_CLIPPED, &clipRc, dispText.c_str() + mStart, static_cast<UINT>(mEnd - mStart), nullptr);
+        cursor = mEnd;
+    }
+    if (cursor < dispText.size()) {
+        int x0 = startX + MeasurePrefixWidthW(hdc, dispText, cursor);
+        SetTextColor(hdc, normalColor);
+        ExtTextOutW(hdc, x0, textTop, ETO_CLIPPED, &clipRc, dispText.c_str() + cursor, static_cast<UINT>(dispText.size() - cursor), nullptr);
+    }
+    RestoreDC(hdc, saved);
+}
+
+struct WrappedLineSlice {
+    size_t start = 0;
+    size_t len = 0;
+    bool ellipsized = false;
+};
+
+std::vector<WrappedLineSlice> LayoutWrappedLinesW(HDC hdc, const std::wstring& text, int maxWidthPx, int maxLines) {
+    std::vector<WrappedLineSlice> lines;
+    if (text.empty() || maxWidthPx <= 8 || maxLines <= 0) return lines;
+
+    int ellW = 0;
+    {
+        SIZE esz{};
+        GetTextExtentPoint32W(hdc, L"...", 3, &esz);
+        ellW = esz.cx;
+    }
+
+    size_t pos = 0;
+    const size_t n = text.size();
+    while (pos < n && static_cast<int>(lines.size()) < maxLines) {
+        bool isLastLine = (static_cast<int>(lines.size()) + 1 == maxLines);
+        int fitCount = 0;
+        SIZE sz{};
+        GetTextExtentExPointW(hdc, text.c_str() + pos, static_cast<int>(n - pos), maxWidthPx, &fitCount, nullptr, &sz);
+        if (fitCount <= 0) fitCount = 1;
+
+        if (pos + static_cast<size_t>(fitCount) >= n) {
+            lines.push_back({ pos, n - pos, false });
+            break;
+        }
+
+        if (isLastLine) {
+            int availEll = std::max(4, maxWidthPx - ellW);
+            int ellFit = 0;
+            GetTextExtentExPointW(hdc, text.c_str() + pos, static_cast<int>(n - pos), availEll, &ellFit, nullptr, &sz);
+            if (ellFit < 0) ellFit = 0;
+            lines.push_back({ pos, static_cast<size_t>(ellFit), true });
+            break;
+        }
+
+        // 优先在空格边界换行（至少保留行宽 40% 以上，避免长 URL 导致首行过短）
+        size_t breakLen = static_cast<size_t>(fitCount);
+        size_t minNice = std::max<size_t>(1, breakLen * 2 / 5);
+        for (size_t k = breakLen; k > minNice; --k) {
+            if (text[pos + k - 1] == L' ') {
+                breakLen = k;
+                break;
+            }
+        }
+        lines.push_back({ pos, breakLen, false });
+        pos += breakLen;
+        while (pos < n && text[pos] == L' ') ++pos;
+    }
+    return lines;
+}
+
+} // namespace
+
+void DrawHighlightedTextMultiW(
+    HDC hdc,
+    const std::wstring& text,
+    const std::vector<std::wstring>& keywords,
+    const RECT& rc,
+    UINT drawFlags,
+    COLORREF normalColor,
+    UINT dpi,
+    bool isSelectedRow) {
+    if (rc.right <= rc.left || rc.bottom <= rc.top || text.empty()) return;
+
+    std::vector<std::pair<size_t, size_t>> matches;
+    FindAllMatchRangesMultiW(text, keywords, matches);
+    if (matches.empty()) {
+        RECT tr = rc;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, normalColor);
+        DrawTextW(hdc, text.c_str(), -1, &tr, drawFlags);
+        return;
+    }
+
+    int availW = rc.right - rc.left;
+    SIZE fullSz{};
+    GetTextExtentPoint32W(hdc, text.c_str(), static_cast<int>(text.size()), &fullSz);
+
+    std::wstring dispText = text;
+    size_t searchableLen = text.size();
+    int dispW = fullSz.cx;
+
+    if (fullSz.cx > availW && (drawFlags & DT_END_ELLIPSIS)) {
+        SIZE ellSz{};
+        GetTextExtentPoint32W(hdc, L"...", 3, &ellSz);
+        int targetW = std::max<int>(0, availW - static_cast<int>(ellSz.cx));
+        int fitCount = 0;
+        SIZE fitSz{};
+        GetTextExtentExPointW(hdc, text.c_str(), static_cast<int>(text.size()), targetW, &fitCount, nullptr, &fitSz);
+        if (fitCount < 0) fitCount = 0;
+        searchableLen = static_cast<size_t>(fitCount);
+        dispText = text.substr(0, searchableLen) + L"...";
+        SIZE dsz{};
+        GetTextExtentPoint32W(hdc, dispText.c_str(), static_cast<int>(dispText.size()), &dsz);
+        dispW = dsz.cx;
+    }
+
+    TEXTMETRICW tm{};
+    GetTextMetricsW(hdc, &tm);
+    int textH = tm.tmHeight > 0 ? tm.tmHeight : fullSz.cy;
+    int textTop = (drawFlags & DT_VCENTER)
+        ? (rc.top + ((rc.bottom - rc.top) - textH) / 2)
+        : rc.top;
+
+    int startX = rc.left;
+    if (drawFlags & DT_RIGHT) {
+        startX = std::max<int>(rc.left, rc.right - dispW);
+    } else if (drawFlags & DT_CENTER) {
+        startX = rc.left + std::max<int>(0, (availW - dispW) / 2);
+    }
+
+    DrawSingleLineHighlightedSpanW(hdc, dispText, searchableLen, matches, startX, textTop, textH, rc, normalColor, dpi, isSelectedRow);
+}
+
+void DrawHighlightedTextW(
+    HDC hdc,
+    const std::wstring& text,
+    const std::wstring& keyword,
+    const RECT& rc,
+    UINT drawFlags,
+    COLORREF normalColor,
+    UINT dpi,
+    bool isSelectedRow) {
+    if (keyword.empty()) {
+        if (rc.right <= rc.left || rc.bottom <= rc.top || text.empty()) return;
+        RECT tr = rc;
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, normalColor);
+        DrawTextW(hdc, text.c_str(), -1, &tr, drawFlags);
+        return;
+    }
+    std::vector<std::wstring> one{ keyword };
+    DrawHighlightedTextMultiW(hdc, text, one, rc, drawFlags, normalColor, dpi, isSelectedRow);
+}
+
+int MeasureHighlightedWrappedLinesW(
+    HDC hdc,
+    const std::wstring& text,
+    int maxWidthPx,
+    int maxLines) {
+    auto slices = LayoutWrappedLinesW(hdc, text, maxWidthPx, maxLines);
+    return std::max(1, static_cast<int>(slices.size()));
+}
+
+void DrawHighlightedWrappedTextMultiW(
+    HDC hdc,
+    const std::wstring& text,
+    const std::vector<std::wstring>& keywords,
+    const RECT& rc,
+    COLORREF normalColor,
+    UINT dpi,
+    bool isSelectedRow,
+    int maxLines) {
+    if (rc.right <= rc.left || rc.bottom <= rc.top || text.empty()) return;
+    int availW = rc.right - rc.left;
+    auto slices = LayoutWrappedLinesW(hdc, text, availW, maxLines);
+    if (slices.empty()) return;
+
+    std::vector<std::pair<size_t, size_t>> allMatches;
+    FindAllMatchRangesMultiW(text, keywords, allMatches);
+
+    TEXTMETRICW tm{};
+    GetTextMetricsW(hdc, &tm);
+    int lineH = std::max(MulDiv(16, static_cast<int>(dpi), 96), static_cast<int>(tm.tmHeight + MulDiv(2, static_cast<int>(dpi), 96)));
+    int textH = tm.tmHeight > 0 ? tm.tmHeight : lineH;
+
+    int cy = rc.top;
+    for (const auto& sl : slices) {
+        if (cy >= rc.bottom) break;
+        std::wstring lineStr = text.substr(sl.start, sl.len);
+        size_t searchableLen = lineStr.size();
+        if (sl.ellipsized) lineStr += L"...";
+
+        RECT lineRc{ rc.left, cy, rc.right, std::min<LONG>(rc.bottom, cy + lineH) };
+        if (allMatches.empty()) {
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, normalColor);
+            DrawTextW(hdc, lineStr.c_str(), -1, &lineRc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+        } else {
+            std::vector<std::pair<size_t, size_t>> localMatches;
+            size_t slEnd = sl.start + sl.len;
+            for (const auto& [mS, mE] : allMatches) {
+                if (mE <= sl.start) continue;
+                if (mS >= slEnd) break;
+                size_t ls = (mS > sl.start) ? (mS - sl.start) : 0;
+                size_t le = std::min(mE, slEnd) - sl.start;
+                if (le > ls) localMatches.emplace_back(ls, le);
+            }
+            if (localMatches.empty()) {
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, normalColor);
+                DrawTextW(hdc, lineStr.c_str(), -1, &lineRc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            } else {
+                DrawSingleLineHighlightedSpanW(hdc, lineStr, searchableLen, localMatches, rc.left, cy, textH, lineRc, normalColor, dpi, isSelectedRow);
+            }
+        }
+        cy += lineH;
+    }
+}
+
+void DrawHighlightedWrappedTextW(
+    HDC hdc,
+    const std::wstring& text,
+    const std::wstring& keyword,
+    const RECT& rc,
+    COLORREF normalColor,
+    UINT dpi,
+    bool isSelectedRow,
+    int maxLines) {
+    std::vector<std::wstring> one;
+    if (!keyword.empty()) one.push_back(keyword);
+    DrawHighlightedWrappedTextMultiW(hdc, text, one, rc, normalColor, dpi, isSelectedRow, maxLines);
+}
+
 void DrawProcessCellWithIconAA(
     HDC hdc,
     const RECT& cellRc,
@@ -713,7 +1179,9 @@ void DrawProcessCellWithIconAA(
     UINT dpi,
     bool isTreeParent,
     bool expanded,
-    bool hasChildren) {
+    bool hasChildren,
+    const std::vector<std::wstring>& highlightKeywords,
+    bool isSelectedRow) {
     if (cellRc.right <= cellRc.left || cellRc.bottom <= cellRc.top) return;
     const auto& th = ThemeManager::Colors();
     float sf = static_cast<float>(dpi) / 96.0f;
@@ -759,11 +1227,26 @@ void DrawProcessCellWithIconAA(
     RECT txtRc{ textLeft, cellRc.top, cellRc.right - MulDiv(8, static_cast<int>(dpi), 96), cellRc.bottom };
     if (txtRc.right > txtRc.left) {
         HGDIOBJ of = SelectObject(hdc, font);
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, th.textPrimary);
-        DrawTextW(hdc, text.c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawHighlightedTextMultiW(hdc, text, highlightKeywords, txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.textPrimary, dpi, isSelectedRow);
         SelectObject(hdc, of);
     }
+}
+
+void DrawProcessCellWithIconAA(
+    HDC hdc,
+    const RECT& cellRc,
+    HICON hIcon,
+    const std::wstring& text,
+    HFONT font,
+    UINT dpi,
+    bool isTreeParent,
+    bool expanded,
+    bool hasChildren,
+    const std::wstring& highlightKeyword,
+    bool isSelectedRow) {
+    std::vector<std::wstring> one;
+    if (!highlightKeyword.empty()) one.push_back(highlightKeyword);
+    DrawProcessCellWithIconAA(hdc, cellRc, hIcon, text, font, dpi, isTreeParent, expanded, hasChildren, one, isSelectedRow);
 }
 
 void DrawTreeChildGuideAA(HDC hdc, const RECT& cellRc, bool isLastChild, UINT dpi) {
@@ -873,7 +1356,7 @@ LRESULT CALLBACK ModernHeaderSubclassProc(
         LRESULT r = DefSubclassProc(hwnd, msg, wParam, lParam);
         auto* hdl = reinterpret_cast<HDLAYOUT*>(lParam);
         if (hdl && hdl->pwpos && hdl->prc) {
-            int hdrH = MulDiv(36, static_cast<int>(ctx->dpi), 96);
+            int hdrH = MulDiv(40, static_cast<int>(ctx->dpi), 96);
             hdl->pwpos->cy = hdrH;
             hdl->prc->top = hdrH;
         }
@@ -1035,7 +1518,7 @@ void DrawModernButtonGdiPlus(
         border = fill;
         fg     = RGB(255, 255, 255);
     } else if (kind == ModernButtonKind::Danger) {
-        fill   = disabled ? th.bgMuted : (pressed ? th.dangerHover : (hovered ? th.dangerSoft : th.bgSurface));
+        fill   = disabled ? th.bgMuted : (pressed ? th.bgPressed : (hovered ? th.bgHover : th.bgSurface));
         border = disabled ? th.borderSubtle : th.dangerBorder;
         fg     = disabled ? th.textMuted : th.dangerFg;
     } else if (kind == ModernButtonKind::Ghost) {

@@ -220,19 +220,19 @@ struct UiResources {
                 CLEARTYPE_NATURAL_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
         };
 
-        // Windows 11 现代字阶体系：Segoe UI Variable 主字体（自动链接至 Microsoft YaHei UI），自然亚像素渲染，克制字重层级
-        fontRegular  = mkFontHalfPt(20, FW_NORMAL,   uiTextFace); // 10.0pt 正文与表格数据
-        fontMedium   = mkFontHalfPt(20, FW_SEMIBOLD, uiTextFace); // 10.0pt 选中项与主实体的半粗强调
-        fontSection  = mkFontHalfPt(21, FW_SEMIBOLD, uiTextFace); // 10.5pt 卡片区块标题
-        fontTitle    = mkFontHalfPt(31, FW_SEMIBOLD, uiDispFace); // 15.5pt 页面主标题
-        fontKpi      = mkFontHalfPt(36, FW_SEMIBOLD, uiDispFace); // 18.0pt 主指标数值
-        fontKpiSm    = mkFontHalfPt(28, FW_SEMIBOLD, uiDispFace); // 14.0pt KPI 卡片主读数
-        fontKpiPct   = mkFontHalfPt(19, FW_SEMIBOLD, uiTextFace); // 9.5pt  占比读数
-        fontSmall     = mkFontHalfPt(18, FW_NORMAL,   uiTextFace); // 9.0pt  次级标签与坐标轴
-        fontSmallBold = mkFontHalfPt(18, FW_SEMIBOLD, uiTextFace); // 9.0pt  分段控件选中态（与常规态等字号不跳动）
-        fontHeader    = mkFontHalfPt(18, FW_NORMAL,   uiTextFace); // 9.0pt  表头（采用清爽常规字重，避免粗黑块感）
-        fontBadge    = mkFontHalfPt(16, FW_SEMIBOLD, uiTextFace); // 8.0pt  紧凑类型徽标
-        fontMono     = mkFontHalfPt(19, FW_NORMAL,   monoFace);   // 9.5pt  等宽代码与规则预览
+        // Windows 11 现代字阶体系：适度放大全局字阶并保持清晰层级（自动链接至 Microsoft YaHei UI）
+        fontRegular  = mkFontHalfPt(23, FW_NORMAL,   uiTextFace); // 11.5pt 正文与表格数据
+        fontMedium   = mkFontHalfPt(23, FW_SEMIBOLD, uiTextFace); // 11.5pt 选中项与主实体的半粗强调
+        fontSection  = mkFontHalfPt(25, FW_SEMIBOLD, uiTextFace); // 12.5pt 卡片区块标题
+        fontTitle    = mkFontHalfPt(35, FW_SEMIBOLD, uiDispFace); // 17.5pt 页面主标题
+        fontKpi      = mkFontHalfPt(40, FW_SEMIBOLD, uiDispFace); // 20.0pt 主指标数值
+        fontKpiSm    = mkFontHalfPt(32, FW_SEMIBOLD, uiDispFace); // 16.0pt KPI 卡片主读数
+        fontKpiPct   = mkFontHalfPt(22, FW_SEMIBOLD, uiTextFace); // 11.0pt 占比读数
+        fontSmall     = mkFontHalfPt(21, FW_NORMAL,   uiTextFace); // 10.5pt 次级标签与坐标轴
+        fontSmallBold = mkFontHalfPt(21, FW_SEMIBOLD, uiTextFace); // 10.5pt 分段控件选中态（与常规态等字号不跳动）
+        fontHeader    = mkFontHalfPt(21, FW_NORMAL,   uiTextFace); // 10.5pt 表头（清爽常规字重）
+        fontBadge    = mkFontHalfPt(19, FW_SEMIBOLD, uiTextFace); // 9.5pt  紧凑类型徽标
+        fontMono     = mkFontHalfPt(21, FW_NORMAL,   monoFace);   // 10.5pt 等宽代码与时间戳
 
         RefreshBrushes(canvas, surface, surfaceAlt, muted);
     }

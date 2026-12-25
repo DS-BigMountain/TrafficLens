@@ -37,6 +37,7 @@ class ProxyApiProbe {
 public:
     using SnapshotCallback = std::function<void(ProbeSnapshot)>;
     using EventBatchCallback = std::function<void(std::vector<TrafficDelta>, std::vector<ConnectionEventRow>)>;
+    using RawLogCallback = std::function<void(ProxyLogEntry)>;
     // 进程透明代理归属还原回调：给定协议类型与 TrafficLens 本地出站端口，还原原始业务进程名与路径
     using SourcePortAttributionResolver = std::function<bool(bool isUdp, uint16_t srcPort, std::string& outProcess, std::string& outProcessPath)>;
     using RuntimeInfoCallback = std::function<void(const ProxyRuntimeInfo&)>;
@@ -53,6 +54,7 @@ public:
     void SetRuntimeInfoCallback(RuntimeInfoCallback cb);
     void SetClashCoreInfoCallback(ClashCoreInfoCallback cb);
     void SetEventBatchCallback(EventBatchCallback cb);
+    void SetRawLogCallback(RawLogCallback cb);
 
     static bool ParseProxyLogPayload(std::string_view logLevel, std::string_view payload, ParsedProxyLogEvent& out);
 
@@ -109,6 +111,7 @@ private:
     RuntimeInfoCallback runtimeInfoCallback_;
     ClashCoreInfoCallback clashCoreInfoCallback_;
     EventBatchCallback eventBatchCallback_;
+    RawLogCallback rawLogCallback_;
 
     struct ConnSigKey {
         std::string protocol;
@@ -176,7 +179,7 @@ private:
     bool RunNamedPipeWebSocket(const std::string& pipeName, const std::string& endpointLabel, const AppConfig& cfg);
     bool RunTcpWebSocket(const AppConfig& cfg, const std::string& endpointLabel);
 
-    // 代理内核全量日志事件流（/logs?level=info，支持 WS 与 HTTP Chunked 回退）
+    // 代理内核全量日志事件流（/logs?level=debug，支持 WS 与 HTTP Chunked 回退）
     bool RunNamedPipeLogsStream(const std::string& pipeName, const AppConfig& cfg);
     bool RunTcpLogsStream(const AppConfig& cfg);
     void HandleProxyLogJsonMessage(
@@ -185,7 +188,9 @@ private:
         std::vector<ConnectionEventRow>& outEvents,
         std::chrono::steady_clock::time_point& rateWinStart,
         uint32_t& framesInWin,
-        uint32_t& detailsInWin);
+        uint32_t& detailsInWin,
+        uint32_t& debugInWin);
+    void EmitRawLog(ProxyLogEntry entry);
     void DrainExpiredPendingInfoLogs(
         std::vector<TrafficDelta>& outDeltas,
         std::vector<ConnectionEventRow>& outEvents,

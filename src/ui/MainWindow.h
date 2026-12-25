@@ -43,6 +43,7 @@ public:
     bool CreateAndShow();
     void BringToFront(int jumpNav = -1);
     void ForceClose();
+    void SaveWindowGeometry(bool includeColumns = true);
     bool HandleAcceleratorMessage(const MSG& msg);
     HWND Hwnd() const { return hwnd_; }
 
@@ -53,6 +54,7 @@ private:
     static constexpr UINT_PTR kTimerLiveId = 1001;
     static constexpr UINT_PTR kTimerDbId = 1002;
     static constexpr UINT_PTR kTimerToastId = 1003;
+    static constexpr UINT_PTR kTimerSaveGeomId = 1004;
 
     HINSTANCE hInst_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -73,6 +75,9 @@ private:
     bool mouseTracked_ = false;
     bool proxyGroupsLoaded_ = false;
     bool inSizeMove_ = false;
+    bool windowReady_ = false;
+    bool hasLastNormalRect_ = false;
+    RECT lastNormalRect_{};
     bool pendingLiveTick_ = false;
     bool pendingDbRefresh_ = false;
     bool viewLayoutDirty_[6] = { true, true, true, true, true, true };
@@ -142,7 +147,7 @@ private:
     void LayoutActiveViewOnly();
     void SwitchNav(int nav);
     void SetGlobalScope(const std::string& scope);
-    void RequestActiveViewDbRefresh();
+    void RequestActiveViewDbRefresh(bool isPeriodicPoll = false);
     void RefreshLiveTick();
     void RefreshAppearance(bool langChanged, bool themeChanged);
     void FetchProxyGroupsAsync();
@@ -161,7 +166,8 @@ private:
     void ShowRowContextMenu(const RowActionTarget& target, POINT screenPt);
     void RestartElevated();
 
-    void SaveWindowGeometry();
+    void CaptureNormalRect();
+    void ScheduleGeometrySave();
     void ApplySavedColumnWidths(const std::string& tableId, HWND lv);
     void SaveColumnWidths(const std::string& tableId, HWND lv);
 

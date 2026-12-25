@@ -142,14 +142,14 @@ void LiveConnectionsView::Layout(const RECT& rc) {
     int pad = res.S(14);
 
     // 1. 顶部实时带宽监控带（左侧实时 ↓/↑ 读数、外接/热点提示与暂停按钮，右侧 60s 实时波形图）
-    int heroH = res.S(122);
+    int heroH = res.S(138);
     rcHeroCard_ = { rc.left, rc.top, rc.right, rc.top + heroH };
-    int leftPaneW = std::clamp<int>(W * 35 / 100, res.S(300), res.S(390));
-    rcPauseBtn_ = { rcHeroCard_.left + pad, rcHeroCard_.bottom - res.S(12) - res.S(30), rcHeroCard_.left + pad + res.S(92), rcHeroCard_.bottom - res.S(12) };
-    rcRemoteHint_ = { rcHeroCard_.left + pad, rcHeroCard_.top + res.S(60), rcHeroCard_.left + leftPaneW - res.S(10), rcHeroCard_.top + res.S(78) };
+    int leftPaneW = std::clamp<int>(W * 36 / 100, res.S(320), res.S(420));
+    rcPauseBtn_ = { rcHeroCard_.left + pad, rcHeroCard_.bottom - res.S(12) - res.S(34), rcHeroCard_.left + pad + res.S(102), rcHeroCard_.bottom - res.S(12) };
+    rcRemoteHint_ = { rcHeroCard_.left + pad, rcHeroCard_.top + res.S(68), rcHeroCard_.left + leftPaneW - res.S(10), rcHeroCard_.top + res.S(88) };
     rcSparkPlot_ = {
         rcHeroCard_.left + leftPaneW + res.S(14),
-        rcHeroCard_.top + res.S(28),
+        rcHeroCard_.top + res.S(34),
         rcHeroCard_.right - pad,
         rcHeroCard_.bottom - res.S(10)
     };
@@ -157,7 +157,7 @@ void LiveConnectionsView::Layout(const RECT& rc) {
     // 2. 下半区连接表卡片
     rcTableCard_ = { rc.left, rcHeroCard_.bottom + gap, rc.right, rc.bottom };
     int topY = rcTableCard_.top + res.S(12);
-    int ctlH = res.S(34);
+    int ctlH = res.S(38);
 
     int dockLeft = rcTableCard_.left + pad;
     int dockPad = res.S(3);
@@ -174,15 +174,22 @@ void LiveConnectionsView::Layout(const RECT& rc) {
         x += bw + segGap;
     }
     rcFilterDock_ = { dockLeft, topY, x + dockPad - segGap, topY + ctlH };
+    int wantSearchW = res.S(320);
     if (hdc) {
+        SelectObject(hdc, res.fontRegular);
+        std::wstring cueTxt = Localization::TW("Live.Search");
+        SIZE csz{};
+        if (GetTextExtentPoint32W(hdc, cueTxt.c_str(), static_cast<int>(cueTxt.size()), &csz)) {
+            wantSearchW = std::max<int>(res.S(300), static_cast<int>(csz.cx) + res.S(58));
+        }
         if (oldF) SelectObject(hdc, oldF);
         ReleaseDC(host_.hwnd, hdc);
     }
 
     int searchAvail = static_cast<int>(rcTableCard_.right - pad - (rcFilterDock_.right + res.S(12)));
     int listTop = topY + ctlH + res.S(12);
-    if (searchAvail >= res.S(180)) {
-        int searchW = std::min<int>(searchAvail, res.S(360));
+    if (searchAvail >= wantSearchW) {
+        int searchW = std::min<int>(searchAvail, std::max<int>(wantSearchW, res.S(380)));
         rcSearchBox_ = { rcTableCard_.right - pad - searchW, topY, rcTableCard_.right - pad, topY + ctlH };
     } else {
         int sY = topY + ctlH + res.S(10);
@@ -193,7 +200,7 @@ void LiveConnectionsView::Layout(const RECT& rc) {
     rcSearchClear_ = { rcSearchBox_.right - res.S(6) - clearSz, rcSearchBox_.top + (ctlH - clearSz) / 2, rcSearchBox_.right - res.S(6), rcSearchBox_.top + (ctlH + clearSz) / 2 };
 
     if (editSearch_) {
-        int editH = res.S(20);
+        int editH = res.S(24);
         int editRight = host_.state->liveSearch.empty() ? (rcSearchBox_.right - res.S(10)) : (rcSearchClear_.left - res.S(4));
         VirtualListView::SetChildRect(editSearch_,
             rcSearchBox_.left + res.S(28),
@@ -210,17 +217,17 @@ void LiveConnectionsView::Layout(const RECT& rc) {
             lvW,
             std::max<int>(10, static_cast<int>(rcTableCard_.bottom - listTop - res.S(2))));
         VirtualListView::FitColumnsToWidth(lv_, {
-            { 0.00, res.S(60),  res.S(64) },  // Type pill
-            { 0.12, res.S(112), res.S(188) }, // Process
-            { 0.15, res.S(126), res.S(230) }, // Source Client / Inbound
-            { 0.22, res.S(155), 0 },          // Target host:port
-            { 0.00, res.S(46),  res.S(52) },  // Protocol
-            { 0.13, res.S(96),  0 },          // Rule
-            { 0.13, res.S(104), 0 },          // Policy Chain
-            { 0.04, res.S(76),  res.S(96) },  // Duration (never squeezed / wrapped)
-            { 0.07, res.S(80),  res.S(112) }, // Down Rate
-            { 0.07, res.S(78),  res.S(110) }, // Up Rate
-            { 0.07, res.S(76),  res.S(108) }  // Total
+            { 0.00, res.S(72),  res.S(78) },  // Type pill
+            { 0.11, res.S(102), res.S(186) }, // Process
+            { 0.12, res.S(106), res.S(210) }, // Source Client / Inbound
+            { 0.20, res.S(134), 0 },          // Target host:port
+            { 0.00, res.S(46),  res.S(54) },  // Protocol
+            { 0.13, res.S(86),  0 },          // Rule
+            { 0.13, res.S(94),  0 },          // Policy Chain
+            { 0.05, res.S(64),  res.S(96) },  // Duration
+            { 0.09, res.S(94),  res.S(124) }, // Down Rate
+            { 0.08, res.S(82),  res.S(118) }, // Up Rate
+            { 0.08, res.S(78),  res.S(114) }  // Total
         }, lvW, res.dpi);
     }
 }
@@ -401,15 +408,15 @@ void LiveConnectionsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         static_cast<float>(splitX), static_cast<float>(rcHeroCard_.bottom - res.S(14)));
 
     HGDIOBJ oldF = SelectObject(hdc, res.fontKpiSm);
-    SetTextColor(hdc, totalDownBps_ > 0 ? pal.seriesProxy : pal.textPrimary);
+    SetTextColor(hdc, pal.textPrimary);
     std::wstring dnTxt = L"↓ " + FormatRateW(totalDownBps_);
-    RECT drc = { rcHeroCard_.left + pad, rcHeroCard_.top + res.S(12), splitX - res.S(8), rcHeroCard_.top + res.S(42) };
+    RECT drc = { rcHeroCard_.left + pad, rcHeroCard_.top + res.S(10), splitX - res.S(8), rcHeroCard_.top + res.S(44) };
     DrawTextW(hdc, dnTxt.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    SelectObject(hdc, res.fontMedium);
-    SetTextColor(hdc, totalUpBps_ > 0 ? pal.seriesDirect : pal.textSecondary);
+    SelectObject(hdc, res.fontRegular);
+    SetTextColor(hdc, pal.textSecondary);
     std::wstring upTxt = L"↑ " + FormatRateW(totalUpBps_);
-    RECT urc = { rcHeroCard_.left + pad, rcHeroCard_.top + res.S(38), splitX - res.S(8), rcHeroCard_.top + res.S(58) };
+    RECT urc = { rcHeroCard_.left + pad, rcHeroCard_.top + res.S(44), splitX - res.S(8), rcHeroCard_.top + res.S(66) };
     DrawTextW(hdc, upTxt.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     // 外接局域网 / 热点设备活跃摘要（可点击一键筛选）
@@ -493,6 +500,7 @@ bool LiveConnectionsView::HandleCommand(WORD id, WORD code, HWND) {
             }
             ApplyFilterAndSort();
             SyncListView();
+            if (lv_) InvalidateRect(lv_, nullptr, FALSE);
             InvalidateRect(host_.hwnd, &rcHeroCard_, FALSE);
         }
         return true;
@@ -611,6 +619,8 @@ LRESULT LiveConnectionsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
             RECT cellRc{};
             VirtualListView::GetSubItemRectFixed(lv_, idx, cd->iSubItem, cellRc);
 
+            std::wstring hlKw = Utf8ToWide(host_.state->liveSearch);
+
             if (cd->iSubItem == 0) {
                 VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                 DrawTrafficPillAA(cd->nmcd.hdc, cellRc, c.trafficType, host_.res->fontBadge, host_.res->dpi);
@@ -620,15 +630,16 @@ LRESULT LiveConnectionsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
             if (cd->iSubItem == 1) {
                 VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                 HICON ico = host_.iconService->LookupOrQueue(c.process);
-                DrawProcessCellWithIconAA(cd->nmcd.hdc, cellRc, ico, Utf8ToWide(c.process), host_.res->fontMedium, host_.res->dpi, false, false, false);
+                DrawProcessCellWithIconAA(cd->nmcd.hdc, cellRc, ico, Utf8ToWide(c.process), host_.res->fontMedium, host_.res->dpi, false, false, false, hlKw, selected);
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
-            // 显式单行自绘来源/接入列、协议列与时长列，彻底杜绝窄列换行挤压
-            if (cd->iSubItem == 2 || cd->iSubItem == 4 || cd->iSubItem == 7) {
+            // 显式单行自绘来源/接入列、协议列与时长列，彻底杜绝窄列换行挤压；搜索激活时同步高亮目标/规则/策略链列
+            if (cd->iSubItem == 2 || cd->iSubItem == 4 || cd->iSubItem == 7 ||
+                (!hlKw.empty() && (cd->iSubItem == 3 || cd->iSubItem == 5 || cd->iSubItem == 6))) {
                 VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                 std::wstring txt;
-                COLORREF fg = pal.textSecondary;
+                COLORREF fg = pal.textBody;
                 UINT align = DT_LEFT;
                 HFONT useFont = host_.res->fontRegular;
                 if (cd->iSubItem == 2) {
@@ -643,10 +654,16 @@ LRESULT LiveConnectionsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                         fg = pal.textSecondary;
                     }
                     align = DT_LEFT;
+                } else if (cd->iSubItem == 3) {
+                    txt = Utf8ToWide(FormatTargetEndpoint(c));
                 } else if (cd->iSubItem == 4) {
                     txt = Utf8ToWide(c.protocol);
                     fg = pal.textSecondary;
                     align = DT_CENTER;
+                } else if (cd->iSubItem == 5) {
+                    txt = Utf8ToWide(c.rule.empty() ? "-" : c.rule);
+                } else if (cd->iSubItem == 6) {
+                    txt = Utf8ToWide(c.chainSummary.empty() ? c.outbound : c.chainSummary);
                 } else {
                     if (c.startedEpochSec > 0) {
                         int64_t age = std::max<int64_t>(0, nowEpochSec_ - c.startedEpochSec);
@@ -658,19 +675,34 @@ LRESULT LiveConnectionsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                     align = DT_RIGHT;
                 }
                 HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, useFont);
+                RECT tr = cellRc;
+                tr.left += host_.res->S(6);
+                tr.right -= host_.res->S(6);
+                const std::wstring& useKw = (cd->iSubItem == 7) ? std::wstring{} : hlKw;
+                DrawHighlightedTextW(cd->nmcd.hdc, txt, useKw, tr, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, fg, host_.res->dpi, selected);
+                SelectObject(cd->nmcd.hdc, oldF);
+                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                return CDRF_SKIPDEFAULT;
+            }
+            if (cd->iSubItem == 8 || cd->iSubItem == 9) {
+                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
+                bool isDown = (cd->iSubItem == 8);
+                int64_t rate = isDown ? c.downloadRateBps : c.uploadRateBps;
+                std::wstring txt = rate > 0 ? FormatRateW(rate) : L"-";
+                HFONT useFont = (isDown && rate > 0) ? host_.res->fontMedium : host_.res->fontRegular;
+                COLORREF fg = (rate <= 0) ? pal.textMuted : (isDown ? pal.textPrimary : pal.textSecondary);
+                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, useFont);
                 SetBkMode(cd->nmcd.hdc, TRANSPARENT);
                 SetTextColor(cd->nmcd.hdc, fg);
                 RECT tr = cellRc;
                 tr.left += host_.res->S(6);
                 tr.right -= host_.res->S(6);
-                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 SelectObject(cd->nmcd.hdc, oldF);
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
             COLORREF fg = pal.textBody;
-            if (cd->iSubItem == 8) fg = c.downloadRateBps > 0 ? pal.seriesProxy : pal.textMuted;
-            else if (cd->iSubItem == 9) fg = c.uploadRateBps > 0 ? pal.seriesDirect : pal.textMuted;
             VirtualListView::ApplySubItemColors(cd, bg, fg);
             return CDRF_NEWFONT;
         }

@@ -219,7 +219,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             PostQuitMessage(0);
         },
         [&]() { ensureAndShowMainWindow(5); },
-        [&]() { coordinator.EmergencyFlushOnShutdown(); },
+        [&]() {
+            if (mainWin) mainWin->SaveWindowGeometry(true);
+            coordinator.EmergencyFlushOnShutdown();
+        },
         [&](bool resuming) { coordinator.OnPowerEvent(resuming); },
         [&]() {
             if (pendingMainWinRelease) {

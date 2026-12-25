@@ -98,9 +98,9 @@ void SparklineChart::Draw(
         g.DrawCurve(&linePen, pts.data(), static_cast<INT>(pts.size()), 0.25f);
     };
 
-    // 现代克制双色曲线：下载钴蓝实线 + 柔和梯度面积，上传青绿细线
-    drawSeries(upVals,   th.seriesDirect, th.isDark ? 16 : 12, 1.35f * sf, false);
-    drawSeries(downVals, th.seriesProxy,  th.isDark ? 52 : 34, 1.80f * sf, false);
+    // 无彩色干扰的明度层级曲线：下载采用加粗深色实线，上传采用细体中性灰线（蓝绿色专留给代理/直连语义）
+    drawSeries(upVals,   th.textSecondary, th.isDark ? 14 : 10, 1.25f * sf, false);
+    drawSeries(downVals, th.textPrimary,   th.isDark ? 36 : 22, 1.90f * sf, false);
 
     // 右上角峰值标尺文本
     std::wstring peakTxt = FormatRateW(static_cast<int64_t>(peak));
@@ -121,8 +121,8 @@ void SparklineChart::Draw(
         float dnY = botY - static_cast<float>(std::clamp(dnVal / scaleMax, 0.0, 1.0)) * usableH;
         float upY = botY - static_cast<float>(std::clamp(upVal / scaleMax, 0.0, 1.0)) * usableH;
         float dotR = 3.0f * sf;
-        Gdiplus::SolidBrush dnDot(ToGpColor(th.seriesProxy));
-        Gdiplus::SolidBrush upDot(ToGpColor(th.seriesDirect));
+        Gdiplus::SolidBrush dnDot(ToGpColor(th.textPrimary));
+        Gdiplus::SolidBrush upDot(ToGpColor(th.textSecondary));
         g.FillEllipse(&upDot, hx - dotR, upY - dotR, dotR * 2.0f, dotR * 2.0f);
         g.FillEllipse(&dnDot, hx - dotR, dnY - dotR, dotR * 2.0f, dotR * 2.0f);
 

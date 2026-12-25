@@ -947,36 +947,36 @@ void ProcessProxyView::Layout(const RECT& rc) {
 
     BannerKind bk = DetermineBannerKind();
     bool hasBanner = (bk != BannerKind::None);
-    int bannerH = hasBanner ? (res.S(36) + res.S(8)) : 0;
-    int advH = advancedExpanded_ ? (res.S(84) + res.S(8)) : 0;
-    int engineH = res.S(232) + bannerH + advH;
-    int maxEngineH = std::max(res.S(200), H - res.S(180));
+    int bannerH = hasBanner ? (res.S(40) + res.S(8)) : 0;
+    int advH = advancedExpanded_ ? (res.S(96) + res.S(8)) : 0;
+    int engineH = res.S(254) + bannerH + advH;
+    int maxEngineH = std::max(res.S(220), H - res.S(180));
     engineH = std::min(engineH, maxEngineH);
     rcEngineCard_ = { rc.left, rc.top, rc.right, rc.top + engineH };
 
     // 底部主从双栏卡片：左栏「策略分组」 + 右栏「当前策略下的进程与目录」
     int bottomTop = rcEngineCard_.bottom + gap;
-    int leftW = std::clamp(W * 28 / 100, res.S(276), res.S(346));
+    int leftW = std::clamp(W * 28 / 100, res.S(292), res.S(366));
     rcGroupsCard_ = { rc.left, bottomTop, rc.left + leftW, rc.bottom };
     rcRulesCard_  = { rcGroupsCard_.right + gap, bottomTop, rc.right, rc.bottom };
 
     // 引擎总开关（右上角）
-    int tglW = res.S(42), tglH = res.S(22);
-    rcMasterToggle_ = { rcEngineCard_.right - pad - tglW, rcEngineCard_.top + res.S(16), rcEngineCard_.right - pad, rcEngineCard_.top + res.S(16) + tglH };
+    int tglW = res.S(44), tglH = res.S(24);
+    rcMasterToggle_ = { rcEngineCard_.right - pad - tglW, rcEngineCard_.top + res.S(18), rcEngineCard_.right - pad, rcEngineCard_.top + res.S(18) + tglH };
 
-    int cy = rcEngineCard_.top + res.S(56);
+    int cy = rcEngineCard_.top + res.S(62);
     if (hasBanner) {
-        rcBanner_ = { rcEngineCard_.left + pad, cy, rcEngineCard_.right - pad, cy + res.S(36) };
-        int bh = res.S(26);
-        int by = rcBanner_.top + (res.S(36) - bh) / 2;
+        rcBanner_ = { rcEngineCard_.left + pad, cy, rcEngineCard_.right - pad, cy + res.S(40) };
+        int bh = res.S(30);
+        int by = rcBanner_.top + (res.S(40) - bh) / 2;
         if (btnElevate_) {
-            int bw = res.S(104);
+            int bw = res.S(142);
             VirtualListView::SetChildRect(btnElevate_, rcBanner_.right - res.S(8) - bw, by, bw, bh);
             ShowWindow(btnElevate_, (visible_ && bk == BannerKind::NoAdmin) ? SW_SHOW : SW_HIDE);
         }
-        int refW = res.S(84);
-        int dlW = res.S(92);
-        int startW = res.S(104);
+        int refW = res.S(96);
+        int dlW = res.S(116);
+        int startW = res.S(124);
         if (btnRefreshDrv_) {
             VirtualListView::SetChildRect(btnRefreshDrv_, rcBanner_.right - res.S(8) - refW, by, refW, bh);
             ShowWindow(btnRefreshDrv_, (visible_ && (bk == BannerKind::DriverMissing || bk == BannerKind::DriverStopped)) ? SW_SHOW : SW_HIDE);
@@ -1016,8 +1016,8 @@ void ProcessProxyView::Layout(const RECT& rc) {
         return measureWith(res.fontSmallBold ? res.fontSmallBold : res.fontSmall, txt, minW);
     };
 
-    bool compact = (availW < res.S(780));
-    int rowH = res.S(30);
+    bool compact = (availW < res.S(820));
+    int rowH = res.S(36);
     int x = rcEngineCard_.left + pad;
     int modeW0 = measureBoldW(Localization::TW("Redirect.ModeAuto"), res.S(112)) + res.S(compact ? 18 : 26);
     int modeW1 = measureBoldW(Localization::TW("Redirect.ModeManual"), res.S(78)) + res.S(compact ? 18 : 26);
@@ -1043,7 +1043,7 @@ void ProcessProxyView::Layout(const RECT& rc) {
     rcHostBox_ = { x, cy, x + hostW, cy + rowH };
     rcPortBox_ = { rcHostBox_.right + res.S(6), cy, rcHostBox_.right + res.S(6) + portW, cy + rowH };
 
-    int topEditH = res.S(20);
+    int topEditH = res.S(24);
     int topEditOff = (rowH - topEditH) / 2;
     if (editHost_) {
         VirtualListView::SetChildRect(editHost_, rcHostBox_.left + res.S(10), rcHostBox_.top + topEditOff, std::max(20, hostW - res.S(20)), topEditH);
@@ -1054,7 +1054,7 @@ void ProcessProxyView::Layout(const RECT& rc) {
     cy += rowH + res.S(8);
 
     // 保护与策略行：[局域网直通 toggle] [本地 SNI / Host 嗅探 toggle] [Fail-Closed | Fail-Open] [诊断摘要]
-    int row2H = res.S(30);
+    int row2H = res.S(34);
     int smTglW = res.S(38), smTglH = res.S(20);
     int r2x = rcEngineCard_.left + pad;
 
@@ -1086,11 +1086,11 @@ void ProcessProxyView::Layout(const RECT& rc) {
 
     // 可折叠高级网关与网络选项区（SOCKS5 认证、DNS 重写上游、自定义直连绕过 CIDR）
     if (advancedExpanded_) {
-        int advPanelH = res.S(84);
+        int advPanelH = res.S(96);
         rcAdvancedPanel_ = { rcEngineCard_.left + pad, cy, rcEngineCard_.right - pad, cy + advPanelH };
         int apPadX = res.S(12);
-        int aRowH = res.S(30);
-        int ay1 = rcAdvancedPanel_.top + res.S(9);
+        int aRowH = res.S(36);
+        int ay1 = rcAdvancedPanel_.top + res.S(10);
         int ay2 = ay1 + aRowH + res.S(6);
         int ax = rcAdvancedPanel_.left + apPadX;
         int ar = rcAdvancedPanel_.right - apPadX;
@@ -1122,7 +1122,7 @@ void ProcessProxyView::Layout(const RECT& rc) {
         rcDnsUpstreamTip_ = { rcSocksPassBox_.right + res.S(12), ay1, rcDnsUpstreamBox_.right, ay1 + aRowH };
         rcCustomCidrsTip_ = { ax, ay2, ar, ay2 + aRowH };
 
-        int eH = res.S(20);
+        int eH = res.S(24);
         int eOff = (aRowH - eH) / 2;
         if (editSocksUser_) {
             VirtualListView::SetChildRect(editSocksUser_, rcSocksUserBox_.left + res.S(10), ay1 + eOff, std::max(24, static_cast<int>(rcSocksUserBox_.right - rcSocksUserBox_.left) - res.S(20)), eH);
@@ -1174,7 +1174,7 @@ void ProcessProxyView::Layout(const RECT& rc) {
 
     // 左侧策略分组卡片排布（头部 + 分组列表 + 底部 Clash listeners 提示栏）
     int rHdrH = res.S(46);
-    int btnH = res.S(28);
+    int btnH = res.S(30);
     int btnY = rcGroupsCard_.top + (rHdrH - btnH) / 2;
     int gx = rcGroupsCard_.right - res.S(10);
     auto placeGrpBtn = [&](HWND b, int w) {
@@ -1182,9 +1182,9 @@ void ProcessProxyView::Layout(const RECT& rc) {
         if (b) VirtualListView::SetChildRect(b, gx, btnY, w, btnH);
         gx -= res.S(5);
     };
-    placeGrpBtn(btnExportGroup_, res.S(50));
-    placeGrpBtn(btnImportGroup_, res.S(50));
-    placeGrpBtn(btnNewGroup_, res.S(50));
+    placeGrpBtn(btnExportGroup_, res.S(64));
+    placeGrpBtn(btnImportGroup_, res.S(64));
+    placeGrpBtn(btnNewGroup_, res.S(54));
 
     int listenersBarH = res.S(28);
     rcListenersBar_ = {
@@ -1357,7 +1357,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         bool isWarn = (bk == BannerKind::DriverStopped ||
                        bk == BannerKind::TunConflict ||
                        bk == BannerKind::DegradedOrFailOpen);
-        COLORREF bBg = isError ? pal.dangerSoft : (isWarn ? pal.warnSoft : pal.bgSurfaceAlt);
+        COLORREF bBg = pal.bgSurface;
         COLORREF bBd = isError ? pal.dangerBorder : (isWarn ? pal.warnBorder : pal.borderSubtle);
         COLORREF bFg = isError ? pal.dangerFg : (isWarn ? pal.warnFg : pal.textSecondary);
         DrawRoundRectAA(g, rcBanner_, res.Sf(6.0f), ToGpColor(bBg), ToGpColor(bBd), 1.0f);
@@ -1413,13 +1413,13 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         DrawTextW(hdc, msg.c_str(), -1, &msgRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    // 3. 网关模式分段按钮 + 输入框外框 + 高级选项展开按钮
+    // 3. 网关模式分段按钮 + 输入框外框 + 高级选项展开按钮（空心描边，内部留空）
     for (int i = 0; i < 2; ++i) {
         bool active = (i == 0 ? draft_.autoDetectGateway : !draft_.autoDetectGateway);
         bool hov = (hoveredGwMode_ == i);
-        COLORREF bg = active ? acc.soft : (hov ? pal.bgHover : pal.bgSurface);
+        Gdiplus::Color bg = (!active && hov) ? ToGpColor(pal.bgHover) : Gdiplus::Color(0, 0, 0, 0);
         COLORREF bd = active ? acc.base : pal.borderStrong;
-        DrawRoundRectAA(g, rcGwModeBtns_[i], res.Sf(6.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
+        DrawRoundRectAA(g, rcGwModeBtns_[i], res.Sf(6.0f), bg, ToGpColor(bd), 1.0f);
         SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, active ? acc.base : pal.textBody);
         RECT tr{ rcGwModeBtns_[i].left + res.S(6), rcGwModeBtns_[i].top, rcGwModeBtns_[i].right - res.S(6), rcGwModeBtns_[i].bottom };
@@ -1432,8 +1432,9 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
 
     {
         bool advAct = advancedExpanded_;
+        Gdiplus::Color advBg = (!advAct && hoveredAdvanced_) ? ToGpColor(pal.bgHover) : Gdiplus::Color(0, 0, 0, 0);
         DrawRoundRectAA(g, rcAdvancedBtn_, res.Sf(6.0f),
-            ToGpColor(advAct ? acc.soft : (hoveredAdvanced_ ? pal.bgHover : pal.bgSurface)),
+            advBg,
             ToGpColor(advAct ? acc.base : pal.borderStrong), 1.0f);
         SelectObject(hdc, advAct ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, advAct ? acc.base : pal.textBody);
@@ -1462,10 +1463,10 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     for (int i = 0; i < 2; ++i) {
         bool active = (i == 0 ? draft_.failPolicy == ProcessProxyFailPolicy::FailClosed : draft_.failPolicy == ProcessProxyFailPolicy::FailOpen);
         bool hov = (hoveredFailPolicy_ == i);
-        COLORREF bg = active ? (i == 1 ? pal.warnSoft : acc.soft) : (hov ? pal.bgHover : pal.bgSurface);
+        Gdiplus::Color bg = (!active && hov) ? ToGpColor(pal.bgHover) : Gdiplus::Color(0, 0, 0, 0);
         COLORREF bd = active ? (i == 1 ? pal.warnBorder : acc.base) : pal.borderStrong;
         COLORREF fg = active ? (i == 1 ? pal.warnFg : acc.base) : pal.textBody;
-        DrawRoundRectAA(g, rcFailPolicyBtns_[i], res.Sf(6.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
+        DrawRoundRectAA(g, rcFailPolicyBtns_[i], res.Sf(6.0f), bg, ToGpColor(bd), 1.0f);
         SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, fg);
         RECT fpr{ rcFailPolicyBtns_[i].left + res.S(8), rcFailPolicyBtns_[i].top, rcFailPolicyBtns_[i].right - res.S(8), rcFailPolicyBtns_[i].bottom };
@@ -2831,7 +2832,8 @@ bool ProcessProxyView::HandleDrawItem(const DRAWITEMSTRUCT* dis) {
     const auto& pal = ThemeManager::Colors();
     auto& res = *host_.res;
     BannerKind bk = DetermineBannerKind();
-    COLORREF bannerBg = (bk == BannerKind::NoAdmin || bk == BannerKind::DriverMissing) ? pal.dangerSoft : pal.warnSoft;
+    (void)bk;
+    COLORREF bannerBg = pal.bgSurface;
 
     switch (dis->CtlID) {
         case kIdBtnNewGroup:
@@ -3233,24 +3235,23 @@ LRESULT ProcessProxyView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
             return CDRF_SKIPDEFAULT;
         }
 
-        // 动作语义徽章列（代理 / 直连排除）
+        // 动作语义徽章列（代理 / 直连排除：空心描边胶囊，充裕内边距）
         if (sub == 2) {
             VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cell, rowBg);
             bool isDirect = (r.action == ProcessProxyRuleAction::Direct);
             std::wstring lbl = Localization::TW(isDirect ? "Redirect.Action.Direct" : "Redirect.Action.Proxy");
-            COLORREF pillBg = !effectiveOn ? pal.bgMuted : (isDirect ? pal.successSoft : acc.soft);
             COLORREF pillBd = !effectiveOn ? pal.borderSubtle : (isDirect ? pal.successBorder : acc.base);
             COLORREF pillFg = !effectiveOn ? pal.textMuted : (isDirect ? pal.successFg : acc.base);
 
-            int ph = res.S(20);
-            int pw = std::min<int>(std::max<int>(res.S(46), static_cast<int>(cell.right - cell.left) - res.S(12)), res.S(76));
+            int ph = res.S(25);
+            int pw = std::min<int>(std::max<int>(res.S(58), static_cast<int>(cell.right - cell.left) - res.S(10)), res.S(92));
             int px = cell.left + ((cell.right - cell.left) - pw) / 2;
             int py = cell.top + ((cell.bottom - cell.top) - ph) / 2;
             RECT prc{ px, py, px + pw, py + ph };
             {
                 Gdiplus::Graphics g(cd->nmcd.hdc);
                 g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-                DrawRoundRectAA(g, prc, res.Sf(4.0f), ToGpColor(pillBg), ToGpColor(pillBd), 1.0f);
+                DrawRoundRectAA(g, prc, res.Sf(4.0f), Gdiplus::Color(0, 0, 0, 0), ToGpColor(pillBd), 1.0f);
             }
             SetBkMode(cd->nmcd.hdc, TRANSPARENT);
             HGDIOBJ of = SelectObject(cd->nmcd.hdc, res.fontBadge);

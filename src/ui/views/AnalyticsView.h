@@ -27,10 +27,13 @@ public:
     void InvalidateIcons();
     void SaveColumnWidths() const;
 
-    void RequestDbRefresh();
+    void RequestDbRefresh(bool isPeriodicPoll = false);
+    void RefreshLive();
     void InspectExternalDrill(const DrillFilter& drill);
     void FocusSearch();
     bool HandleEscape();
+    bool HandleReturnKey();
+    bool HandleCopyKey();
     bool HandleTimer(UINT_PTR timerId);
 
     void Paint(HDC hdc, Gdiplus::Graphics& g);
@@ -40,6 +43,8 @@ public:
     bool HandleMouseMove(POINT pt);
     void HandleMouseLeave();
     bool HandleLButtonDown(POINT pt);
+    bool HandleLButtonUp();
+    void HandleCaptureLost();
     bool HandleLButtonDblClk(POINT pt);
     bool HandleRButtonDown(POINT pt);
     bool HandleMouseWheel(POINT clientPt, int wheelDelta);
@@ -153,16 +158,65 @@ private:
     RECT rcInspScrollArea_{};
     RECT rcInspClearOutbound_{};
     RECT rcDimDock_{};
-    RECT rcDimBtns_[7]{};
+    RECT rcDimBtns_[8]{};
     RECT rcTreeBtn_{};
     RECT rcFlatBtn_{};
     RECT rcLimitBtn_{};
     RECT rcSearchBox_{};
     RECT rcSearchClear_{};
+    RECT rcSearchSubmit_{};
     RECT rcBreadcrumbBar_{};
     std::vector<FilterChip> chips_;
     RECT rcActionBar_{};
     RECT rcRowActions_[4]{}; // 0=Drill, 1=Rule, 2=Watch, 3=Folder（位于左半区底部，明确作用于左侧选中项）
+
+    struct LogWrappedLine {
+        size_t start = 0;
+        size_t end = 0;
+    };
+
+    struct LogTextPos {
+        int row = -1;
+        size_t offset = 0;
+        bool IsValid() const { return row >= 0; }
+        bool operator==(const LogTextPos& o) const { return row == o.row && offset == o.offset; }
+        bool operator!=(const LogTextPos& o) const { return !(*this == o); }
+        bool operator<(const LogTextPos& o) const { return (row != o.row) ? (row < o.row) : (offset < o.offset); }
+    };
+
+    // 统一日志模式几何与滚动缓存
+    RECT rcLogLevelDock_{};
+    RECT rcLogLevelBtns_[5]{}; // ALL, DEBUG, INFO, WARNING, ERROR
+    RECT rcLogPauseBtn_{};
+    RECT rcLogOrderBtn_{};
+    RECT rcLogRestoreBtn_{};
+    RECT rcLogClearBtn_{};
+    RECT rcLogsViewport_{};
+    RECT rcLogsScrollTrack_{};
+    RECT rcLogsScrollThumb_{};
+    int logsScrollY_ = 0;
+    int logsContentH_ = 0;
+    int logLayoutWidth_ = 0;
+    int logLineH_ = 18;
+    int logHeaderH_ = 21;
+    int logPadTop_ = 7;
+    int hoveredLogLevel_ = -1;
+    int hoveredLogBtn_ = -1; // 0=pause, 1=order, 2=restore, 3=clear
+    int hoveredLogRow_ = -1;
+    int selectedLogRow_ = -1;
+    bool draggingLogThumb_ = false;
+    int dragLogThumbOffsetY_ = 0;
+    bool draggingLogText_ = false;
+    bool logsLockedByClick_ = false;
+    bool logsHasPendingUpdates_ = false;
+    LogTextPos logSelAnchor_{};
+    LogTextPos logSelCaret_{};
+    uint64_t lastFetchedLogSeq_ = 0;
+    std::vector<ProxyLogEntry> logEntries_;
+    std::vector<std::wstring> logRowTextsW_;
+    std::vector<std::vector<LogWrappedLine>> logRowLines_;
+    std::vector<int> logRowTops_;
+    std::vector<int> logRowHeights_;
 
     // 取证检视滚动与命中热区（视口坐标系）
     int inspScrollY_ = 0;
@@ -178,6 +232,7 @@ private:
     int hoveredMode_ = -1;
     bool hoveredLimit_ = false;
     bool hoveredSearchClear_ = false;
+    bool hoveredSearchSubmit_ = false;
     int hoveredChip_ = -1;
     bool hoveredChipClose_ = false;
     int hoveredRouteTab_ = -1;
@@ -209,9 +264,34 @@ private:
     std::wstring dispBuf_;
 
     bool IsTreeActive() const;
+    bool IsLogsMode() const;
     int CurrentLimitValue() const;
     std::string CurrentDimensionKey() const;
+    std::vector<std::wstring> ActiveHighlightKeywordsW() const;
     bool HasActiveFilterBar() const;
+    void UpdateSearchCueBanner();
+    void SyncSearchBoxFromDrill();
+    void CommitSearchToFilterChip(bool forceRefresh);
+    void ClearSearchInputOnly();
+    void RequestLogsRefresh(bool preserveScroll = true, bool isLiveAutoPoll = false);
+    void RebuildLogRowLayout();
+    void ClampLogsScroll();
+    bool IsLogsAtNewestEdge() const;
+    bool IsLogsAutoUpdateHeld() const;
+    void UnlockLogsLiveAndCatchUp();
+    void ClearLogTextSelection();
+    bool HasLogTextSelection() const;
+    std::wstring GetSelectedLogTextW() const;
+    LogTextPos HitTestLogTextPos(POINT pt) const;
+    void SelectLogWordAt(POINT pt);
+    void CopyLogSelectionToClipboard();
+    int HitTestLogRow(POINT pt) const;
+    RowActionTarget BuildLogRowTarget(int idx) const;
+    void ShowLogRowContextMenu(int idx, POINT screenPt);
+    void CopyLogRowToClipboard(int idx);
+    void PaintLogsToolbar(HDC hdc, Gdiplus::Graphics& g);
+    void PaintLogsViewport(HDC hdc, Gdiplus::Graphics& g);
+    void PaintLogsActionBar(HDC hdc, Gdiplus::Graphics& g);
     void LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& outEditMoved, bool& outLvMoved, bool& outRouteMoved);
     void RelayoutAndRepaintMaster(bool forceEditRedraw = false, bool forceHeaderRedraw = false);
     void RequestDbRefreshInternal(bool includeSidePanels);

@@ -202,6 +202,10 @@ void TelemetryCoordinator::BindEngineCallbacks() {
         if (stopRequested_.load(std::memory_order_acquire)) return;
         OnEventBatch(std::move(deltas), std::move(events));
     });
+    proxyProbe_.SetRawLogCallback([this](ProxyLogEntry entry) {
+        if (stopRequested_.load(std::memory_order_acquire)) return;
+        OnProxyRawLog(std::move(entry));
+    });
     processProxy_.SetRelayFailureCallback([this](ConnectionEventRow ev) {
         if (stopRequested_.load(std::memory_order_acquire)) return;
         OnRelayFailureEvent(std::move(ev));
@@ -236,6 +240,7 @@ void TelemetryCoordinator::UnbindEngineCallbacks() {
     proxyProbe_.SetRuntimeInfoCallback({});
     proxyProbe_.SetClashCoreInfoCallback({});
     proxyProbe_.SetEventBatchCallback({});
+    proxyProbe_.SetRawLogCallback({});
     processProxy_.SetRelayFailureCallback({});
     deduplicator_.SetRedirectedPortPredicate({});
     etwProbe_.SetProcessLifecycleCallbacks({}, {});
@@ -364,6 +369,39 @@ void TelemetryCoordinator::UpdateConfig(const AppConfig& rawUpdated) {
         ? AppConfig::DefaultDualExcludeProcesses() : updated.dualExcludeProcesses);
 }
 
+void TelemetryCoordinator::UpdateUiGeometry(
+    const std::optional<WindowPlacementConfig>& placement,
+    const std::unordered_map<std::string, std::vector<int>>& columnWidths) {
+    AppConfig toSave;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(configMutex_);
+        if (placement.has_value() && placement->valid && config_.rememberWindowPlacement) {
+            const auto& cur = config_.windowPlacement;
+            const auto& next = *placement;
+            if (cur.valid != next.valid || cur.x != next.x || cur.y != next.y
+                || cur.width != next.width || cur.height != next.height
+                || cur.maximized != next.maximized) {
+                config_.windowPlacement = next;
+                changed = true;
+            }
+        }
+        for (const auto& [tableId, widths] : columnWidths) {
+            auto it = config_.columnWidths.find(tableId);
+            if (it == config_.columnWidths.end() || it->second != widths) {
+                config_.columnWidths[tableId] = widths;
+                changed = true;
+            }
+        }
+        if (changed) {
+            toSave = config_;
+        }
+    }
+    if (changed) {
+        configStore_.Save(toSave);
+    }
+}
+
 void TelemetryCoordinator::ReconnectProbes() {
     Logger::Info("TelemetryCoordinator", "Manual probe reconnect requested.");
     ApplyProbeMode(true, true);
@@ -416,6 +454,9 @@ void TelemetryCoordinator::OnSnapshotAvailable(ProbeSnapshot snap) {
             cur.failCount += d.failCount;
         }
         for (auto& ev : snap.events) {
+            if (snap.source == "etw") {
+                OnProxyRawLog(ConvertEventToLogEntry(ev));
+            }
             if (pendingEvents_.size() >= 4096) pendingEvents_.pop_front();
             pendingEvents_.push_back(std::move(ev));
         }
@@ -526,11 +567,76 @@ void TelemetryCoordinator::OnRelayFailureEvent(ConnectionEventRow ev) {
     cur.failCount += 1;
 
     if (pendingEvents_.size() >= 4096) pendingEvents_.pop_front();
+    ProxyLogEntry relayLog = ConvertEventToLogEntry(ev);
     pendingEvents_.push_back(std::move(ev));
 
     if (pending_.size() >= 4000 || pendingEvents_.size() >= 512) {
         flushSleepCv_.notify_one();
     }
+    OnProxyRawLog(std::move(relayLog));
+}
+
+void TelemetryCoordinator::OnProxyRawLog(ProxyLogEntry entry) {
+    entry.seq = logSeq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    std::lock_guard<std::mutex> lock(rawLogMutex_);
+    if (liveLogs_.size() >= 8000) {
+        liveLogs_.pop_front();
+    }
+    liveLogs_.push_back(std::move(entry));
+}
+
+std::vector<ProxyLogEntry> TelemetryCoordinator::SnapshotLiveLogs() const {
+    std::lock_guard<std::mutex> lock(rawLogMutex_);
+    return std::vector<ProxyLogEntry>(liveLogs_.begin(), liveLogs_.end());
+}
+
+ProxyLogEntry TelemetryCoordinator::ConvertEventToLogEntry(const ConnectionEventRow& ev) {
+    ProxyLogEntry e;
+    e.timestampEpoch = ev.timestampEpoch;
+    e.timestampMs = 0;
+    e.source = ev.source.empty() ? "db_event" : ev.source;
+    e.eventKind = ev.eventKind;
+    e.trafficType = ev.trafficType;
+    e.protocol = ev.protocol.empty() ? "TCP" : ev.protocol;
+    e.sourceIp = ev.sourceIp.empty() ? "127.0.0.1" : ev.sourceIp;
+    e.process = ev.process.empty() ? "<system/unknown>" : ev.process;
+    e.host = ev.host;
+    e.destIp = ev.destIp;
+    e.destPort = ev.destPort;
+    e.rule = ev.rule;
+    e.outbound = ev.outbound;
+
+    if (ev.eventKind == "DIAL_ERROR") e.level = "WARNING";
+    else if (ev.eventKind == "RELAY_ERROR") e.level = "ERROR";
+    else e.level = "INFO";
+
+    std::string dst = ev.host.empty() ? ev.destIp : ev.host;
+    if (ev.destPort > 0) dst += ":" + std::to_string(ev.destPort);
+    if (!ev.destIp.empty() && !ev.host.empty() && !EqualsIgnoreCase(ev.destIp, ev.host)) {
+        dst += " (" + ev.destIp + ")";
+    }
+    std::string srcTok = e.sourceIp + "(" + e.process + ")";
+    std::string protoTag = "[" + e.protocol + "] ";
+
+    if (ev.eventKind == "DIAL_ERROR") {
+        std::string ob = ev.outbound.empty() ? "DIRECT" : ev.outbound;
+        std::string matchPart = (!ev.rule.empty() && ev.rule != "<none>") ? (" (match " + ev.rule + ")") : "";
+        e.payload = protoTag + "dial " + ob + matchPart + " " + srcTok + " --> " + dst;
+        if (!ev.errorReason.empty()) e.payload += " error: " + ev.errorReason;
+    } else if (ev.eventKind == "RELAY_ERROR") {
+        e.payload = protoTag + srcTok + " --> " + dst + " [ProcessProxy]";
+        if (!ev.errorReason.empty()) e.payload += " error: " + ev.errorReason;
+    } else if (ev.source == "etw") {
+        e.payload = protoTag + srcTok + " --> " + dst + " [ETW] using " + (ev.outbound.empty() ? "SYSTEM" : ev.outbound);
+    } else {
+        std::string rulePart = (!ev.rule.empty() && ev.rule != "<none>") ? (" match " + ev.rule) : "";
+        std::string obPart = ev.outbound.empty() ? "<unknown>" : ev.outbound;
+        e.payload = protoTag + srcTok + " --> " + dst + rulePart + " using " + obPart;
+        if (ev.eventKind == "CONNECTED" && !ev.errorReason.empty()) {
+            e.payload += " (" + ev.errorReason + ")";
+        }
+    }
+    return e;
 }
 
 void TelemetryCoordinator::SynthClockLoop() {
@@ -811,17 +917,20 @@ bool TelemetryCoordinator::MatchesBucketFilter(
     if (drill.inboundPort && k.inboundPort != *drill.inboundPort) return false;
     if (drill.inboundType && !drill.inboundType->empty() && !EqualsIgnoreCase(k.inboundType, *drill.inboundType)) return false;
 
-    std::string kw = TrimAscii(keyword);
-    if (!kw.empty()) {
-        if (!ContainsIgnoreCase(k.process, kw) &&
-            !ContainsIgnoreCase(k.host, kw) &&
-            !ContainsIgnoreCase(k.destIp, kw) &&
-            !ContainsIgnoreCase(std::to_string(k.destPort), kw) &&
-            !ContainsIgnoreCase(k.rule, kw) &&
-            !ContainsIgnoreCase(k.outbound, kw) &&
-            !LanDeviceService::MatchesClientKeyword(k.sourceIp, k.inboundType, k.inboundPort, kw)) {
-            return false;
-        }
+    auto matchesOneKw = [&](const std::string& rawKw) -> bool {
+        std::string kw = TrimAscii(rawKw);
+        if (kw.empty()) return true;
+        return ContainsIgnoreCase(k.process, kw) ||
+               ContainsIgnoreCase(k.host, kw) ||
+               ContainsIgnoreCase(k.destIp, kw) ||
+               ContainsIgnoreCase(std::to_string(k.destPort), kw) ||
+               ContainsIgnoreCase(k.rule, kw) ||
+               ContainsIgnoreCase(k.outbound, kw) ||
+               LanDeviceService::MatchesClientKeyword(k.sourceIp, k.inboundType, k.inboundPort, kw);
+    };
+    if (!matchesOneKw(keyword)) return false;
+    for (const auto& dk : drill.keywords) {
+        if (!matchesOneKw(dk)) return false;
     }
     return true;
 }
@@ -858,18 +967,109 @@ bool TelemetryCoordinator::MatchesEventFilter(
         }
     }
 
-    std::string kw = TrimAscii(keyword);
-    if (!kw.empty()) {
-        if (!ContainsIgnoreCase(ev.process, kw) &&
-            !ContainsIgnoreCase(ev.host, kw) &&
-            !ContainsIgnoreCase(ev.destIp, kw) &&
-            !ContainsIgnoreCase(std::to_string(ev.destPort), kw) &&
-            !ContainsIgnoreCase(ev.rule, kw) &&
-            !ContainsIgnoreCase(ev.outbound, kw) &&
-            !ContainsIgnoreCase(ev.errorReason, kw) &&
-            !LanDeviceService::MatchesClientKeyword(ev.sourceIp, "", 0, kw)) {
+    auto matchesOneKw = [&](const std::string& rawKw) -> bool {
+        std::string kw = TrimAscii(rawKw);
+        if (kw.empty()) return true;
+        return ContainsIgnoreCase(ev.process, kw) ||
+               ContainsIgnoreCase(ev.host, kw) ||
+               ContainsIgnoreCase(ev.destIp, kw) ||
+               ContainsIgnoreCase(std::to_string(ev.destPort), kw) ||
+               ContainsIgnoreCase(ev.rule, kw) ||
+               ContainsIgnoreCase(ev.outbound, kw) ||
+               ContainsIgnoreCase(ev.errorReason, kw) ||
+               LanDeviceService::MatchesClientKeyword(ev.sourceIp, "", 0, kw);
+    };
+    if (!matchesOneKw(keyword)) return false;
+    for (const auto& dk : drill.keywords) {
+        if (!matchesOneKw(dk)) return false;
+    }
+    return true;
+}
+
+bool TelemetryCoordinator::MatchesLogFilter(
+    const ProxyLogEntry& entry,
+    std::optional<int64_t> startEpoch,
+    std::optional<int64_t> endEpoch,
+    const std::string& scope,
+    const std::string& levelFilter,
+    const std::string& keyword,
+    const DrillFilter& drill) {
+    if (startEpoch.has_value() && entry.timestampEpoch < *startEpoch) return false;
+    if (endEpoch.has_value() && entry.timestampEpoch >= (*endEpoch + 3600LL)) return false;
+
+    if (!levelFilter.empty() && !EqualsIgnoreCase(levelFilter, "ALL")) {
+        if (!EqualsIgnoreCase(entry.level, levelFilter)) return false;
+    }
+
+    if (scope == "PROXY" && entry.trafficType != "PROXY") return false;
+    if (scope == "DIRECT" && entry.trafficType != "DIRECT") return false;
+    if (scope == "SYSTEM" && entry.trafficType != "SYSTEM") return false;
+    if (scope == "REJECT" && entry.eventKind != "REJECT" && entry.trafficType != "REJECT") return false;
+    if (scope == "ERROR" && entry.eventKind != "DIAL_ERROR" && entry.eventKind != "RELAY_ERROR" && !EqualsIgnoreCase(entry.level, "ERROR")) return false;
+
+    if (drill.process && !drill.process->empty()) {
+        if (!entry.process.empty()) {
+            if (entry.process != *drill.process) return false;
+        } else if (!ContainsIgnoreCase(entry.payload, *drill.process)) {
             return false;
         }
+    }
+    std::string hostDisp = entry.host.empty() ? entry.destIp : entry.host;
+    if (drill.host && !drill.host->empty()) {
+        if (!hostDisp.empty()) {
+            if (hostDisp != *drill.host) return false;
+        } else if (!ContainsIgnoreCase(entry.payload, *drill.host)) {
+            return false;
+        }
+    }
+    if (drill.destIp && !drill.destIp->empty()) {
+        if (!entry.destIp.empty()) {
+            if (entry.destIp != *drill.destIp) return false;
+        } else if (!ContainsIgnoreCase(entry.payload, *drill.destIp)) {
+            return false;
+        }
+    }
+    if (drill.rule && !drill.rule->empty()) {
+        if (!entry.rule.empty()) {
+            if (entry.rule != *drill.rule) return false;
+        } else if (!ContainsIgnoreCase(entry.payload, *drill.rule)) {
+            return false;
+        }
+    }
+    if (drill.outbound && !drill.outbound->empty()) {
+        if (!entry.outbound.empty()) {
+            if (entry.outbound != *drill.outbound) return false;
+        } else if (!ContainsIgnoreCase(entry.payload, *drill.outbound)) {
+            return false;
+        }
+    }
+    if (drill.destPort && entry.destPort != *drill.destPort) return false;
+    if (drill.protocol && !drill.protocol->empty() && !EqualsIgnoreCase(entry.protocol, *drill.protocol)) return false;
+    if (drill.sourceIp && !drill.sourceIp->empty()) {
+        std::string ks = entry.sourceIp.empty() ? "127.0.0.1" : entry.sourceIp;
+        if (*drill.sourceIp == "127.0.0.1") {
+            if (ks != "127.0.0.1" && ks != "::1") return false;
+        } else if (ks != *drill.sourceIp) {
+            return false;
+        }
+    }
+
+    auto matchesOneKw = [&](const std::string& rawKw) -> bool {
+        std::string kw = TrimAscii(rawKw);
+        if (kw.empty()) return true;
+        return ContainsIgnoreCase(entry.payload, kw) ||
+               ContainsIgnoreCase(entry.level, kw) ||
+               ContainsIgnoreCase(entry.process, kw) ||
+               ContainsIgnoreCase(entry.host, kw) ||
+               ContainsIgnoreCase(entry.destIp, kw) ||
+               (entry.destPort > 0 && ContainsIgnoreCase(std::to_string(entry.destPort), kw)) ||
+               ContainsIgnoreCase(entry.rule, kw) ||
+               ContainsIgnoreCase(entry.outbound, kw) ||
+               LanDeviceService::MatchesClientKeyword(entry.sourceIp, "", 0, kw);
+    };
+    if (!matchesOneKw(keyword)) return false;
+    for (const auto& dk : drill.keywords) {
+        if (!matchesOneKw(dk)) return false;
     }
     return true;
 }
@@ -1302,6 +1502,93 @@ std::vector<ConnectionEventRow> TelemetryCoordinator::QueryConnectionEventsMerge
         rows = database_.QueryHourlyFallbackEventsEpoch(startEpoch, endEpoch, scope, drill, std::min(limit > 0 ? limit : 15, 15));
     }
     return rows;
+}
+
+std::vector<ProxyLogEntry> TelemetryCoordinator::QueryUnifiedLogsMerged(
+    std::optional<int64_t> startEpoch,
+    std::optional<int64_t> endEpoch,
+    const std::string& scope,
+    const std::string& levelFilter,
+    const std::string& searchKeyword,
+    const DrillFilter& drill,
+    uint64_t minSeq,
+    int64_t minEpoch,
+    bool newestFirst,
+    int limit) const {
+    std::vector<ProxyLogEntry> result;
+    result.reserve(static_cast<size_t>(std::clamp(limit, 64, 2000)));
+
+    auto liveSnap = SnapshotLiveLogs();
+    int64_t earliestLiveTs = INT64_MAX;
+    std::unordered_set<std::string> liveDedupKeys;
+    liveDedupKeys.reserve(liveSnap.size());
+
+    auto makeDedupKey = [](int64_t tsSec, const std::string& proto, const std::string& proc,
+                           const std::string& hostOrIp, int port, const std::string& kind) {
+        return std::to_string(tsSec) + "|" + ToUpperAscii(proto) + "|" + ToLowerAscii(proc) + "|" +
+               ToLowerAscii(hostOrIp) + "|" + std::to_string(port) + "|" + kind;
+    };
+
+    for (const auto& e : liveSnap) {
+        if (e.timestampEpoch > 0 && e.timestampEpoch < earliestLiveTs) {
+            earliestLiveTs = e.timestampEpoch;
+        }
+        if (e.eventKind != "RAW_LOG") {
+            std::string hKey = e.host.empty() ? e.destIp : e.host;
+            liveDedupKeys.insert(makeDedupKey(e.timestampEpoch, e.protocol, e.process, hKey, e.destPort, e.eventKind));
+        }
+        if (minSeq > 0 && e.seq <= minSeq) continue;
+        if (minEpoch > 0 && e.timestampEpoch < minEpoch) continue;
+        if (!MatchesLogFilter(e, startEpoch, endEpoch, scope, levelFilter, searchKeyword, drill)) continue;
+        result.push_back(e);
+    }
+
+    // 合并历史持久化事件（DEBUG 级仅来源于实时日志流；若用户主动清空了当前视图，则不重拉旧历史直至重置）
+    bool includeDbHistory = !EqualsIgnoreCase(levelFilter, "DEBUG") && (minSeq == 0) && (minEpoch == 0);
+    if (includeDbHistory) {
+        int dbLimit = std::max(200, limit);
+        auto dbEvents = database_.QueryConnectionEventsEpoch(startEpoch, endEpoch, scope, searchKeyword, drill, dbLimit);
+        auto pendEvents = SnapshotPendingEvents();
+        for (const auto& pe : pendEvents) {
+            if (MatchesEventFilter(pe, startEpoch, endEpoch, scope, searchKeyword, drill)) {
+                dbEvents.push_back(pe);
+            }
+        }
+
+        for (const auto& ev : dbEvents) {
+            if (ev.timestampEpoch <= 0) continue;
+            // 若该事件落在实时日志流覆盖的时间窗内且实时流已有对应原始记录，跳过历史副本防止重复
+            if (earliestLiveTs != INT64_MAX && ev.timestampEpoch >= earliestLiveTs - 2) {
+                std::string hKey = ev.host.empty() ? ev.destIp : ev.host;
+                bool dup = false;
+                for (int dt = -2; dt <= 2; ++dt) {
+                    if (liveDedupKeys.count(makeDedupKey(ev.timestampEpoch + dt, ev.protocol, ev.process, hKey, ev.destPort, ev.eventKind))) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+            }
+            ProxyLogEntry conv = ConvertEventToLogEntry(ev);
+            conv.source = "db_event";
+            if (!MatchesLogFilter(conv, startEpoch, endEpoch, scope, levelFilter, searchKeyword, drill)) continue;
+            result.push_back(std::move(conv));
+        }
+    }
+
+    // 先按时间倒序取最新 limit 条，再按用户选择的顺序（最新优先 / 最早优先）排列
+    std::sort(result.begin(), result.end(), [](const ProxyLogEntry& a, const ProxyLogEntry& b) {
+        if (a.timestampEpoch != b.timestampEpoch) return a.timestampEpoch > b.timestampEpoch;
+        if (a.timestampMs != b.timestampMs) return a.timestampMs > b.timestampMs;
+        return a.seq > b.seq;
+    });
+    if (limit > 0 && static_cast<int>(result.size()) > limit) {
+        result.resize(static_cast<size_t>(limit));
+    }
+    if (!newestFirst) {
+        std::reverse(result.begin(), result.end());
+    }
+    return result;
 }
 
 std::vector<WatchStatRow> TelemetryCoordinator::ComputeWatchStatsEpoch(

@@ -534,6 +534,11 @@ void ProxyApiProbe::SetEventBatchCallback(EventBatchCallback cb) {
     eventBatchCallback_ = std::move(cb);
 }
 
+void ProxyApiProbe::SetRawLogCallback(RawLogCallback cb) {
+    std::lock_guard<std::mutex> lock(hookMutex_);
+    rawLogCallback_ = std::move(cb);
+}
+
 bool ProxyApiProbe::ParseProxyLogPayload(std::string_view /*logLevel*/, std::string_view payload, ParsedProxyLogEvent& out) {
     out = {};
     std::string trimmed = TrimAscii(payload);
@@ -1708,13 +1713,25 @@ void ProxyApiProbe::EmitEventBatch(std::vector<TrafficDelta>& deltas, std::vecto
     events.clear();
 }
 
+void ProxyApiProbe::EmitRawLog(ProxyLogEntry entry) {
+    RawLogCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(hookMutex_);
+        cb = rawLogCallback_;
+    }
+    if (cb) {
+        cb(std::move(entry));
+    }
+}
+
 void ProxyApiProbe::HandleProxyLogJsonMessage(
     const std::string& jsonText,
     std::vector<TrafficDelta>& outDeltas,
     std::vector<ConnectionEventRow>& outEvents,
     std::chrono::steady_clock::time_point& rateWinStart,
     uint32_t& framesInWin,
-    uint32_t& detailsInWin) {
+    uint32_t& detailsInWin,
+    uint32_t& debugInWin) {
     JsonValue doc;
     if (!JsonValue::Parse(jsonText, doc) || !doc.IsObject()) return;
     std::string level = GetJsonStr(doc, "type");
@@ -1726,11 +1743,51 @@ void ProxyApiProbe::HandleProxyLogJsonMessage(
         rateWinStart = now;
         framesInWin = 0;
         detailsInWin = 0;
+        debugInWin = 0;
     }
+
+    std::string normLevel = "INFO";
+    if (EqualsIgnoreCase(level, "debug")) normLevel = "DEBUG";
+    else if (EqualsIgnoreCase(level, "warning") || EqualsIgnoreCase(level, "warn")) normLevel = "WARNING";
+    else if (EqualsIgnoreCase(level, "error") || EqualsIgnoreCase(level, "fatal") || EqualsIgnoreCase(level, "panic")) normLevel = "ERROR";
+
+    int64_t nowMsTotal = CurrentUtcEpochMillis();
+    int64_t nowSec = nowMsTotal / 1000LL;
+    int32_t nowMs = static_cast<int32_t>(nowMsTotal % 1000LL);
+
+    // DEBUG 级日志仅进入内存环形日志视图，绝不参与流量/连接统计，并施加速率上限防风暴
+    if (normLevel == "DEBUG") {
+        if (debugInWin < 250) {
+            ++debugInWin;
+            ProxyLogEntry raw;
+            raw.timestampEpoch = nowSec;
+            raw.timestampMs = nowMs;
+            raw.level = "DEBUG";
+            raw.source = "proxy_log";
+            raw.eventKind = "RAW_LOG";
+            raw.payload = payload;
+            EmitRawLog(std::move(raw));
+        }
+        return;
+    }
+
     ++framesInWin;
 
     ParsedProxyLogEvent ev;
-    if (!ParseProxyLogPayload(level, payload, ev)) return;
+    bool parsed = ParseProxyLogPayload(level, payload, ev);
+    if (!parsed) {
+        if (framesInWin <= 2000) {
+            ProxyLogEntry raw;
+            raw.timestampEpoch = nowSec;
+            raw.timestampMs = nowMs;
+            raw.level = normLevel;
+            raw.source = "proxy_log";
+            raw.eventKind = "RAW_LOG";
+            raw.payload = payload;
+            EmitRawLog(std::move(raw));
+        }
+        return;
+    }
     parsedLogEvents_.fetch_add(1, std::memory_order_relaxed);
 
     // 还原经 TrafficLens 进程透明代理转发的原始业务进程
@@ -1759,11 +1816,31 @@ void ProxyApiProbe::HandleProxyLogJsonMessage(
         }
     }
 
-    int64_t nowSec = CurrentUtcEpochSeconds();
     int64_t hourEpoch = FloorToHourEpoch(nowSec);
     std::string hourBucket = LocalHourBucketFromEpoch(hourEpoch);
     std::string normSrcIp = (ev.clientKind == static_cast<int>(ClientKind::Local)) ? "127.0.0.1" : ev.sourceIp;
     ConnSigKey sig = MakeConnSigKey(ev.protocol, normSrcIp, ev.srcPort, ev.destPort, ev.host);
+
+    if (framesInWin <= 2000) {
+        ProxyLogEntry logEntry;
+        logEntry.timestampEpoch = nowSec;
+        logEntry.timestampMs = nowMs;
+        logEntry.level = normLevel;
+        logEntry.source = "proxy_log";
+        logEntry.eventKind = (ev.eventKind == "INFO_ROUTE") ? "CONNECTED" : ev.eventKind;
+        logEntry.trafficType = ev.trafficType;
+        logEntry.protocol = ev.protocol;
+        logEntry.sourceIp = normSrcIp;
+        logEntry.srcPort = ev.srcPort;
+        logEntry.process = ev.process;
+        logEntry.host = ev.host;
+        logEntry.destIp = ev.destIp;
+        logEntry.destPort = ev.destPort;
+        logEntry.rule = ev.rule;
+        logEntry.outbound = ev.outbound;
+        logEntry.payload = payload;
+        EmitRawLog(std::move(logEntry));
+    }
 
     auto buildDelta = [&](int64_t connInc, int64_t failInc) {
         TrafficDelta td;
@@ -1887,7 +1964,7 @@ bool ProxyApiProbe::RunNamedPipeLogsStream(const std::string& pipeName, const Ap
     if (hPipe == INVALID_HANDLE_VALUE) return false;
 
     std::string req =
-        "GET /logs?level=info HTTP/1.1\r\n"
+        "GET /logs?level=debug HTTP/1.1\r\n"
         "Host: localhost\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
@@ -1970,6 +2047,7 @@ bool ProxyApiProbe::RunNamedPipeLogsStream(const std::string& pipeName, const Ap
     std::chrono::steady_clock::time_point rateWinStart{};
     uint32_t framesInWin = 0;
     uint32_t detailsInWin = 0;
+    uint32_t debugInWin = 0;
 
     auto maybeFlushBatch = [&](bool force) {
         auto now = std::chrono::steady_clock::now();
@@ -2046,7 +2124,7 @@ bool ProxyApiProbe::RunNamedPipeLogsStream(const std::string& pipeName, const Ap
                 if (opcode == 0x1) msgBuf.clear();
                 msgBuf.append(frame);
                 if (fin && !msgBuf.empty()) {
-                    HandleProxyLogJsonMessage(msgBuf, batchDeltas, batchEvents, rateWinStart, framesInWin, detailsInWin);
+                    HandleProxyLogJsonMessage(msgBuf, batchDeltas, batchEvents, rateWinStart, framesInWin, detailsInWin, debugInWin);
                     msgBuf.clear();
                     maybeFlushBatch(false);
                 }
@@ -2063,7 +2141,7 @@ bool ProxyApiProbe::RunNamedPipeLogsStream(const std::string& pipeName, const Ap
                 std::string line = TrimAscii(std::string_view(lineBuf).substr(pos, nl - pos));
                 pos = nl + 1;
                 if (!line.empty() && line.front() == '{') {
-                    HandleProxyLogJsonMessage(line, batchDeltas, batchEvents, rateWinStart, framesInWin, detailsInWin);
+                    HandleProxyLogJsonMessage(line, batchDeltas, batchEvents, rateWinStart, framesInWin, detailsInWin, debugInWin);
                 }
             }
             if (pos > 0) lineBuf.erase(0, pos);
@@ -2108,7 +2186,7 @@ bool ProxyApiProbe::RunTcpLogsStream(const AppConfig& cfg) {
         return false;
     }
 
-    std::wstring wPath = L"/logs?level=info";
+    std::wstring wPath = L"/logs?level=debug";
     std::string trimmedSecret = TrimAscii(cfg.manualSecret);
     if (!trimmedSecret.empty()) {
         wPath += L"&token=" + Utf8ToWide(trimmedSecret);
@@ -2155,6 +2233,7 @@ bool ProxyApiProbe::RunTcpLogsStream(const AppConfig& cfg) {
     std::chrono::steady_clock::time_point rateWinStart{};
     uint32_t framesInWin = 0;
     uint32_t detailsInWin = 0;
+    uint32_t debugInWin = 0;
 
     auto maybeFlushBatch = [&](bool force) {
         auto now = std::chrono::steady_clock::now();
@@ -2191,7 +2270,7 @@ bool ProxyApiProbe::RunTcpLogsStream(const AppConfig& cfg) {
             msgBuf.append(chunk.data(), bytesRead);
         }
         if (bufType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE && !msgBuf.empty()) {
-            HandleProxyLogJsonMessage(msgBuf, batchDeltas, batchEvents, rateWinStart, framesInWin, detailsInWin);
+            HandleProxyLogJsonMessage(msgBuf, batchDeltas, batchEvents, rateWinStart, framesInWin, detailsInWin, debugInWin);
             msgBuf.clear();
             maybeFlushBatch(false);
         }

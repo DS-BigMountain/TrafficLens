@@ -39,13 +39,17 @@ std::string EscapeLikePattern(const std::string& raw) {
     return out;
 }
 
+struct KeywordLikeBind {
+    std::string likePattern;
+    std::vector<std::string> extraClientIps;
+};
+
 struct V3Filter {
     std::string whereSql;
     std::optional<int64_t> startEpoch;
     std::optional<int64_t> endEpoch;
     std::optional<int> typeId;
-    std::optional<std::string> keywordLike;
-    std::vector<std::string> extraClientIps;
+    std::vector<KeywordLikeBind> keywordBinds;
     std::vector<std::pair<int, std::string>> drillTextBinds; // (0=text, 1=intStr)
     std::optional<int> drillPort;
     std::optional<int> drillInboundPort;
@@ -120,8 +124,18 @@ V3Filter BuildV3Filter(
         f.drillProto = pid;
     }
 
-    std::string kw = TrimAscii(keyword);
-    if (!kw.empty()) {
+    std::vector<std::string> kwList;
+    auto pushUniqueKw = [&](const std::string& raw) {
+        std::string t = TrimAscii(raw);
+        if (t.empty()) return;
+        for (const auto& ex : kwList) {
+            if (EqualsIgnoreCase(ex, t)) return;
+        }
+        kwList.push_back(std::move(t));
+    };
+    pushUniqueKw(keyword);
+    for (const auto& dk : drill.keywords) pushUniqueKw(dk);
+    for (const auto& kw : kwList) {
         std::string kwExpr =
             "(LOWER(p.name) LIKE ? ESCAPE '\\' OR LOWER(h.name) LIKE ? ESCAPE '\\' OR LOWER(t.dest_ip) LIKE ? ESCAPE '\\' "
             "OR CAST(t.dest_port AS TEXT) LIKE ? ESCAPE '\\' OR LOWER(r.name) LIKE ? ESCAPE '\\' OR LOWER(o.name) LIKE ? ESCAPE '\\' "
@@ -134,6 +148,8 @@ V3Filter BuildV3Filter(
         if (cm.matchAllRemote) {
             kwExpr += " OR (s.name != '' AND s.name != '127.0.0.1' AND s.name != '::1') OR LOWER(p.name) LIKE '[lan]%' OR LOWER(p.name) LIKE '[hotspot]%'";
         }
+        KeywordLikeBind kb;
+        kb.likePattern = "%" + EscapeLikePattern(ToLowerAscii(kw)) + "%";
         if (!cm.matchedIps.empty()) {
             kwExpr += " OR s.name IN (";
             for (size_t i = 0; i < cm.matchedIps.size(); ++i) {
@@ -141,11 +157,11 @@ V3Filter BuildV3Filter(
                 kwExpr += "?";
             }
             kwExpr += ")";
-            f.extraClientIps = std::move(cm.matchedIps);
+            kb.extraClientIps = std::move(cm.matchedIps);
         }
         kwExpr += ")";
         clauses.push_back(std::move(kwExpr));
-        f.keywordLike = "%" + EscapeLikePattern(ToLowerAscii(kw)) + "%";
+        f.keywordBinds.push_back(std::move(kb));
     }
 
     if (clauses.empty()) {
@@ -170,11 +186,11 @@ int BindV3Filter(sqlite3_stmt* stmt, const V3Filter& f) {
     if (f.drillPort.has_value())        sqlite3_bind_int(stmt, idx++, *f.drillPort);
     if (f.drillInboundPort.has_value()) sqlite3_bind_int(stmt, idx++, *f.drillInboundPort);
     if (f.drillProto.has_value())       sqlite3_bind_int(stmt, idx++, *f.drillProto);
-    if (f.keywordLike.has_value()) {
+    for (const auto& kb : f.keywordBinds) {
         for (int i = 0; i < 9; ++i) {
-            sqlite3_bind_text(stmt, idx++, f.keywordLike->c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, idx++, kb.likePattern.c_str(), -1, SQLITE_TRANSIENT);
         }
-        for (const auto& ip : f.extraClientIps) {
+        for (const auto& ip : kb.extraClientIps) {
             sqlite3_bind_text(stmt, idx++, ip.c_str(), -1, SQLITE_TRANSIENT);
         }
     }
@@ -1514,8 +1530,7 @@ std::vector<ConnectionEventRow> TrafficDatabase::QueryConnectionEventsEpoch(
     std::vector<std::string> textBinds;
     std::optional<int64_t> bindStart, bindEndExclusive;
     std::optional<int> bindType, bindPort, bindProto;
-    std::optional<std::string> bindKwLike;
-    std::vector<std::string> extraClientIps;
+    std::vector<KeywordLikeBind> eventKwBinds;
 
     if (startEpoch.has_value()) {
         clauses.push_back("e.ts_epoch >= ?");
@@ -1568,13 +1583,25 @@ std::vector<ConnectionEventRow> TrafficDatabase::QueryConnectionEventsEpoch(
         bindProto = ProtoToId(*drill.protocol);
     }
 
-    std::string kw = TrimAscii(searchKeyword);
-    if (!kw.empty()) {
+    std::vector<std::string> kwList;
+    auto pushUniqueKw = [&](const std::string& raw) {
+        std::string t = TrimAscii(raw);
+        if (t.empty()) return;
+        for (const auto& ex : kwList) {
+            if (EqualsIgnoreCase(ex, t)) return;
+        }
+        kwList.push_back(std::move(t));
+    };
+    pushUniqueKw(searchKeyword);
+    for (const auto& dk : drill.keywords) pushUniqueKw(dk);
+    for (const auto& kw : kwList) {
         std::string kwExpr =
             "(LOWER(p.name) LIKE ? ESCAPE '\\' OR LOWER(h.name) LIKE ? ESCAPE '\\' OR LOWER(e.dest_ip) LIKE ? ESCAPE '\\' "
             "OR CAST(e.dest_port AS TEXT) LIKE ? ESCAPE '\\' OR LOWER(r.name) LIKE ? ESCAPE '\\' OR LOWER(o.name) LIKE ? ESCAPE '\\' "
             "OR LOWER(s.name) LIKE ? ESCAPE '\\' OR LOWER(e.error_reason) LIKE ? ESCAPE '\\'";
         auto cm = LanDeviceService::ExpandKeywordForClients(kw);
+        KeywordLikeBind kb;
+        kb.likePattern = "%" + EscapeLikePattern(ToLowerAscii(kw)) + "%";
         if (!cm.matchedIps.empty()) {
             kwExpr += " OR s.name IN (";
             for (size_t i = 0; i < cm.matchedIps.size(); ++i) {
@@ -1582,11 +1609,11 @@ std::vector<ConnectionEventRow> TrafficDatabase::QueryConnectionEventsEpoch(
                 kwExpr += "?";
             }
             kwExpr += ")";
-            extraClientIps = std::move(cm.matchedIps);
+            kb.extraClientIps = std::move(cm.matchedIps);
         }
         kwExpr += ")";
         clauses.push_back(std::move(kwExpr));
-        bindKwLike = "%" + EscapeLikePattern(ToLowerAscii(kw)) + "%";
+        eventKwBinds.push_back(std::move(kb));
     }
 
     std::string whereSql = "1=1";
@@ -1614,9 +1641,9 @@ std::vector<ConnectionEventRow> TrafficDatabase::QueryConnectionEventsEpoch(
         for (const auto& t : textBinds) sqlite3_bind_text(q.stmt, idx++, t.c_str(), -1, SQLITE_TRANSIENT);
         if (bindPort.has_value()) sqlite3_bind_int(q.stmt, idx++, *bindPort);
         if (bindProto.has_value()) sqlite3_bind_int(q.stmt, idx++, *bindProto);
-        if (bindKwLike.has_value()) {
-            for (int i = 0; i < 8; ++i) sqlite3_bind_text(q.stmt, idx++, bindKwLike->c_str(), -1, SQLITE_TRANSIENT);
-            for (const auto& ip : extraClientIps) sqlite3_bind_text(q.stmt, idx++, ip.c_str(), -1, SQLITE_TRANSIENT);
+        for (const auto& kb : eventKwBinds) {
+            for (int i = 0; i < 8; ++i) sqlite3_bind_text(q.stmt, idx++, kb.likePattern.c_str(), -1, SQLITE_TRANSIENT);
+            for (const auto& ip : kb.extraClientIps) sqlite3_bind_text(q.stmt, idx++, ip.c_str(), -1, SQLITE_TRANSIENT);
         }
         if (limit > 0) sqlite3_bind_int(q.stmt, idx++, limit);
 

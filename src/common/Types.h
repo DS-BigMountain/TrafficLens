@@ -956,8 +956,8 @@ struct TrafficDelta {
 struct ConnectionEventRow {
     int64_t id = 0;
     int64_t timestampEpoch = 0;
-    std::string source;      // "proxy_log" | "process_proxy"
-    std::string eventKind;   // "DIAL_ERROR" | "REJECT" | "RELAY_ERROR"
+    std::string source;      // "proxy_log" | "process_proxy" | "proxy" | "etw"
+    std::string eventKind;   // "CONNECTED" | "DIAL_ERROR" | "REJECT" | "RELAY_ERROR" | "HOURLY_HIST"
     std::string trafficType; // "PROXY" | "DIRECT" | "REJECT" | "SYSTEM"
     std::string process;
     std::string host;
@@ -968,6 +968,26 @@ struct ConnectionEventRow {
     std::string outbound;
     std::string sourceIp;
     std::string errorReason;
+};
+
+struct ProxyLogEntry {
+    uint64_t seq = 0;
+    int64_t timestampEpoch = 0;
+    int32_t timestampMs = 0;
+    std::string level;       // "DEBUG" | "INFO" | "WARNING" | "ERROR"
+    std::string source;      // "proxy_log" | "process_proxy" | "etw" | "proxy" | "db_event"
+    std::string eventKind;   // "CONNECTED" | "DIAL_ERROR" | "REJECT" | "RELAY_ERROR" | "RAW_LOG"
+    std::string trafficType; // "PROXY" | "DIRECT" | "REJECT" | "SYSTEM" | ""
+    std::string protocol;    // "TCP" | "UDP" | ""
+    std::string sourceIp;
+    int srcPort = 0;
+    std::string process;
+    std::string host;
+    std::string destIp;
+    int destPort = 0;
+    std::string rule;
+    std::string outbound;
+    std::string payload;     // 完整轨迹文本（含原始代理内核日志或历史事件还原轨迹）
 };
 
 struct LiveConnectionRow {
@@ -1039,10 +1059,33 @@ struct DrillFilter {
     std::optional<std::string> sourceIp;
     std::optional<int> inboundPort;
     std::optional<std::string> inboundType;
+    std::vector<std::string> keywords;
+
+    bool AddKeyword(const std::string& raw) {
+        std::string kw = TrimAscii(raw);
+        if (kw.empty()) return false;
+        for (const auto& existing : keywords) {
+            if (EqualsIgnoreCase(existing, kw)) return false;
+        }
+        if (keywords.size() >= 12) return false;
+        keywords.push_back(std::move(kw));
+        return true;
+    }
+
+    bool RemoveKeyword(const std::string& raw) {
+        std::string kw = TrimAscii(raw);
+        for (auto it = keywords.begin(); it != keywords.end(); ++it) {
+            if (EqualsIgnoreCase(*it, kw)) {
+                keywords.erase(it);
+                return true;
+            }
+        }
+        return false;
+    }
 
     bool IsEmpty() const {
         return !process && !host && !destIp && !protocol && !destPort && !rule && !outbound &&
-               !sourceIp && !inboundPort && !inboundType;
+               !sourceIp && !inboundPort && !inboundType && keywords.empty();
     }
     void Clear() {
         process.reset();
@@ -1055,6 +1098,7 @@ struct DrillFilter {
         sourceIp.reset();
         inboundPort.reset();
         inboundType.reset();
+        keywords.clear();
     }
 };
 

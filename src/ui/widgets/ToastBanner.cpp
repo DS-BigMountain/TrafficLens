@@ -112,7 +112,7 @@ void ToastBanner::RenderLayered(HWND owner, const UiResources& res, BYTE alpha) 
     Gdiplus::FontFamily family(L"Microsoft YaHei UI");
     Gdiplus::FontFamily fallback(L"Segoe UI");
     const Gdiplus::FontFamily& useFam = family.IsAvailable() ? family : fallback;
-    float fontPx = 13.0f * sf;
+    float fontPx = 15.0f * sf;
     Gdiplus::Font font(&useFam, fontPx, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
     Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
@@ -136,8 +136,8 @@ void ToastBanner::RenderLayered(HWND owner, const UiResources& res, BYTE alpha) 
     int padR = res.S(16);
     int iconW = res.S(16);
     int iconGap = res.S(8);
-    int cardW = std::clamp(static_cast<int>(std::ceil(measuredW)) + padL + iconW + iconGap + padR, res.S(160), maxCardW);
-    int cardH = res.S(40);
+    int cardW = std::clamp(static_cast<int>(std::ceil(measuredW)) + padL + iconW + iconGap + padR, res.S(172), maxCardW);
+    int cardH = res.S(44);
     int shadowPad = res.S(10);
     int totalW = cardW + shadowPad * 2;
     int totalH = cardH + shadowPad * 2;
