@@ -65,6 +65,7 @@ private:
     std::vector<std::string> outboundFilters_;
     std::vector<std::string> excludeProcessFilters_;
     std::vector<std::string> excludeHostFilters_;
+    bool invalidFilter_ = false;
 
     static bool TryParsePortRange(const std::string& token, int& start, int& end);
     static std::vector<std::string> SplitComma(const std::string& spec);

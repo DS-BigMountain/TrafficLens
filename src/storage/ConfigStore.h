@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../common/Types.h"
+#include <mutex>
 #include <string>
 
 namespace tl {
@@ -23,7 +24,9 @@ private:
     std::wstring dataDir_;
     std::wstring configPath_;
     std::wstring dbPath_;
+    mutable std::mutex ioMutex_;
 
+    void SaveLocked(const AppConfig& config) const;
     static bool ParseConfigJson(const std::string& text, AppConfig& outCfg, bool& outModified);
     static std::string SerializeConfigJson(const AppConfig& config, bool includeEncryptedSecret);
     static std::string ProtectSecretDpapi(const std::string& plain);

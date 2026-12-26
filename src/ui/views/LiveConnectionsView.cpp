@@ -68,6 +68,7 @@ void LiveConnectionsView::CreateControls() {
         { Localization::TW("Col.UpRate"), res.S(78), LVCFMT_RIGHT },
         { Localization::TW("Col.Total"), res.S(78), LVCFMT_RIGHT }
     });
+    hasSavedColWidths_ = (host_.coordinator->GetConfig().columnWidths.count("live_v4") > 0);
     if (host_.onApplySavedColumnWidths) host_.onApplySavedColumnWidths("live_v4", lv_);
     if (host_.state->liveSort.column < 0 || host_.state->liveSort.column > 10) {
         host_.state->liveSort = { 8, false };
@@ -96,7 +97,7 @@ void LiveConnectionsView::SetVisible(bool visible) {
             SetWindowTextW(editSearch_, cur.c_str());
             suppressSearchChange_ = false;
         }
-        RefreshLive(true);
+        RefreshLive(rawSnapshot_.empty());
     }
 }
 
@@ -216,19 +217,21 @@ void LiveConnectionsView::Layout(const RECT& rc) {
             listTop,
             lvW,
             std::max<int>(10, static_cast<int>(rcTableCard_.bottom - listTop - res.S(2))));
-        VirtualListView::FitColumnsToWidth(lv_, {
-            { 0.00, res.S(72),  res.S(78) },  // Type pill
-            { 0.11, res.S(102), res.S(186) }, // Process
-            { 0.12, res.S(106), res.S(210) }, // Source Client / Inbound
-            { 0.20, res.S(134), 0 },          // Target host:port
-            { 0.00, res.S(46),  res.S(54) },  // Protocol
-            { 0.13, res.S(86),  0 },          // Rule
-            { 0.13, res.S(94),  0 },          // Policy Chain
-            { 0.05, res.S(64),  res.S(96) },  // Duration
-            { 0.09, res.S(94),  res.S(124) }, // Down Rate
-            { 0.08, res.S(82),  res.S(118) }, // Up Rate
-            { 0.08, res.S(78),  res.S(114) }  // Total
-        }, lvW, res.dpi);
+        if (!hasSavedColWidths_) {
+            VirtualListView::FitColumnsToWidth(lv_, {
+                { 0.00, res.S(72),  res.S(78) },  // Type pill
+                { 0.11, res.S(102), res.S(186) }, // Process
+                { 0.12, res.S(106), res.S(210) }, // Source Client / Inbound
+                { 0.20, res.S(134), 0 },          // Target host:port
+                { 0.00, res.S(46),  res.S(54) },  // Protocol
+                { 0.13, res.S(86),  0 },          // Rule
+                { 0.13, res.S(94),  0 },          // Policy Chain
+                { 0.05, res.S(64),  res.S(96) },  // Duration
+                { 0.09, res.S(94),  res.S(124) }, // Down Rate
+                { 0.08, res.S(82),  res.S(118) }, // Up Rate
+                { 0.08, res.S(78),  res.S(114) }  // Total
+            }, lvW, res.dpi);
+        }
     }
 }
 
@@ -267,6 +270,7 @@ bool LiveConnectionsView::HandleEscape() {
     if (!visible_) return false;
     if (!host_.state->liveSearch.empty()) {
         host_.state->liveSearch.clear();
+        hoveredSearchClear_ = false;
         suppressSearchChange_ = true;
         if (editSearch_) SetWindowTextW(editSearch_, L"");
         suppressSearchChange_ = false;
@@ -274,6 +278,7 @@ bool LiveConnectionsView::HandleEscape() {
         ApplyFilterAndSort();
         SyncListView();
         InvalidateRect(host_.hwnd, &rcTableCard_, FALSE);
+        InvalidateRect(host_.hwnd, &rcHeroCard_, FALSE);
         return true;
     }
     if (host_.state->livePaused) {
@@ -768,6 +773,7 @@ bool LiveConnectionsView::HandleLButtonDown(POINT pt) {
     }
     if (!host_.state->liveSearch.empty() && PtIn(rcSearchClear_, pt)) {
         host_.state->liveSearch.clear();
+        hoveredSearchClear_ = false;
         suppressSearchChange_ = true;
         if (editSearch_) SetWindowTextW(editSearch_, L"");
         suppressSearchChange_ = false;
@@ -775,6 +781,7 @@ bool LiveConnectionsView::HandleLButtonDown(POINT pt) {
         ApplyFilterAndSort();
         SyncListView();
         InvalidateRect(host_.hwnd, &rcTableCard_, FALSE);
+        InvalidateRect(host_.hwnd, &rcHeroCard_, FALSE);
         return true;
     }
     if (editSearch_ && PtIn(rcSearchBox_, pt)) {

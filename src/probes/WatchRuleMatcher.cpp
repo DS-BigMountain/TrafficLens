@@ -7,9 +7,17 @@
 
 namespace tl {
 
-ParsedIp ParsedIp::Parse(const std::string& ipText) {
+ParsedIp ParsedIp::Parse(const std::string& rawIpText) {
     ParsedIp out;
+    std::string ipText = TrimAscii(rawIpText);
     if (ipText.empty()) return out;
+    if (ipText.size() >= 2 && ipText.front() == '[' && ipText.back() == ']') {
+        ipText = ipText.substr(1, ipText.size() - 2);
+    }
+    size_t pct = ipText.find('%');
+    if (pct != std::string::npos) {
+        ipText.resize(pct);
+    }
     IN_ADDR v4{};
     if (inet_pton(AF_INET, ipText.c_str(), &v4) == 1) {
         out.valid = true;
@@ -19,6 +27,13 @@ ParsedIp ParsedIp::Parse(const std::string& ipText) {
     }
     IN6_ADDR v6{};
     if (inet_pton(AF_INET6, ipText.c_str(), &v6) == 1) {
+        static constexpr uint8_t kV4MappedPrefix[12] = { 0,0,0,0,0,0,0,0,0,0,0xFF,0xFF };
+        if (std::memcmp(v6.u.Byte, kV4MappedPrefix, 12) == 0) {
+            out.valid = true;
+            out.isIpv6 = false;
+            std::memcpy(out.bytes.data(), v6.u.Byte + 12, 4);
+            return out;
+        }
         out.valid = true;
         out.isIpv6 = true;
         std::memcpy(out.bytes.data(), &v6, 16);
@@ -71,6 +86,9 @@ bool CompiledWatchRule::CidrBlock::TryParse(const std::string& text, CidrBlock& 
         return true;
     }
     if (prefixPart.empty() || prefixPart.find('/') != std::string::npos) return false;
+    for (unsigned char ch : prefixPart) {
+        if (!std::isdigit(ch)) return false;
+    }
     char* end = nullptr;
     long p = std::strtol(prefixPart.c_str(), &end, 10);
     if (!end || *end != '\0' || p < 0 || p > maxBits) return false;
@@ -134,21 +152,27 @@ bool CompiledWatchRule::TryParsePortRange(const std::string& token, int& start, 
 }
 
 CompiledWatchRule::CompiledWatchRule(const WatchRule& rule) {
-    protocol_ = ToUpperAscii(TrimAscii(rule.protocol.empty() ? "ALL" : rule.protocol));
+    std::string protoTrim = TrimAscii(rule.protocol);
+    protocol_ = protoTrim.empty() ? "ALL" : ToUpperAscii(protoTrim);
     for (const auto& t : SplitComma(rule.processFilter)) processFilters_.push_back(ToLowerAscii(t));
     for (const auto& t : SplitComma(rule.hostFilter)) hostFilters_.push_back(ToLowerAscii(t));
     for (const auto& t : SplitComma(rule.outboundFilter)) outboundFilters_.push_back(ToLowerAscii(t));
     for (const auto& t : SplitComma(rule.excludeProcessFilter)) excludeProcessFilters_.push_back(ToLowerAscii(t));
     for (const auto& t : SplitComma(rule.excludeHostFilter)) excludeHostFilters_.push_back(ToLowerAscii(t));
 
-    for (const auto& tok : SplitComma(rule.ipOrCidr)) {
+    auto cidrToks = SplitComma(rule.ipOrCidr);
+    for (const auto& tok : cidrToks) {
         CidrBlock b;
         if (CidrBlock::TryParse(tok, b)) cidrs_.push_back(b);
     }
-    for (const auto& tok : SplitComma(rule.portSpec)) {
+    if (!cidrToks.empty() && cidrs_.empty()) invalidFilter_ = true;
+
+    auto portToks = SplitComma(rule.portSpec);
+    for (const auto& tok : portToks) {
         int s = 0, e = 0;
         if (TryParsePortRange(tok, s, e)) ports_.push_back({ s, e });
     }
+    if (!portToks.empty() && ports_.empty()) invalidFilter_ = true;
 }
 
 bool CompiledWatchRule::Matches(
@@ -172,6 +196,7 @@ bool CompiledWatchRule::MatchesParsed(
     const std::string& process,
     const std::string& host,
     const std::string& outbound) const {
+    if (invalidFilter_) return false;
     if (protocol_ != "ALL" && !EqualsIgnoreCase(protocol, protocol_)) return false;
 
     if (!ports_.empty()) {
@@ -234,6 +259,10 @@ bool CompiledWatchRule::MatchesParsed(
 std::pair<bool, std::string> CompiledWatchRule::Validate(const WatchRule& rule) {
     if (TrimAscii(rule.name).empty()) {
         return { false, Localization::T("Watch.Validate.EmptyName") };
+    }
+    std::string proto = ToUpperAscii(TrimAscii(rule.protocol));
+    if (!proto.empty() && proto != "ALL" && proto != "TCP" && proto != "UDP") {
+        return { false, Localization::F1("Watch.Validate.BadPort", proto) };
     }
     for (const auto& tok : SplitComma(rule.ipOrCidr)) {
         CidrBlock b;

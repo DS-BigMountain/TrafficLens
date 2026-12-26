@@ -307,14 +307,21 @@ void TelemetryCoordinator::Start() {
 }
 
 void TelemetryCoordinator::Stop() {
-    stopRequested_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> fl(flushSleepMutex_);
+        std::lock_guard<std::mutex> sl(synthSleepMutex_);
+        stopRequested_.store(true, std::memory_order_release);
+    }
     UnbindEngineCallbacks();
     flushSleepCv_.notify_all();
     synthSleepCv_.notify_all();
-    processProxy_.Stop();
-    deduplicator_.SetSelfRelayPid(0);
-    proxyProbe_.Stop();
-    etwProbe_.Stop();
+    {
+        std::lock_guard<std::mutex> pl(probeLifecycleMutex_);
+        processProxy_.Stop();
+        deduplicator_.SetSelfRelayPid(0);
+        proxyProbe_.Stop();
+        etwProbe_.Stop();
+    }
     if (synthThread_.joinable()) synthThread_.join();
     if (flushThread_.joinable()) flushThread_.join();
     FlushNow();
@@ -354,7 +361,10 @@ void TelemetryCoordinator::UpdateConfig(const AppConfig& rawUpdated) {
     }
 
     if (updated.autoPruneDays > 0 && updated.autoPruneDays != prev.autoPruneDays) {
-        autoPruneRequested_.store(true);
+        {
+            std::lock_guard<std::mutex> lk(flushSleepMutex_);
+            autoPruneRequested_.store(true, std::memory_order_release);
+        }
         flushSleepCv_.notify_all();
     }
 
@@ -408,6 +418,8 @@ void TelemetryCoordinator::ReconnectProbes() {
 }
 
 void TelemetryCoordinator::ApplyProbeMode(bool restartProxy, bool restartEtw) {
+    std::lock_guard<std::mutex> pl(probeLifecycleMutex_);
+    if (stopRequested_.load(std::memory_order_acquire)) return;
     ProbeMode mode = GetConfig().probeMode;
     bool enableProxy = (mode == ProbeMode::ProxyOnly || mode == ProbeMode::Dual);
     bool enableEtw   = (mode == ProbeMode::EtwOnly || mode == ProbeMode::Dual);
@@ -706,6 +718,28 @@ void TelemetryCoordinator::EvaluateLiveAlerts() {
         SYSTEMTIME td = LocalDateFromOffsetDays(0);
         int64_t todayStart = FloorToHourEpoch(LocalSystemTimeToUtcEpoch(td));
         todayFlows = database_.QueryDetailedFlowsEpoch(todayStart, std::nullopt, "ALL", {});
+        auto pend = SnapshotPending();
+        for (const auto& [k, v] : pend) {
+            if (k.hourEpoch < todayStart) continue;
+            DetailedFlowRow f;
+            f.source = k.source;
+            f.trafficType = k.trafficType;
+            f.process = k.process;
+            f.host = k.host;
+            f.destIp = k.destIp;
+            f.destPort = k.destPort;
+            f.protocol = k.protocol;
+            f.rule = k.rule;
+            f.outbound = k.outbound;
+            f.sourceIp = k.sourceIp;
+            f.inboundPort = k.inboundPort;
+            f.inboundType = k.inboundType;
+            f.uploadBytes = v.up;
+            f.downloadBytes = v.down;
+            f.connCount = v.connCount;
+            f.failCount = v.failCount;
+            todayFlows.push_back(std::move(f));
+        }
     }
 
     for (const auto& rule : cfg.watchRules) {
@@ -771,31 +805,53 @@ void TelemetryCoordinator::FlushLoop() {
     ProcessPathService::LoadPersistedPaths(database_.LoadProcessPaths());
 
     bool startupPrunePending = (GetConfig().autoPruneDays > 0);
-    while (!stopRequested_.load()) {
+    while (!stopRequested_.load(std::memory_order_acquire)) {
         int sec = startupPrunePending ? 8 : std::clamp(static_cast<int>(GetConfig().flushIntervalSeconds), 5, 120);
         {
             std::unique_lock<std::mutex> lock(flushSleepMutex_);
             flushSleepCv_.wait_for(lock, std::chrono::seconds(sec), [this]() {
-                return stopRequested_.load() || autoPruneRequested_.load();
+                return stopRequested_.load(std::memory_order_acquire) ||
+                       autoPruneRequested_.load(std::memory_order_acquire) ||
+                       powerResumeRequested_.load(std::memory_order_acquire);
             });
         }
-        if (stopRequested_.load()) break;
+        if (stopRequested_.load(std::memory_order_acquire)) break;
+        if (powerResumeRequested_.exchange(false, std::memory_order_acq_rel)) {
+            {
+                std::lock_guard<std::mutex> lock(snapMutex_);
+                rateHistory_.clear();
+            }
+            ApplyProbeMode(true, true);
+            AppConfig cfg = GetConfig();
+            deduplicator_.SetSelfRelayPid(cfg.processProxy.enabled ? static_cast<uint32_t>(GetCurrentProcessId()) : 0);
+            if (cfg.processProxy.enabled && !stopRequested_.load(std::memory_order_acquire)) {
+                ClashCoreInfo core = ProxyApiProbe::FetchClashCoreInfo(cfg);
+                processProxy_.UpdateClashCoreInfo(core);
+                processProxy_.Stop();
+                processProxy_.ApplyConfig(cfg.processProxy, cfg.dualExcludeProcesses.empty()
+                    ? AppConfig::DefaultDualExcludeProcesses() : cfg.dualExcludeProcesses);
+            }
+        }
+        if (stopRequested_.load(std::memory_order_acquire)) break;
         FlushNow();
-        bool forcePrune = autoPruneRequested_.exchange(false) || startupPrunePending;
+        bool forcePrune = autoPruneRequested_.exchange(false, std::memory_order_acq_rel) || startupPrunePending;
         startupPrunePending = false;
         RunAutoPruneIfNeeded(forcePrune);
     }
 }
 
 void TelemetryCoordinator::FlushNow() {
+    std::lock_guard<std::mutex> flushLock(flushMutex_);
     std::unordered_map<TrafficBucketKey, TrafficMetrics, TrafficBucketKeyHash> batch;
     std::vector<ConnectionEventRow> evBatch;
     {
         std::lock_guard<std::mutex> lock(bufferMutex_);
         batch.swap(pending_);
+        inFlightPending_ = batch;
         if (!pendingEvents_.empty()) {
             evBatch.assign(std::make_move_iterator(pendingEvents_.begin()), std::make_move_iterator(pendingEvents_.end()));
             pendingEvents_.clear();
+            inFlightEvents_ = evBatch;
         }
     }
     if (!batch.empty() || !evBatch.empty()) {
@@ -803,20 +859,26 @@ void TelemetryCoordinator::FlushNow() {
         bool ok = database_.FlushBatch(batch, evBatch, CurrentLocalTimestamp());
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         lastFlushDurationMs_.store(ms, std::memory_order_relaxed);
-        if (!ok) {
-            flushFailureCount_.fetch_add(1, std::memory_order_relaxed);
+        {
             std::lock_guard<std::mutex> lock(bufferMutex_);
-            for (const auto& [k, v] : batch) {
-                auto& dst = pending_[k];
-                dst.up += v.up;
-                dst.down += v.down;
-                dst.connCount += v.connCount;
-                dst.failCount += v.failCount;
+            inFlightPending_.clear();
+            inFlightEvents_.clear();
+            if (!ok) {
+                flushFailureCount_.fetch_add(1, std::memory_order_relaxed);
+                for (const auto& [k, v] : batch) {
+                    auto& dst = pending_[k];
+                    dst.up += v.up;
+                    dst.down += v.down;
+                    dst.connCount += v.connCount;
+                    dst.failCount += v.failCount;
+                }
+                for (auto& ev : evBatch) {
+                    if (pendingEvents_.size() >= 4096) pendingEvents_.pop_front();
+                    pendingEvents_.push_back(std::move(ev));
+                }
             }
-            for (auto& ev : evBatch) {
-                if (pendingEvents_.size() >= 4096) pendingEvents_.pop_front();
-                pendingEvents_.push_back(std::move(ev));
-            }
+        }
+        if (!ok) {
             Logger::Warn("TelemetryCoordinator", "FlushBatch failed; re-queued " + std::to_string(batch.size()) + " buckets and " + std::to_string(evBatch.size()) + " events.");
         }
     }
@@ -826,10 +888,63 @@ void TelemetryCoordinator::FlushNow() {
     }
 }
 
+void TelemetryCoordinator::ClearAllHistory() {
+    std::lock_guard<std::mutex> flushLock(flushMutex_);
+    {
+        std::lock_guard<std::mutex> lock(bufferMutex_);
+        pending_.clear();
+        inFlightPending_.clear();
+        pendingEvents_.clear();
+        inFlightEvents_.clear();
+        recentDialErrors_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(rawLogMutex_);
+        liveLogs_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(snapMutex_);
+        totalExcludedEtwBytes_ = 0;
+    }
+    ProcessPathService::DrainDirtyPaths();
+    database_.ClearAllData();
+}
+
+bool TelemetryCoordinator::RestoreDatabaseFrom(const std::wstring& srcPath) {
+    std::lock_guard<std::mutex> flushLock(flushMutex_);
+    bool ok = database_.RestoreFrom(srcPath);
+    if (ok) {
+        {
+            std::lock_guard<std::mutex> lock(bufferMutex_);
+            pending_.clear();
+            inFlightPending_.clear();
+            pendingEvents_.clear();
+            inFlightEvents_.clear();
+            recentDialErrors_.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lock(rawLogMutex_);
+            liveLogs_.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lock(snapMutex_);
+            totalExcludedEtwBytes_ = 0;
+        }
+        ProcessPathService::ClearCacheAndDirtyPaths();
+        ProcessPathService::LoadPersistedPaths(database_.LoadProcessPaths());
+    }
+    return ok;
+}
+
 void TelemetryCoordinator::EmergencyFlushOnShutdown() {
     processProxy_.EmergencyStop();
     FlushNow();
     database_.CheckpointWal(true);
+}
+
+void TelemetryCoordinator::EmergencyStopOnCrash() {
+    // 崩溃处理器中仅做无锁、无 COM、无 SQLite 的驱动过滤表解除，避免宿主断网与二次死锁
+    processProxy_.EmergencyResetNdisOnly();
 }
 
 void TelemetryCoordinator::OnPowerEvent(bool resuming) {
@@ -838,20 +953,10 @@ void TelemetryCoordinator::OnPowerEvent(bool resuming) {
         database_.CheckpointWal(false);
     } else {
         {
-            std::lock_guard<std::mutex> lock(snapMutex_);
-            rateHistory_.clear();
+            std::lock_guard<std::mutex> lk(flushSleepMutex_);
+            powerResumeRequested_.store(true, std::memory_order_release);
         }
-        ApplyProbeMode(true, true);
-        AppConfig cfg = GetConfig();
-        deduplicator_.SetSelfRelayPid(cfg.processProxy.enabled ? static_cast<uint32_t>(GetCurrentProcessId()) : 0);
-        if (cfg.processProxy.enabled) {
-            // 休眠唤醒后先刷新 Clash 核心配置并平滑重建引擎（网卡尚未就绪时由引擎自动转入 WaitingForAdapter 指数退避自愈）
-            ClashCoreInfo core = ProxyApiProbe::FetchClashCoreInfo(cfg);
-            processProxy_.UpdateClashCoreInfo(core);
-            processProxy_.Stop();
-            processProxy_.ApplyConfig(cfg.processProxy, cfg.dualExcludeProcesses.empty()
-                ? AppConfig::DefaultDualExcludeProcesses() : cfg.dualExcludeProcesses);
-        }
+        flushSleepCv_.notify_all();
     }
 }
 
@@ -874,12 +979,24 @@ void TelemetryCoordinator::RunAutoPruneIfNeeded(bool force) {
 
 std::unordered_map<TrafficBucketKey, TrafficMetrics, TrafficBucketKeyHash> TelemetryCoordinator::SnapshotPending() const {
     std::lock_guard<std::mutex> lock(bufferMutex_);
-    return pending_;
+    auto out = pending_;
+    for (const auto& [k, v] : inFlightPending_) {
+        auto& dst = out[k];
+        dst.up += v.up;
+        dst.down += v.down;
+        dst.connCount += v.connCount;
+        dst.failCount += v.failCount;
+    }
+    return out;
 }
 
 std::vector<ConnectionEventRow> TelemetryCoordinator::SnapshotPendingEvents() const {
     std::lock_guard<std::mutex> lock(bufferMutex_);
-    return std::vector<ConnectionEventRow>(pendingEvents_.begin(), pendingEvents_.end());
+    std::vector<ConnectionEventRow> out;
+    out.reserve(inFlightEvents_.size() + pendingEvents_.size());
+    out.insert(out.end(), inFlightEvents_.begin(), inFlightEvents_.end());
+    out.insert(out.end(), pendingEvents_.begin(), pendingEvents_.end());
+    return out;
 }
 
 bool TelemetryCoordinator::MatchesBucketFilter(
@@ -893,9 +1010,9 @@ bool TelemetryCoordinator::MatchesBucketFilter(
     if (startEpoch.has_value() && k.hourEpoch < *startEpoch) return false;
     if (endEpoch.has_value() && k.hourEpoch > *endEpoch) return false;
     if (scope == "PROXY" && k.trafficType != "PROXY") return false;
-    if (scope == "DIRECT" && k.trafficType != "DIRECT") return false;
+    if (scope == "DIRECT" && k.trafficType != "DIRECT" && k.trafficType != "PASS") return false;
     if (scope == "SYSTEM" && k.trafficType != "SYSTEM") return false;
-    if (scope == "REJECT" && k.trafficType != "REJECT") return false;
+    if (scope == "REJECT" && k.trafficType != "REJECT" && k.trafficType != "REJECT-DROP") return false;
     if (scope == "ERROR" && m.failCount <= 0) return false;
 
     if (drill.process && !drill.process->empty() && k.process != *drill.process) return false;
@@ -1215,7 +1332,7 @@ std::vector<HourlyTrendPoint> TelemetryCoordinator::QueryTimeSeriesMerged(
         if (k.trafficType == "PROXY") pt.proxyBytes += v.up + v.down;
         else if (k.trafficType == "DIRECT" || k.trafficType == "PASS") pt.directBytes += v.up + v.down;
         else if (k.trafficType == "SYSTEM") pt.systemBytes += v.up + v.down;
-        else if (k.trafficType == "REJECT") pt.rejectBytes += v.up + v.down;
+        else if (k.trafficType == "REJECT" || k.trafficType == "REJECT-DROP") pt.rejectBytes += v.up + v.down;
     }
 
     std::sort(series.begin(), series.end(), [](const HourlyTrendPoint& a, const HourlyTrendPoint& b) {
@@ -1235,6 +1352,21 @@ std::vector<AggregateRow> TelemetryCoordinator::QueryTopByDimensionMerged(
     auto rows = database_.QueryTopByDimensionEpoch(dimension, startEpoch, endEpoch, scope, searchKeyword, drill, limit);
     auto pend = SnapshotPending();
     if (pend.empty()) return rows;
+
+    // 保留 DB 查询时的全局分母基准（避免有搜索或 limit 截断时因内存合并导致占比抖动跳到 100%）
+    double impliedDbGrandTotal = 0.0;
+    for (const auto& r : rows) {
+        if (r.sharePercent > 0.0001 && r.TotalBytes() > 0) {
+            impliedDbGrandTotal = static_cast<double>(r.TotalBytes()) * 100.0 / r.sharePercent;
+            break;
+        }
+    }
+    int64_t pendingAllScopeDelta = 0;
+    for (const auto& [k, v] : pend) {
+        if (MatchesBucketFilter(k, v, startEpoch, endEpoch, scope, {}, drill)) {
+            pendingAllScopeDelta += v.up + v.down;
+        }
+    }
 
     // 若内存存在增量，做轻量补充合并并重新排序
     std::unordered_map<std::string, size_t> nameMap;
@@ -1301,11 +1433,14 @@ std::vector<AggregateRow> TelemetryCoordinator::QueryTopByDimensionMerged(
         if (limit > 0 && static_cast<int>(rows.size()) > limit) {
             rows.resize(static_cast<size_t>(limit));
         }
-        int64_t total = 0;
-        for (const auto& r : rows) total += r.TotalBytes();
-        if (total > 0) {
+        int64_t rowSum = 0;
+        for (const auto& r : rows) rowSum += r.TotalBytes();
+        double denom = (impliedDbGrandTotal > 0.0)
+            ? std::max<double>(static_cast<double>(rowSum), impliedDbGrandTotal + static_cast<double>(pendingAllScopeDelta))
+            : static_cast<double>(rowSum);
+        if (denom > 0.0) {
             for (auto& r : rows) {
-                r.sharePercent = static_cast<double>(r.TotalBytes()) * 100.0 / static_cast<double>(total);
+                r.sharePercent = static_cast<double>(r.TotalBytes()) * 100.0 / denom;
             }
         }
     }
@@ -1322,6 +1457,20 @@ std::vector<ProcessTreeNode> TelemetryCoordinator::QueryProcessTreeMerged(
     auto nodes = database_.QueryProcessTreeEpoch(startEpoch, endEpoch, scope, searchKeyword, drill, limit);
     auto pend = SnapshotPending();
     if (pend.empty()) return nodes;
+
+    double impliedDbGrandTotal = 0.0;
+    for (const auto& n : nodes) {
+        if (n.sharePercent > 0.0001 && n.TotalBytes() > 0) {
+            impliedDbGrandTotal = static_cast<double>(n.TotalBytes()) * 100.0 / n.sharePercent;
+            break;
+        }
+    }
+    int64_t pendingAllScopeDelta = 0;
+    for (const auto& [k, v] : pend) {
+        if (MatchesBucketFilter(k, v, startEpoch, endEpoch, scope, {}, drill)) {
+            pendingAllScopeDelta += v.up + v.down;
+        }
+    }
 
     std::unordered_map<std::string, size_t> pMap;
     for (size_t i = 0; i < nodes.size(); ++i) pMap[nodes[i].process] = i;
@@ -1353,7 +1502,8 @@ std::vector<ProcessTreeNode> TelemetryCoordinator::QueryProcessTreeMerged(
         std::string hDisp = k.host.empty() ? k.destIp : k.host;
         bool foundChild = false;
         for (auto& ch : node.children) {
-            if (ch.HostDisplay() == hDisp && ch.destIp == k.destIp && ch.destPort == k.destPort && ch.outbound == k.outbound) {
+            if (ch.HostDisplay() == hDisp && ch.destIp == k.destIp && ch.destPort == k.destPort &&
+                ch.outbound == k.outbound && ch.trafficType == k.trafficType) {
                 ch.uploadBytes += v.up;
                 ch.downloadBytes += v.down;
                 ch.connCount += v.connCount;
@@ -1401,10 +1551,13 @@ std::vector<ProcessTreeNode> TelemetryCoordinator::QueryProcessTreeMerged(
         if (limit > 0 && static_cast<int>(nodes.size()) > limit) {
             nodes.resize(static_cast<size_t>(limit));
         }
-        int64_t total = 0;
-        for (const auto& n : nodes) total += n.TotalBytes();
+        int64_t nodeSum = 0;
+        for (const auto& n : nodes) nodeSum += n.TotalBytes();
+        double denom = (impliedDbGrandTotal > 0.0)
+            ? std::max<double>(static_cast<double>(nodeSum), impliedDbGrandTotal + static_cast<double>(pendingAllScopeDelta))
+            : static_cast<double>(nodeSum);
         for (auto& n : nodes) {
-            n.sharePercent = total > 0 ? (static_cast<double>(n.TotalBytes()) * 100.0 / static_cast<double>(total)) : 0.0;
+            n.sharePercent = denom > 0.0 ? (static_cast<double>(n.TotalBytes()) * 100.0 / denom) : 0.0;
             std::sort(n.children.begin(), n.children.end(), [isErrorScope](const CombinedTrafficRow& a, const CombinedTrafficRow& b) {
                 if (isErrorScope) {
                     if (a.failCount != b.failCount) return a.failCount > b.failCount;
@@ -1415,8 +1568,15 @@ std::vector<ProcessTreeNode> TelemetryCoordinator::QueryProcessTreeMerged(
                 if (a.failCount != b.failCount) return a.failCount > b.failCount;
                 return a.connCount > b.connCount;
             });
+            std::unordered_map<std::string, int64_t> obTotals;
             for (auto& ch : n.children) {
-                ch.sharePercent = total > 0 ? (static_cast<double>(ch.TotalBytes()) * 100.0 / static_cast<double>(total)) : 0.0;
+                ch.sharePercent = denom > 0.0 ? (static_cast<double>(ch.TotalBytes()) * 100.0 / denom) : 0.0;
+                if (!ch.outbound.empty()) obTotals[ch.outbound] += ch.TotalBytes();
+            }
+            if (!obTotals.empty() && n.TotalBytes() > 0) {
+                std::vector<std::pair<std::string, int64_t>> obItems(obTotals.begin(), obTotals.end());
+                TrafficDatabase::FormatOutboundDistribution(obItems, n.TotalBytes(), n.outboundSummary, n.outboundTooltip);
+                if (!obItems.empty()) n.primaryOutbound = obItems.front().first;
             }
         }
     }
@@ -1547,7 +1707,7 @@ std::vector<ProxyLogEntry> TelemetryCoordinator::QueryUnifiedLogsMerged(
     bool includeDbHistory = !EqualsIgnoreCase(levelFilter, "DEBUG") && (minSeq == 0) && (minEpoch == 0);
     if (includeDbHistory) {
         int dbLimit = std::max(200, limit);
-        auto dbEvents = database_.QueryConnectionEventsEpoch(startEpoch, endEpoch, scope, searchKeyword, drill, dbLimit);
+        auto dbEvents = database_.QueryConnectionEventsEpoch(startEpoch, endEpoch, scope, searchKeyword, drill, dbLimit, levelFilter);
         auto pendEvents = SnapshotPendingEvents();
         for (const auto& pe : pendEvents) {
             if (MatchesEventFilter(pe, startEpoch, endEpoch, scope, searchKeyword, drill)) {
@@ -1637,6 +1797,46 @@ std::vector<WatchStatRow> TelemetryCoordinator::ComputeWatchStatsEpoch(
     }
 
     AppConfig cfg = GetConfig();
+    bool needTodayQuota = false;
+    for (const auto& rule : cfg.watchRules) {
+        if (rule.enabled && rule.dailyQuotaBytes > 0) {
+            needTodayQuota = true;
+            break;
+        }
+    }
+    std::vector<DetailedFlowRow> todayFlows;
+    std::vector<ParsedIp> parsedTodayIps;
+    if (needTodayQuota) {
+        SYSTEMTIME td = LocalDateFromOffsetDays(0);
+        int64_t todayStart = FloorToHourEpoch(LocalSystemTimeToUtcEpoch(td));
+        todayFlows = database_.QueryDetailedFlowsEpoch(todayStart, std::nullopt, "ALL", {});
+        for (const auto& [k, v] : pend) {
+            if (k.hourEpoch < todayStart) continue;
+            DetailedFlowRow f;
+            f.source = k.source;
+            f.trafficType = k.trafficType;
+            f.process = k.process;
+            f.host = k.host;
+            f.destIp = k.destIp;
+            f.destPort = k.destPort;
+            f.protocol = k.protocol;
+            f.rule = k.rule;
+            f.outbound = k.outbound;
+            f.sourceIp = k.sourceIp;
+            f.inboundPort = k.inboundPort;
+            f.inboundType = k.inboundType;
+            f.uploadBytes = v.up;
+            f.downloadBytes = v.down;
+            f.connCount = v.connCount;
+            f.failCount = v.failCount;
+            todayFlows.push_back(std::move(f));
+        }
+        parsedTodayIps.reserve(todayFlows.size());
+        for (const auto& f : todayFlows) {
+            parsedTodayIps.push_back(ParsedIp::Parse(f.destIp));
+        }
+    }
+
     std::vector<WatchStatRow> rows;
     rows.reserve(cfg.watchRules.size());
 
@@ -1656,12 +1856,20 @@ std::vector<WatchStatRow> TelemetryCoordinator::ComputeWatchStatsEpoch(
                 stat.downloadBytes += f.downloadBytes;
             }
         }
+        if (rule.dailyQuotaBytes > 0) {
+            for (size_t i = 0; i < todayFlows.size(); ++i) {
+                const auto& f = todayFlows[i];
+                if (compiled.MatchesParsed(parsedTodayIps[i], f.destPort, f.protocol, f.process, f.host, f.outbound)) {
+                    stat.todayTotalBytes += f.TotalBytes();
+                }
+            }
+        }
         for (size_t i = 0; i < liveConnections.size(); ++i) {
             const auto& c = liveConnections[i];
             if (scope == "PROXY" && c.trafficType != "PROXY") continue;
-            if (scope == "DIRECT" && c.trafficType != "DIRECT") continue;
+            if (scope == "DIRECT" && c.trafficType != "DIRECT" && c.trafficType != "PASS") continue;
             if (scope == "SYSTEM" && c.trafficType != "SYSTEM") continue;
-            if (scope == "REJECT" && c.trafficType != "REJECT") continue;
+            if (scope == "REJECT" && c.trafficType != "REJECT" && c.trafficType != "REJECT-DROP") continue;
             if (compiled.MatchesParsed(parsedLiveIps[i], c.destPort, c.protocol, c.process, c.host, c.outbound)) {
                 stat.liveDownloadBps += c.downloadRateBps;
                 stat.liveUploadBps += c.uploadRateBps;
@@ -1674,7 +1882,7 @@ std::vector<WatchStatRow> TelemetryCoordinator::ComputeWatchStatsEpoch(
         if (rule.rateAlertBps > 0 && (stat.liveDownloadBps + stat.liveUploadBps) >= rule.rateAlertBps) {
             stat.rateAlertActive = true;
         }
-        if (rule.dailyQuotaBytes > 0 && stat.TotalBytes() >= rule.dailyQuotaBytes) {
+        if (rule.dailyQuotaBytes > 0 && stat.todayTotalBytes >= rule.dailyQuotaBytes) {
             stat.quotaAlertActive = true;
         }
         rows.push_back(std::move(stat));
@@ -1689,6 +1897,28 @@ std::vector<DetailedFlowRow> TelemetryCoordinator::GetWatchMatchedFlowsEpoch(
     std::optional<int64_t> endEpoch,
     const std::string& scope) const {
     auto flows = database_.QueryDetailedFlowsEpoch(startEpoch, endEpoch, scope, {});
+    auto pend = SnapshotPending();
+    for (const auto& [k, v] : pend) {
+        if (!MatchesBucketFilter(k, v, startEpoch, endEpoch, scope, {}, {})) continue;
+        DetailedFlowRow f;
+        f.source = k.source;
+        f.trafficType = k.trafficType;
+        f.process = k.process;
+        f.host = k.host;
+        f.destIp = k.destIp;
+        f.destPort = k.destPort;
+        f.protocol = k.protocol;
+        f.rule = k.rule;
+        f.outbound = k.outbound;
+        f.sourceIp = k.sourceIp;
+        f.inboundPort = k.inboundPort;
+        f.inboundType = k.inboundType;
+        f.uploadBytes = v.up;
+        f.downloadBytes = v.down;
+        f.connCount = v.connCount;
+        f.failCount = v.failCount;
+        flows.push_back(std::move(f));
+    }
     CompiledWatchRule compiled(rule);
     std::vector<DetailedFlowRow> matched;
     for (auto& f : flows) {
@@ -1942,7 +2172,7 @@ std::vector<RunningProcessEntry> TelemetryCoordinator::ListRunningProcesses() co
 
             std::wstring wPath = QueryPidDosPathFast(pe.th32ProcessID, fnNt, dosMap);
             if (wPath.empty()) {
-                wPath = ProcessPathService::ResolveProcessPath(name);
+                wPath = ProcessPathService::LookupCachedPathOnly(name);
             }
             std::string fullPath = TrimAscii(WideToUtf8(wPath));
             std::string procKey = ProcessPathService::NormalizeProcessKey(name);

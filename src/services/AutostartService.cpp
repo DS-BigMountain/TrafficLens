@@ -4,6 +4,7 @@
 #include <oleauto.h>
 #include <taskschd.h>
 #include <string>
+#include <vector>
 
 namespace tl {
 
@@ -30,9 +31,41 @@ struct ComPtr {
 };
 
 std::wstring GetCurrentExePath() {
-    wchar_t buf[MAX_PATH]{};
-    DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    return len > 0 ? std::wstring(buf, len) : std::wstring();
+    DWORD cap = MAX_PATH;
+    while (cap <= 32768) {
+        std::vector<wchar_t> buf(cap, L'\0');
+        DWORD len = GetModuleFileNameW(nullptr, buf.data(), cap);
+        if (len == 0) return {};
+        if (len < cap - 1 && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            return std::wstring(buf.data(), len);
+        }
+        cap *= 2;
+    }
+    return {};
+}
+
+std::wstring GetCurrentUserQualifiedName() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return {};
+    DWORD needed = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+    std::wstring result;
+    if (needed > 0) {
+        std::vector<uint8_t> buf(needed);
+        if (GetTokenInformation(token, TokenUser, buf.data(), needed, &needed)) {
+            auto* tu = reinterpret_cast<const TOKEN_USER*>(buf.data());
+            wchar_t name[256]{};
+            wchar_t dom[256]{};
+            DWORD nLen = 256, dLen = 256;
+            SID_NAME_USE use = SidTypeUnknown;
+            if (LookupAccountSidW(nullptr, tu->User.Sid, name, &nLen, dom, &dLen, &use)) {
+                if (dLen > 0) result = std::wstring(dom, dLen) + L"\\" + std::wstring(name, nLen);
+                else result = std::wstring(name, nLen);
+            }
+        }
+    }
+    CloseHandle(token);
+    return result;
 }
 
 bool IsRunKeyEnabled() {
@@ -45,22 +78,25 @@ bool IsRunKeyEnabled() {
     return ok;
 }
 
-void SetRunKey(bool enabled) {
+bool SetRunKey(bool enabled) {
     HKEY hKey = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS)
-        return;
+        return false;
+    bool ok = false;
     if (enabled) {
         std::wstring exe = GetCurrentExePath();
         if (!exe.empty()) {
             std::wstring val = L"\"" + exe + L"\" --minimized";
-            RegSetValueExW(hKey, kValueName, 0, REG_SZ,
+            ok = (RegSetValueExW(hKey, kValueName, 0, REG_SZ,
                 reinterpret_cast<const BYTE*>(val.c_str()),
-                static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t)));
+                static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
         }
     } else {
-        RegDeleteValueW(hKey, kValueName);
+        LSTATUS st = RegDeleteValueW(hKey, kValueName);
+        ok = (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND);
     }
     RegCloseKey(hKey);
+    return ok;
 }
 
 bool ConfigureScheduledTask(bool create, const std::wstring& exePath) {
@@ -95,8 +131,13 @@ bool ConfigureScheduledTask(bool create, const std::wstring& exePath) {
         regInfo->put_Author(author);
     }
 
+    std::wstring currentUser = GetCurrentUserQualifiedName();
     ComPtr<IPrincipal> principal;
     if (SUCCEEDED(task->get_Principal(&principal))) {
+        if (!currentUser.empty()) {
+            BstrGuard userB(currentUser.c_str());
+            principal->put_UserId(userB);
+        }
         principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN);
         principal->put_RunLevel(TASK_RUNLEVEL_HIGHEST);
     }
@@ -117,6 +158,10 @@ bool ConfigureScheduledTask(bool create, const std::wstring& exePath) {
         if (SUCCEEDED(triggers->Create(TASK_TRIGGER_LOGON, &trigger))) {
             ComPtr<ILogonTrigger> logonTrig;
             if (SUCCEEDED(trigger->QueryInterface(IID_ILogonTrigger, reinterpret_cast<void**>(&logonTrig)))) {
+                if (!currentUser.empty()) {
+                    BstrGuard userB(currentUser.c_str());
+                    logonTrig->put_UserId(userB);
+                }
                 BstrGuard delay(L"PT5S");
                 logonTrig->put_Delay(delay);
             }
@@ -155,9 +200,9 @@ bool ConfigureScheduledTask(bool create, const std::wstring& exePath) {
     return true;
 }
 
-} // namespace
-
-bool AutostartService::IsElevatedTaskEnabled() {
+bool QueryElevatedTaskInfo(bool& outEnabled, std::wstring& outExePath) {
+    outEnabled = false;
+    outExePath.clear();
     ComPtr<ITaskService> svc;
     if (FAILED(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_ITaskService, reinterpret_cast<void**>(&svc)))) {
         return false;
@@ -170,7 +215,38 @@ bool AutostartService::IsElevatedTaskEnabled() {
     if (FAILED(svc->GetFolder(rootPath, &rootFolder))) return false;
     ComPtr<IRegisteredTask> regTask;
     BstrGuard taskName(kTaskName);
-    return SUCCEEDED(rootFolder->GetTask(taskName, &regTask)) && static_cast<bool>(regTask);
+    if (FAILED(rootFolder->GetTask(taskName, &regTask)) || !regTask) return false;
+
+    VARIANT_BOOL enabled = VARIANT_FALSE;
+    if (SUCCEEDED(regTask->get_Enabled(&enabled))) {
+        outEnabled = (enabled == VARIANT_TRUE);
+    }
+    ComPtr<ITaskDefinition> def;
+    if (SUCCEEDED(regTask->get_Definition(&def)) && def) {
+        ComPtr<IActionCollection> actions;
+        if (SUCCEEDED(def->get_Actions(&actions)) && actions) {
+            ComPtr<IAction> act;
+            if (SUCCEEDED(actions->get_Item(1, &act)) && act) {
+                ComPtr<IExecAction> exec;
+                if (SUCCEEDED(act->QueryInterface(IID_IExecAction, reinterpret_cast<void**>(&exec))) && exec) {
+                    BSTR p = nullptr;
+                    if (SUCCEEDED(exec->get_Path(&p)) && p) {
+                        outExePath.assign(p, SysStringLen(p));
+                        SysFreeString(p);
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool AutostartService::IsElevatedTaskEnabled() {
+    bool enabled = false;
+    std::wstring path;
+    return QueryElevatedTaskInfo(enabled, path) && enabled;
 }
 
 bool AutostartService::IsEnabled() {
@@ -179,9 +255,9 @@ bool AutostartService::IsEnabled() {
 
 bool AutostartService::SetEnabled(bool enabled, bool elevatedTask) {
     if (!enabled) {
-        SetRunKey(false);
-        ConfigureScheduledTask(false, {});
-        return true;
+        bool runOk = SetRunKey(false);
+        bool taskOk = ConfigureScheduledTask(false, {});
+        return runOk && taskOk;
     }
 
     std::wstring exe = GetCurrentExePath();
@@ -189,16 +265,15 @@ bool AutostartService::SetEnabled(bool enabled, bool elevatedTask) {
 
     if (elevatedTask) {
         if (ConfigureScheduledTask(true, exe)) {
-            SetRunKey(false); // 避免双重启动
+            SetRunKey(false);
             return true;
         }
-        // 非管理员态注册计划任务失败时，安全降级为标准 Run 键并告知调用方
-        SetRunKey(true);
         return false;
     } else {
-        ConfigureScheduledTask(false, {});
-        SetRunKey(true);
-        return true;
+        if (!ConfigureScheduledTask(false, {})) {
+            return false;
+        }
+        return SetRunKey(true);
     }
 }
 
@@ -206,8 +281,12 @@ void AutostartService::SyncExecutablePathIfEnabled() {
     std::wstring exe = GetCurrentExePath();
     if (exe.empty()) return;
 
-    if (IsElevatedTaskEnabled()) {
-        ConfigureScheduledTask(true, exe);
+    bool taskEnabled = false;
+    std::wstring taskExePath;
+    if (QueryElevatedTaskInfo(taskEnabled, taskExePath) && taskEnabled) {
+        if (_wcsicmp(taskExePath.c_str(), exe.c_str()) != 0) {
+            ConfigureScheduledTask(true, exe);
+        }
     }
 
     if (!IsRunKeyEnabled()) return;
@@ -216,14 +295,19 @@ void AutostartService::SyncExecutablePathIfEnabled() {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_READ | KEY_SET_VALUE, &hKey) != ERROR_SUCCESS)
         return;
 
-    wchar_t curBuf[MAX_PATH * 2]{};
-    DWORD curSize = sizeof(curBuf);
+    DWORD curSize = 0;
     DWORD type = 0;
-    if (RegQueryValueExW(hKey, kValueName, nullptr, &type, reinterpret_cast<BYTE*>(curBuf), &curSize) == ERROR_SUCCESS && type == REG_SZ) {
-        if (_wcsicmp(curBuf, expected.c_str()) != 0) {
-            RegSetValueExW(hKey, kValueName, 0, REG_SZ,
-                reinterpret_cast<const BYTE*>(expected.c_str()),
-                static_cast<DWORD>((expected.size() + 1) * sizeof(wchar_t)));
+    if (RegQueryValueExW(hKey, kValueName, nullptr, &type, nullptr, &curSize) == ERROR_SUCCESS &&
+        type == REG_SZ && curSize > 0 && curSize <= 65536) {
+        std::vector<wchar_t> curBuf((curSize / sizeof(wchar_t)) + 2, L'\0');
+        DWORD readBytes = curSize;
+        if (RegQueryValueExW(hKey, kValueName, nullptr, &type, reinterpret_cast<BYTE*>(curBuf.data()), &readBytes) == ERROR_SUCCESS) {
+            curBuf[readBytes / sizeof(wchar_t)] = L'\0';
+            if (_wcsicmp(curBuf.data(), expected.c_str()) != 0) {
+                RegSetValueExW(hKey, kValueName, 0, REG_SZ,
+                    reinterpret_cast<const BYTE*>(expected.c_str()),
+                    static_cast<DWORD>((expected.size() + 1) * sizeof(wchar_t)));
+            }
         }
     }
     RegCloseKey(hKey);

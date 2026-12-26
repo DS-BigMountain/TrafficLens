@@ -56,6 +56,11 @@ private:
         uint32_t maskHostOrder = 0;
     };
 
+    struct TunSubnetV6 {
+        std::array<uint8_t, 16> network{};
+        uint8_t prefixLen = 0;
+    };
+
     std::atomic<uint32_t> activeProxyPid_{ 0 };
     std::atomic<uint32_t> selfRelayPid_{ 0 };
     std::atomic<bool> proxyConnected_{ false };
@@ -65,6 +70,7 @@ private:
     mutable std::mutex mutex_;
     std::unordered_set<std::string> excludedProcessNames_;
     std::vector<TunSubnetV4> tunSubnetsV4_;
+    std::vector<TunSubnetV6> tunSubnetsV6_;
     RedirectedPortPredicate redirectedPortPred_;
     std::chrono::steady_clock::time_point lastTunRefresh_{};
 };

@@ -98,9 +98,11 @@ void SparklineChart::Draw(
         g.DrawCurve(&linePen, pts.data(), static_cast<INT>(pts.size()), 0.25f);
     };
 
-    // 无彩色干扰的明度层级曲线：下载采用加粗深色实线，上传采用细体中性灰线（蓝绿色专留给代理/直连语义）
+    Gdiplus::GraphicsState savedState = g.Save();
+    g.SetClip(Gdiplus::RectF(x, y, w, std::max(1.0f, botY - y + 1.0f)), Gdiplus::CombineModeIntersect);
     drawSeries(upVals,   th.textSecondary, th.isDark ? 14 : 10, 1.25f * sf, false);
     drawSeries(downVals, th.textPrimary,   th.isDark ? 36 : 22, 1.90f * sf, false);
+    g.Restore(savedState);
 
     // 右上角峰值标尺文本
     std::wstring peakTxt = FormatRateW(static_cast<int64_t>(peak));

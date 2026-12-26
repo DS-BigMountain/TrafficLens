@@ -7,10 +7,13 @@
 #include "../Theme.h"
 #include "../widgets/VirtualListView.h"
 #include <windows.h>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 
@@ -119,6 +122,63 @@ struct RowActionTarget {
     std::string outbound;
 };
 
+// 生命周期隔离的跨线程 UI 派发桥：由 MainWindow 持有 shared_ptr，后台任务仅捕获 shared_ptr，
+// 杜绝后台线程回调时对已释放 MainWindow/View 裸指针的 UAF 访问。
+struct UiDispatchBridge {
+    static constexpr UINT WM_UI_DISPATCH = WM_APP + 201;
+
+    std::shared_ptr<LifecycleGuard::Token> token;
+    std::mutex mutex;
+    std::deque<std::function<void()>> queue;
+    HWND hwnd = nullptr;
+
+    explicit UiDispatchBridge(std::shared_ptr<LifecycleGuard::Token> tok)
+        : token(std::move(tok)) {}
+
+    void Attach(HWND h) {
+        std::lock_guard<std::mutex> lock(mutex);
+        hwnd = h;
+    }
+
+    void Detach() {
+        if (token) token->Invalidate();
+        std::lock_guard<std::mutex> lock(mutex);
+        hwnd = nullptr;
+        queue.clear();
+    }
+
+    bool IsAlive() const {
+        return token && token->IsAlive();
+    }
+
+    void Post(std::function<void()> fn) {
+        if (!token || !fn) return;
+        token->WithAlive([this, f = std::move(fn)]() mutable {
+            HWND target = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                queue.push_back(std::move(f));
+                target = hwnd;
+            }
+            if (target && IsWindow(target)) {
+                PostMessageW(target, WM_UI_DISPATCH, 0, 0);
+            }
+        });
+    }
+
+    void Drain() {
+        std::deque<std::function<void()>> batch;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            batch.swap(queue);
+        }
+        for (auto& fn : batch) {
+            if (!token || !token->IsAlive()) break;
+            if (fn) fn();
+        }
+    }
+};
+
 struct ViewHost {
     HWND hwnd = nullptr;
     HINSTANCE hInst = nullptr;
@@ -129,7 +189,35 @@ struct ViewHost {
     ProcessIconService* iconService = nullptr;
     UiSessionState* state = nullptr;
     std::shared_ptr<LifecycleGuard::Token> lifecycleToken;
+    std::shared_ptr<UiDispatchBridge> uiBridge;
     bool isAdmin = false;
+
+    // 统一受保护异步调度：bgWork 在工作线程仅接收 TelemetryCoordinator&（零裸 View/MainWindow 指针捕获），
+    // uiApply 仅在窗口生命周期有效时回到 UI 线程安全执行。
+    template <typename BgFn, typename UiFn>
+    void RunGuarded(TaskLane lane, bool latestOnly, BgFn&& bgWork, UiFn&& uiApply) const {
+        if (!runner || !coordinator || !uiBridge) return;
+        auto bridge = uiBridge;
+        TelemetryCoordinator* coord = coordinator;
+        auto job = [bridge, coord,
+                    bg = std::forward<BgFn>(bgWork),
+                    ui = std::forward<UiFn>(uiApply)]() mutable {
+            if (!bridge->IsAlive()) return;
+            if constexpr (std::is_void_v<std::invoke_result_t<BgFn&, TelemetryCoordinator&>>) {
+                bg(*coord);
+                if (!bridge->IsAlive()) return;
+                bridge->Post(std::move(ui));
+            } else {
+                auto result = bg(*coord);
+                if (!bridge->IsAlive()) return;
+                bridge->Post([ui = std::move(ui), res = std::move(result)]() mutable {
+                    ui(std::move(res));
+                });
+            }
+        };
+        if (latestOnly) runner->PostLatest(lane, std::move(job));
+        else runner->Post(lane, std::move(job));
+    }
 
     std::function<void(std::function<void()>)> postToUi;
     std::function<void(int nav)> onNavigate;

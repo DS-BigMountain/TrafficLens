@@ -40,6 +40,7 @@ public:
     void UpdateProxyRuntimeInfo(const ProxyRuntimeInfo& info);
     void Stop();
     void EmergencyStop();
+    void EmergencyResetNdisOnly() noexcept;
 
     bool IsRunning() const { return running_.load(std::memory_order_relaxed); }
     ProcessProxyStats GetStats() const;
@@ -212,6 +213,45 @@ private:
         std::chrono::steady_clock::time_point expireAt{};
     };
 
+    struct FragDropKeyV4 {
+        uint32_t srcIp = 0;
+        uint32_t dstIp = 0;
+        uint16_t ipId = 0;
+        uint8_t proto = 0;
+        bool operator==(const FragDropKeyV4& o) const noexcept {
+            return srcIp == o.srcIp && dstIp == o.dstIp && ipId == o.ipId && proto == o.proto;
+        }
+    };
+
+    struct FragDropKeyV4Hash {
+        size_t operator()(const FragDropKeyV4& k) const noexcept {
+            uint64_t h = (static_cast<uint64_t>(k.srcIp) << 32) ^ k.dstIp;
+            h ^= (static_cast<uint64_t>(k.ipId) << 8) | k.proto;
+            return static_cast<size_t>(h * 11400714819323198485ULL);
+        }
+    };
+
+    struct FragDropKeyV6 {
+        std::array<uint8_t, 16> srcIp{};
+        std::array<uint8_t, 16> dstIp{};
+        uint32_t fragId = 0;
+        bool operator==(const FragDropKeyV6& o) const noexcept {
+            return fragId == o.fragId && srcIp == o.srcIp && dstIp == o.dstIp;
+        }
+    };
+
+    struct FragDropKeyV6Hash {
+        size_t operator()(const FragDropKeyV6& k) const noexcept {
+            uint64_t h = k.fragId;
+            for (int i = 0; i < 4; ++i) {
+                uint64_t w = 0;
+                std::memcpy(&w, (i < 2 ? k.srcIp.data() : k.dstIp.data()) + (i % 2) * 8, 8);
+                h ^= w + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+
     struct BoundAdapter {
         HANDLE handle = nullptr;
         HANDLE packetEvent = nullptr;
@@ -219,10 +259,13 @@ private:
         uint16_t mtu = 1500;
         std::string name;
         std::unordered_map<LocalEndpointKey, UdpBypassCacheEntry, LocalEndpointKeyHash> udpBypassCache; // 线程独占，零锁负缓存
+        std::unordered_map<FragDropKeyV4, std::chrono::steady_clock::time_point, FragDropKeyV4Hash> droppedFragV4;
+        std::unordered_map<FragDropKeyV6, std::chrono::steady_clock::time_point, FragDropKeyV6Hash> droppedFragV6;
         std::thread worker;
     };
 
     struct TcpNatEntry {
+        uint64_t flowId = 0;
         bool isIpv6 = false;
         std::array<uint8_t, 16> origSrcIp{};
         std::array<uint8_t, 16> origDstIp{};
@@ -241,6 +284,7 @@ private:
 
     struct TcpHandshakeTask {
         SOCKET clientSock = INVALID_SOCKET;
+        uint64_t flowId = 0;
         bool isIpv6 = false;
         std::array<uint8_t, 16> localIp{};
         std::array<uint8_t, 16> peerIp{};
@@ -251,6 +295,7 @@ private:
         SOCKET clientSock = INVALID_SOCKET;
         SOCKET proxySock = INVALID_SOCKET;
         LocalEndpointKey natKey{};
+        uint64_t flowId = 0;
         uint16_t relayLocalPort = 0;
         std::string ruleId;
         std::string groupId;
@@ -301,12 +346,21 @@ private:
         uint16_t clientPort = 0; // host order
         uint16_t socksPortOverride = 0; // 0 = 全局网关端口；>0 = 策略分组专属端口
         uint64_t ruleGen = 0;
+        bool proxyUdp = true;
+        bool proxyDns = true;
         uint32_t pid = 0;
         uint64_t createTime = 0;
         std::string ruleId;
         std::string groupId;
         std::string processName;
         std::string processPath;
+
+        struct DnsRewriteRecord {
+            bool rewrittenIpv6 = false;
+            std::array<uint8_t, 16> rewrittenIp{};
+            uint16_t rewrittenPort = 53;
+            std::array<uint8_t, 16> origIp{};
+        };
 
         std::mutex ioMutex;
         SOCKET ctrlSock = INVALID_SOCKET;
@@ -320,12 +374,8 @@ private:
         bool activeCounted = false;
         std::array<uint8_t, 16> lastDstIp{};
         uint16_t lastDstPort = 0;
-        // DNS 重写映射（rewrittenIp:rewrittenPort -> origDnsIp:53）及域名到目标 IP 映射（修复 ATYP=0x03 多目标回包）
-        bool hasDnsRewrite = false;
-        bool dnsRewriteIpv6 = false;
-        std::array<uint8_t, 16> dnsOrigIp{};
-        std::array<uint8_t, 16> dnsRewrittenIp{};
-        uint16_t dnsRewrittenPort = 53;
+        // DNS 重写映射表（支持多目标局域网 DNS 还原）及域名到目标 IP 映射（修复 ATYP=0x03 多目标回包）
+        std::vector<DnsRewriteRecord> dnsRewrites;
         std::unordered_map<std::string, std::array<uint8_t, 16>> domainToOrigIp;
         std::deque<PendingUdpPacket> pendingQueue;
         std::chrono::steady_clock::time_point lastActivity;
@@ -345,6 +395,7 @@ private:
     static constexpr size_t kTcpHandshakeWorkerCount = 16;
     static constexpr size_t kTcpPumpShardCount = 8;
     static constexpr int kMaxActiveTcpFlows = 1024;
+    static constexpr size_t kMaxActiveUdpSessions = 512;
     static constexpr size_t kMaxPendingHandshakes = 512;
     static constexpr size_t kMaxPendingUdpSetups = 512;
 
@@ -359,6 +410,8 @@ private:
     std::vector<CompiledRule> compiledRules_;
     std::unordered_set<std::string> excludedCoreNames_;
     std::atomic<uint64_t> ruleGeneration_{ 1 };
+    std::atomic<uint64_t> configGeneration_{ 1 };
+    std::atomic<uint64_t> nextTcpFlowId_{ 1 };
 
     std::atomic<bool> running_{ false };
     std::atomic<bool> stopRequested_{ false };
@@ -401,6 +454,12 @@ private:
     HANDLE stopEvent_ = nullptr;
     HANDLE adapterChangeEvent_ = nullptr;
     std::vector<std::unique_ptr<BoundAdapter>> boundAdapters_;
+    std::array<std::atomic<HANDLE>, ndisrd::kAdapterListSize> boundAdapterHandles_{};
+    std::atomic<size_t> boundAdapterHandleCount_{ 0 };
+    mutable std::mutex driverCacheMutex_;
+    ProcessProxyDriverStatus cachedDriverStatus_{};
+    bool cachedDriverStatusValid_ = false;
+    std::chrono::steady_clock::time_point lastDriverStatusRefresh_{};
     std::atomic<bool> rebindRequested_{ false };
     std::atomic<bool> healthProbeRequested_{ false };
     std::atomic<bool> hasCompiledRules_{ false };
@@ -484,6 +543,7 @@ private:
     mutable std::mutex udpMutex_;
     std::unordered_map<LocalEndpointKey, std::shared_ptr<UdpSession>, LocalEndpointKeyHash> udpSessions_;
     std::deque<std::shared_ptr<UdpSession>> udpSetupQueue_;
+    std::vector<std::shared_ptr<UdpSession>> udpRetiredSessions_;
     std::condition_variable udpSetupCv_;
 
     std::mutex gcSleepMutex_;
@@ -493,6 +553,8 @@ private:
     std::unordered_set<SOCKET> activeRelaySockets_;
 
     // 配置编译、网关解析与驱动过滤表
+    void WakeSupervisor();
+    void RefreshCachedDriverStatus();
     void CompileRulesLocked();
     std::pair<std::string, int> ResolveEffectiveGatewayLocked(bool& outAutoDetected, std::string* outError = nullptr) const;
     void SetState(ProcessProxyState st, const std::string& key, const std::string& detail = {});
@@ -601,6 +663,7 @@ private:
         const uint8_t* payload,
         size_t payloadLen);
     void InjectInboundUdpReply(const std::shared_ptr<UdpSession>& sess, const uint8_t* socksPacket, size_t len);
+    void RequestCloseUdpSession(const std::shared_ptr<UdpSession>& sess);
     void CloseUdpSessionSockets(const std::shared_ptr<UdpSession>& sess);
 
     void RegisterAttribution(bool isUdp, uint16_t localPort, const std::string& proc, const std::string& path);

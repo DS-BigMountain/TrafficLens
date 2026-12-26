@@ -90,6 +90,7 @@ private:
 
     std::atomic<bool> running_{ false };
     std::atomic<bool> stopRequested_{ false };
+    bool wakeRequested_ = false;
     HANDLE stopEvent_ = nullptr;
     std::thread worker_;
     std::thread logWorker_;

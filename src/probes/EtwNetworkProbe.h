@@ -142,7 +142,9 @@ private:
     std::atomic<uint64_t> kernelEventsLost_{ 0 };
 
     std::unordered_map<BinaryFlowKey, CumulativeEntry, BinaryFlowKeyHash> recentCumulative_;
+    mutable std::mutex procCacheMutex_;
     std::unordered_map<uint32_t, CachedProc> procCache_;
+    std::unordered_map<uint32_t, uint64_t> procCreateTimes_;
 
     void SetHealth(ProbeHealth h);
     void PublishHealthSnapshot();
@@ -154,6 +156,8 @@ private:
     void EmitLoop();
     void PushRawEvent(const RawNetEvent& ev) noexcept;
     std::string ResolveProcessName(uint32_t pid);
+    void OnProcStartUpdateCache(uint32_t pid, const std::string& imageFileName, uint64_t createTime);
+    uint64_t OnProcExitInvalidateCache(uint32_t pid);
     void QueryKernelLostEvents();
 
     static void WINAPI StaticEventCallback(void* eventRecord);

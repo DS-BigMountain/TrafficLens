@@ -146,6 +146,7 @@ private:
     HWND lv_ = nullptr;
     HWND lvRoute_ = nullptr;
     HWND editSearch_ = nullptr;
+    bool hasSavedCols_ = false;
     bool suppressSearchChange_ = false;
     bool suppressLvNotify_ = false;
 
@@ -288,6 +289,7 @@ private:
     int HitTestLogRow(POINT pt) const;
     RowActionTarget BuildLogRowTarget(int idx) const;
     void ShowLogRowContextMenu(int idx, POINT screenPt);
+    void CopyLogEntryToClipboard(const ProxyLogEntry& e);
     void CopyLogRowToClipboard(int idx);
     void PaintLogsToolbar(HDC hdc, Gdiplus::Graphics& g);
     void PaintLogsViewport(HDC hdc, Gdiplus::Graphics& g);

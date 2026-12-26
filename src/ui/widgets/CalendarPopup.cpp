@@ -260,7 +260,8 @@ struct UnifiedCalState {
                     SelectObject(memDc, res.fontSmall);
                     SetTextColor(memDc, hover ? th.textPrimary : th.textBody);
                     const char* key = rangeMode ? RangePresetKeys[h.val] : SinglePresetKeys[h.val];
-                    DrawTextW(memDc, Localization::TW(key).c_str(), -1, const_cast<LPRECT>(&h.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    RECT pr{ h.rect.left + S(3), h.rect.top, h.rect.right - S(3), h.rect.bottom };
+                    DrawTextW(memDc, Localization::TW(key).c_str(), -1, &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 } else if (h.kind == 7) {
                     DrawRoundRectAA(g, h.rect, 6.0f * sf,
                         ToGpColor(hover ? th.bgHover : th.bgSurface),
@@ -352,15 +353,19 @@ LRESULT CALLBACK UnifiedCalProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     st->BuildHits(rc.right - rc.left, rc.bottom - rc.top);
                     InvalidateRect(hwnd, nullptr, FALSE);
                 } else if (h.kind == 3) {
-                    if (--st->viewMonth < 1) { st->viewMonth = 12; --st->viewYear; }
-                    RECT rc{}; GetClientRect(hwnd, &rc);
-                    st->BuildHits(rc.right - rc.left, rc.bottom - rc.top);
-                    InvalidateRect(hwnd, nullptr, FALSE);
+                    if (st->viewYear > 2000 || st->viewMonth > 1) {
+                        if (--st->viewMonth < 1) { st->viewMonth = 12; --st->viewYear; }
+                        RECT rc{}; GetClientRect(hwnd, &rc);
+                        st->BuildHits(rc.right - rc.left, rc.bottom - rc.top);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
                 } else if (h.kind == 4) {
-                    if (++st->viewMonth > 12) { st->viewMonth = 1; ++st->viewYear; }
-                    RECT rc{}; GetClientRect(hwnd, &rc);
-                    st->BuildHits(rc.right - rc.left, rc.bottom - rc.top);
-                    InvalidateRect(hwnd, nullptr, FALSE);
+                    if (st->viewYear < 2100 || st->viewMonth < 12) {
+                        if (++st->viewMonth > 12) { st->viewMonth = 1; ++st->viewYear; }
+                        RECT rc{}; GetClientRect(hwnd, &rc);
+                        st->BuildHits(rc.right - rc.left, rc.bottom - rc.top);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
                 } else if (h.kind == 5) {
                     SYSTEMTIME picked{};
                     picked.wYear = static_cast<WORD>(st->viewYear);
@@ -472,11 +477,24 @@ bool RunPopup(HINSTANCE hInst, HWND owner, const RECT& anchor, UnifiedCalState& 
     UpdateWindow(popup);
 
     MSG msg{};
-    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    bool gotQuit = false;
+    int quitCode = 0;
+    while (!st.done) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            gotQuit = true;
+            quitCode = static_cast<int>(msg.wParam);
+            break;
+        }
+        if (gm < 0) break;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     if (IsWindow(popup)) DestroyWindow(popup);
+    if (gotQuit) {
+        PostQuitMessage(quitCode);
+        return false;
+    }
     return st.accepted;
 }
 
@@ -488,8 +506,8 @@ bool CalendarPopup::ShowSingleDate(HINSTANCE hInst, HWND owner, const RECT& anch
     st.today = LocalDateFromOffsetDays(0);
     st.startDate = IsValidLocalDate(inOutDate) ? inOutDate : st.today;
     st.endDate = st.startDate;
-    st.viewYear = st.startDate.wYear;
-    st.viewMonth = st.startDate.wMonth;
+    st.viewYear = std::clamp<int>(st.startDate.wYear, 2000, 2100);
+    st.viewMonth = std::clamp<int>(st.startDate.wMonth, 1, 12);
     if (RunPopup(hInst, owner, anchorScreenRect, st, 268, 294, false)) {
         inOutDate = st.startDate;
         return true;
@@ -508,9 +526,9 @@ bool CalendarPopup::ShowDateRange(HINSTANCE hInst, HWND owner, const RECT& ancho
     } else {
         MakeDefaultCustomDateRange(st.startDate, st.endDate);
     }
-    st.viewYear = st.startDate.wYear;
-    st.viewMonth = st.startDate.wMonth;
-    if (RunPopup(hInst, owner, anchorScreenRect, st, 296, 404, true)) {
+    st.viewYear = std::clamp<int>(st.startDate.wYear, 2000, 2100);
+    st.viewMonth = std::clamp<int>(st.startDate.wMonth, 1, 12);
+    if (RunPopup(hInst, owner, anchorScreenRect, st, 316, 404, true)) {
         inOutStart = st.startDate;
         inOutEnd = st.endDate;
         return true;

@@ -68,13 +68,12 @@ private:
         DriverMissing,
         DriverStopped,
         TunConflict,
-        DegradedOrFailOpen,
-        SnifferOff,
-        SnifferOverrideOff
+        DegradedOrFailOpen
     };
 
     ViewHost& host_;
     bool visible_ = false;
+    bool hasSavedRuleColWidths_ = false;
     RECT bounds_{};
 
     HWND lvGroups_ = nullptr;
@@ -101,12 +100,18 @@ private:
     HWND tooltip_ = nullptr;
     bool tooltipToolsAdded_ = false;
 
-    // 几何布局缓存
+    // 几何布局缓存（Layout 单一真相源，Paint 直接复用）
     RECT rcEngineCard_{};
     RECT rcGroupsCard_{};
     RECT rcRulesCard_{};
     RECT rcMasterToggle_{};
     RECT rcBanner_{};
+    RECT rcBtnElevate_{};
+    RECT rcBtnDownloadDrv_{};
+    RECT rcBtnStartDrv_{};
+    RECT rcBtnRefreshDrv_{};
+    RECT rcBtnNewGroup_{};
+    RECT rcBtnAddApp_{};
     RECT rcGwModeBtns_[2]{};     // 0=自动探测 Clash, 1=手动指定
     RECT rcHostBox_{};
     RECT rcPortBox_{};
@@ -164,13 +169,13 @@ private:
     std::unordered_map<std::string, ToggleAnim> toggleAnims_;
     bool animTimerActive_ = false;
 
+    void InitTooltip();
+    void SyncTooltips();
     BannerKind DetermineBannerKind() const;
     uint64_t ComputeTelemetryHash() const;
     void StartToggleAnim(const std::string& key, bool prevOn, bool nextOn);
     float GetToggleProgress(const std::string& key, bool currentOn) const;
     void StopAnimTimer();
-    void InitTooltip();
-    void SyncTooltips();
     void CopyGroupClashYamlAt(int groupIdx);
     int SuggestPortForGroupIndex(int groupIdx) const;
     std::vector<int> CollectOccupiedPortsExcept(const std::string& excludeGroupId) const;

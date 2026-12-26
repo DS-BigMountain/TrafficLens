@@ -230,7 +230,7 @@ ClashCoreInfo ParseClashCoreInfoFromConfigsJson(const std::string& body, const A
     if (!JsonValue::Parse(body, doc) || !doc.IsObject()) return info;
 
     info.apiConnected = true;
-    info.snifferKnown = true;
+    info.snifferKnown = false;
 
     if (auto* v = doc.Find("mixed-port")) info.mixedPort = std::clamp(static_cast<int>(v->AsInt64(0)), 0, 65535);
     if (auto* v = doc.Find("socks-port")) info.socksPort = std::clamp(static_cast<int>(v->AsInt64(0)), 0, 65535);
@@ -254,6 +254,7 @@ ClashCoreInfo ParseClashCoreInfoFromConfigsJson(const std::string& body, const A
     }
 
     if (auto* sn = doc.Find("sniffer"); sn && sn->IsObject()) {
+        info.snifferKnown = true;
         if (auto* en = sn->Find("enable", true)) info.snifferEnabled = en->AsBool(false);
         if (auto* ov = sn->Find("override-destination", true)) {
             info.snifferOverrideDestination = ov->AsBool(false);
@@ -261,7 +262,9 @@ ClashCoreInfo ParseClashCoreInfoFromConfigsJson(const std::string& body, const A
             info.snifferOverrideDestination = ov2->AsBool(false);
         }
     } else if (auto* snBool = doc.Find("sniffing")) {
+        info.snifferKnown = true;
         info.snifferEnabled = snBool->AsBool(false);
+        info.snifferOverrideDestination = info.snifferEnabled;
     }
 
     if (auto* listeners = doc.Find("listeners"); listeners && listeners->IsArray()) {
@@ -415,12 +418,25 @@ std::string ExtractLeafOutboundFromLog(std::string_view raw) {
         cur = TrimAscii(std::string_view(cur).substr(arrow + 5));
     }
 
-    // 兼容 "Proxy[Auto[Node-SG]]" 形式，同时避免误拆节点名内自带的空格方括号（如 "HK [IEPL]"）
+    // 兼容 "Proxy[Auto[Node-SG]]" 与 "[Fast] Proxy[NodeA]" 形式，用括号深度精准定位最外层尾随 [...]
     while (cur.size() >= 3 && cur.back() == ']') {
-        size_t open = cur.find('[');
-        if (open == std::string::npos || open == 0 || cur[open - 1] == ' ') break;
-        std::string inner = TrimAscii(std::string_view(cur).substr(open + 1, cur.size() - open - 2));
+        int depth = 0;
+        size_t matchOpen = std::string::npos;
+        for (size_t i = cur.size(); i-- > 0;) {
+            if (cur[i] == ']') ++depth;
+            else if (cur[i] == '[') {
+                --depth;
+                if (depth == 0) {
+                    matchOpen = i;
+                    break;
+                }
+            }
+        }
+        if (matchOpen == std::string::npos || matchOpen == 0 || cur[matchOpen - 1] == ' ') break;
+        std::string inner = TrimAscii(std::string_view(cur).substr(matchOpen + 1, cur.size() - matchOpen - 2));
         if (inner.empty()) break;
+        // 避免把 "HK[IPLC]" 这类纯标签后缀拆成 "IPLC"（仅当内层仍包含选择链或外层看起来是策略组/含内层 [] 时解包，或外层长于 2 字符）
+        if (matchOpen <= 2 && inner.find('[') == std::string::npos) break;
         cur = std::move(inner);
     }
     return cur.empty() ? std::string("<unknown>") : cur;
@@ -431,10 +447,235 @@ std::string NormalizeLogRuleText(std::string_view raw) {
     if (r.empty()) return "<none>";
     if (r.find('(') != std::string::npos) return r;
     size_t slash = r.find('/');
-    if (slash != std::string::npos && slash > 0 && slash + 1 < r.size()) {
-        return r.substr(0, slash) + "(" + r.substr(slash + 1) + ")";
+    if (slash != std::string::npos && slash > 0) {
+        if (slash + 1 < r.size()) return r.substr(0, slash) + "(" + r.substr(slash + 1) + ")";
+        return r.substr(0, slash);
     }
     return r;
+}
+
+std::string UrlEncodeQueryValue(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size() * 3);
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    for (unsigned char c : raw) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0x0F]);
+            out.push_back(kHex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+bool IsLocalControllerHost(std::string_view host) {
+    std::string h = TrimAscii(host);
+    if (h.size() >= 2 && h.front() == '[' && h.back() == ']') {
+        h = h.substr(1, h.size() - 2);
+    }
+    return h == "127.0.0.1" || h == "::1" || EqualsIgnoreCase(h, "localhost");
+}
+
+SOCKET ConnectTcpInterruptible(const std::string& rawHost, int port, int timeoutMs, const std::atomic<bool>& stopFlag) {
+    std::string host = TrimAscii(rawHost);
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
+    if (host.empty() || port <= 0 || port > 65535) return INVALID_SOCKET;
+
+    addrinfo hints{};
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    addrinfo* res = nullptr;
+    std::string portStr = std::to_string(port);
+    if (getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res) != 0 || !res) return INVALID_SOCKET;
+
+    SOCKET sock = INVALID_SOCKET;
+    for (addrinfo* p = res; p != nullptr && !stopFlag.load(std::memory_order_acquire); p = p->ai_next) {
+        SOCKET s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (s == INVALID_SOCKET) continue;
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        int rc = connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen));
+        if (rc == 0) {
+            sock = s;
+            break;
+        }
+        if (WSAGetLastError() == WSAEWOULDBLOCK) {
+            int elapsed = 0;
+            bool connected = false;
+            while (elapsed < timeoutMs && !stopFlag.load(std::memory_order_acquire)) {
+                WSAPOLLFD pfd{};
+                pfd.fd = s;
+                pfd.events = POLLWRNORM;
+                int slice = std::min(200, timeoutMs - elapsed);
+                int pr = WSAPoll(&pfd, 1, slice);
+                elapsed += slice;
+                if (pr > 0) {
+                    int soErr = 0;
+                    int soLen = sizeof(soErr);
+                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen) == 0 && soErr == 0 &&
+                        !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                        connected = true;
+                    }
+                    break;
+                }
+                if (pr < 0) break;
+            }
+            if (connected) {
+                sock = s;
+                break;
+            }
+        }
+        closesocket(s);
+    }
+    freeaddrinfo(res);
+    return sock;
+}
+
+bool TcpWriteAllInterruptible(SOCKET s, const void* data, size_t len, const std::atomic<bool>& stopFlag, int timeoutMs) {
+    const char* ptr = static_cast<const char*>(data);
+    size_t sent = 0;
+    int elapsed = 0;
+    while (sent < len && !stopFlag.load(std::memory_order_acquire)) {
+        int n = send(s, ptr + sent, static_cast<int>(std::min<size_t>(len - sent, 65536)), 0);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            elapsed = 0;
+            continue;
+        }
+        if (n < 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
+            if (elapsed >= timeoutMs) return false;
+            WSAPOLLFD pfd{};
+            pfd.fd = s;
+            pfd.events = POLLWRNORM;
+            int slice = std::min(150, timeoutMs - elapsed);
+            int pr = WSAPoll(&pfd, 1, slice);
+            elapsed += slice;
+            if (pr < 0 || (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))) return false;
+            continue;
+        }
+        return false;
+    }
+    return sent == len;
+}
+
+// 返回 >0 字节数，0=EOF，-1=错误，-2=超时或取消
+int TcpReadSomeInterruptible(SOCKET s, void* buf, size_t maxLen, const std::atomic<bool>& stopFlag, int timeoutMs) {
+    int elapsed = 0;
+    while (!stopFlag.load(std::memory_order_acquire)) {
+        int n = recv(s, static_cast<char*>(buf), static_cast<int>(std::min<size_t>(maxLen, 65536)), 0);
+        if (n > 0) return n;
+        if (n == 0) return 0;
+        if (WSAGetLastError() != WSAEWOULDBLOCK) return -1;
+        if (elapsed >= timeoutMs) return -2;
+        WSAPOLLFD pfd{};
+        pfd.fd = s;
+        pfd.events = POLLRDNORM;
+        int slice = std::min(150, timeoutMs - elapsed);
+        int pr = WSAPoll(&pfd, 1, slice);
+        elapsed += slice;
+        if (pr < 0) return -1;
+        if (pr > 0 && (pfd.revents & (POLLERR | POLLNVAL))) return -1;
+        if (pr > 0 && (pfd.revents & (POLLRDNORM | POLLHUP))) {
+            int n2 = recv(s, static_cast<char*>(buf), static_cast<int>(std::min<size_t>(maxLen, 65536)), 0);
+            if (n2 >= 0) return n2;
+            if (WSAGetLastError() != WSAEWOULDBLOCK) return -1;
+        }
+    }
+    return -2;
+}
+
+std::vector<uint8_t> BuildMaskedPongFrame(const std::string& payload) {
+    size_t plen = std::min<size_t>(payload.size(), 125); // RFC 6455 control frame max 125 bytes
+    uint8_t mask[4] = { 0x12u, 0x34u, 0x56u, 0x78u };
+    std::vector<uint8_t> out;
+    out.reserve(6 + plen);
+    out.push_back(0x8Au);
+    out.push_back(static_cast<uint8_t>(0x80u | plen));
+    out.insert(out.end(), mask, mask + 4);
+    for (size_t i = 0; i < plen; ++i) {
+        out.push_back(static_cast<uint8_t>(static_cast<uint8_t>(payload[i]) ^ mask[i & 3]));
+    }
+    return out;
+}
+
+// 增量 HTTP Chunked 解码器（供 /logs HTTP 200 回退模式使用）
+struct ChunkedStreamDecoder {
+    enum class State { SizeLine, Data, DataCrlf, Done };
+    State state = State::SizeLine;
+    size_t remaining = 0;
+    std::string raw;
+
+    bool Feed(std::string_view data, std::string& outDecoded) {
+        raw.append(data.data(), data.size());
+        while (state != State::Done) {
+            if (state == State::SizeLine) {
+                size_t crlf = raw.find("\r\n");
+                if (crlf == std::string::npos) {
+                    if (raw.size() > 4096) return false;
+                    break;
+                }
+                std::string line = raw.substr(0, crlf);
+                raw.erase(0, crlf + 2);
+                size_t semi = line.find(';');
+                if (semi != std::string::npos) line.resize(semi);
+                line = TrimAscii(line);
+                if (line.empty()) return false;
+                char* ep = nullptr;
+                unsigned long long sz = std::strtoull(line.c_str(), &ep, 16);
+                if (!ep || ep == line.c_str() || sz > 16ULL * 1024ULL * 1024ULL) return false;
+                remaining = static_cast<size_t>(sz);
+                if (remaining == 0) {
+                    state = State::Done;
+                    break;
+                }
+                state = State::Data;
+            } else if (state == State::Data) {
+                if (raw.empty()) break;
+                size_t take = std::min(remaining, raw.size());
+                outDecoded.append(raw.data(), take);
+                raw.erase(0, take);
+                remaining -= take;
+                if (remaining == 0) state = State::DataCrlf;
+            } else if (state == State::DataCrlf) {
+                if (raw.size() < 2) break;
+                raw.erase(0, 2);
+                state = State::SizeLine;
+            }
+        }
+        return true;
+    }
+};
+
+// 解析完整 chunked 响应体，返回 true 仅当遇到完整 0\r\n 终结块
+bool TryDecodeCompleteChunked(std::string_view body, std::string& out) {
+    out.clear();
+    size_t idx = 0;
+    while (idx < body.size()) {
+        size_t lineEnd = body.find("\r\n", idx);
+        if (lineEnd == std::string_view::npos) return false;
+        std::string sizeStr(body.substr(idx, lineEnd - idx));
+        size_t semi = sizeStr.find(';');
+        if (semi != std::string::npos) sizeStr.resize(semi);
+        sizeStr = TrimAscii(sizeStr);
+        if (sizeStr.empty()) return false;
+        char* end = nullptr;
+        unsigned long long chunkSize = std::strtoull(sizeStr.c_str(), &end, 16);
+        if (!end || end == sizeStr.c_str()) return false;
+        if (chunkSize == 0) {
+            return body.find("\r\n\r\n", lineEnd) != std::string_view::npos ||
+                   (lineEnd + 4 <= body.size() && body.substr(lineEnd, 4) == "\r\n\r\n");
+        }
+        size_t dataStart = lineEnd + 2;
+        if (dataStart + chunkSize + 2 > body.size()) return false;
+        out.append(body.substr(dataStart, static_cast<size_t>(chunkSize)));
+        idx = dataStart + static_cast<size_t>(chunkSize) + 2;
+    }
+    return false;
 }
 
 std::string ExtractDialTargetIpFromError(std::string_view errReason) {
@@ -572,12 +813,19 @@ bool ProxyApiProbe::ParseProxyLogPayload(std::string_view /*logLevel*/, std::str
         std::string_view srcRaw;
 
         size_t matchPos = afterDial.find(" (match ");
+        size_t ruleOffset = 8;
+        size_t openParenOffset = 1;
+        if (matchPos == std::string_view::npos) {
+            matchPos = afterDial.find("(match ");
+            ruleOffset = 7;
+            openParenOffset = 0;
+        }
         if (matchPos != std::string_view::npos) {
             outboundRaw = afterDial.substr(0, matchPos);
-            size_t ruleStart = matchPos + 8;
+            size_t ruleStart = matchPos + ruleOffset;
             int depth = 1;
             size_t closePos = std::string_view::npos;
-            for (size_t i = matchPos + 2; i < afterDial.size(); ++i) {
+            for (size_t i = matchPos + openParenOffset + 1; i < afterDial.size(); ++i) {
                 if (afterDial[i] == '(') ++depth;
                 else if (afterDial[i] == ')') {
                     --depth;
@@ -777,7 +1025,10 @@ void ProxyApiProbe::Start() {
 
 void ProxyApiProbe::Stop() {
     if (!running_.load() && !worker_.joinable() && !logWorker_.joinable()) return;
-    stopRequested_.store(true);
+    {
+        std::lock_guard<std::mutex> lk(sleepMutex_);
+        stopRequested_.store(true, std::memory_order_release);
+    }
     if (stopEvent_) SetEvent(stopEvent_);
     sleepCv_.notify_all();
     if (worker_.joinable()) worker_.join();
@@ -797,14 +1048,19 @@ void ProxyApiProbe::Stop() {
 }
 
 void ProxyApiProbe::WakeUp() {
+    {
+        std::lock_guard<std::mutex> lk(sleepMutex_);
+        wakeRequested_ = true;
+    }
     sleepCv_.notify_all();
 }
 
 void ProxyApiProbe::WaitInterruptible(int milliseconds) {
     std::unique_lock<std::mutex> lock(sleepMutex_);
     sleepCv_.wait_for(lock, std::chrono::milliseconds(milliseconds), [this]() {
-        return stopRequested_.load();
+        return stopRequested_.load(std::memory_order_acquire) || wakeRequested_;
     });
+    wakeRequested_ = false;
 }
 
 void ProxyApiProbe::ResetState(ProbeHealthState state, const std::string& statusKey, const std::string& detail) {
@@ -929,6 +1185,8 @@ bool ProxyApiProbe::PipeWriteAll(HANDLE hPipe, const void* data, size_t len, HAN
             DWORD wr = WaitForMultipleObjects(count, waits, FALSE, timeoutMs);
             if (wr != WAIT_OBJECT_0) {
                 CancelIoEx(hPipe, &ov);
+                // 必须同步等待内核 IRP 完成，禁止在栈上 ov 仍被内核引用时释放栈帧
+                GetOverlappedResult(hPipe, &ov, &written, TRUE);
                 ok = false;
                 break;
             }
@@ -964,14 +1222,30 @@ int ProxyApiProbe::PipeReadSome(HANDLE hPipe, void* buf, size_t maxLen, HANDLE s
                 if (GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE)) {
                     result = static_cast<int>(bytesRead);
                 } else {
-                    result = (GetLastError() == ERROR_BROKEN_PIPE) ? 0 : -1;
+                    DWORD gorErr = GetLastError();
+                    if (gorErr == ERROR_MORE_DATA && bytesRead > 0) result = static_cast<int>(bytesRead);
+                    else result = (gorErr == ERROR_BROKEN_PIPE) ? 0 : -1;
                 }
             } else {
                 CancelIoEx(hPipe, &ov);
-                result = -2; // timeout or cancelled
+                // 同步回收内核 IRP：若数据在超时临界瞬间实际已读出，直接返回已读字节，彻底消除栈 UAF 与 WS 帧失步
+                if (GetOverlappedResult(hPipe, &ov, &bytesRead, TRUE) && bytesRead > 0) {
+                    result = static_cast<int>(bytesRead);
+                } else {
+                    DWORD gorErr = GetLastError();
+                    if (gorErr == ERROR_MORE_DATA && bytesRead > 0) result = static_cast<int>(bytesRead);
+                    else if (gorErr == ERROR_BROKEN_PIPE) result = 0;
+                    else result = -2;
+                }
             }
-        } else if (err == ERROR_BROKEN_PIPE || err == ERROR_MORE_DATA) {
-            result = (err == ERROR_MORE_DATA) ? static_cast<int>(bytesRead) : 0;
+        } else if (err == ERROR_MORE_DATA) {
+            if (GetOverlappedResult(hPipe, &ov, &bytesRead, TRUE)) {
+                result = static_cast<int>(bytesRead);
+            } else {
+                result = static_cast<int>(bytesRead);
+            }
+        } else if (err == ERROR_BROKEN_PIPE) {
+            result = 0;
         }
     }
     CloseHandle(ioEvt);
@@ -1043,11 +1317,21 @@ bool ProxyApiProbe::QueryNamedPipe(
     bool isChunked = false;
     int64_t contentLength = -1;
 
+    bool readErrorOrTimeout = false;
+    bool chunkedDone = false;
+    std::string decodedChunked;
     while (true) {
         int r = PipeReadSome(hPipe, buf, sizeof(buf), stopEvent, 3500);
-        if (r <= 0) break;
+        if (r == 0) break;
+        if (r < 0) {
+            readErrorOrTimeout = true;
+            break;
+        }
         raw.append(buf, static_cast<size_t>(r));
-        if (raw.size() > kMaxHttpBytes) break;
+        if (raw.size() > kMaxHttpBytes) {
+            readErrorOrTimeout = true;
+            break;
+        }
 
         if (headerEnd == std::string::npos) {
             headerEnd = raw.find("\r\n\r\n");
@@ -1069,9 +1353,8 @@ bool ProxyApiProbe::QueryNamedPipe(
         if (headerEnd != std::string::npos) {
             size_t bodyLen = raw.size() - (headerEnd + 4);
             if (contentLength >= 0 && static_cast<int64_t>(bodyLen) >= contentLength) break;
-            if (isChunked && raw.size() >= headerEnd + 9 &&
-                (raw.find("\r\n0\r\n\r\n", headerEnd) != std::string::npos ||
-                 (bodyLen >= 5 && std::string_view(raw.data() + headerEnd + 4, 5) == "0\r\n\r\n"))) {
+            if (isChunked && TryDecodeCompleteChunked(std::string_view(raw.data() + headerEnd + 4, bodyLen), decodedChunked)) {
+                chunkedDone = true;
                 break;
             }
         }
@@ -1080,7 +1363,7 @@ bool ProxyApiProbe::QueryNamedPipe(
 
     size_t sep = headerEnd != std::string::npos ? headerEnd : raw.find("\r\n\r\n");
     if (sep == std::string::npos) {
-        outErr = "Missing HTTP header boundary";
+        outErr = readErrorOrTimeout ? "Pipe read timeout/error" : "Missing HTTP header boundary";
         return false;
     }
 
@@ -1093,9 +1376,27 @@ bool ProxyApiProbe::QueryNamedPipe(
     }
 
     std::string_view bodyView(raw.data() + sep + 4, raw.size() - sep - 4);
-    if (ContainsIgnoreCase(headerView, "transfer-encoding: chunked")) {
-        outBody = DecodeChunked(bodyView);
+    if (contentLength >= 0 && static_cast<int64_t>(bodyView.size()) < contentLength) {
+        outErr = "Truncated HTTP response";
+        return false;
+    }
+    if (isChunked) {
+        if (chunkedDone) {
+            outBody = std::move(decodedChunked);
+        } else if (TryDecodeCompleteChunked(bodyView, decodedChunked)) {
+            outBody = std::move(decodedChunked);
+        } else {
+            outErr = "Incomplete chunked HTTP response";
+            return false;
+        }
     } else {
+        if (readErrorOrTimeout && contentLength < 0) {
+            outErr = "Pipe read timeout/error";
+            return false;
+        }
+        if (contentLength >= 0 && bodyView.size() > static_cast<size_t>(contentLength)) {
+            bodyView = bodyView.substr(0, static_cast<size_t>(contentLength));
+        }
         outBody.assign(bodyView);
     }
     return true;
@@ -1151,19 +1452,33 @@ bool ProxyApiProbe::QueryTcpHttp(
         if (statusCode == 200 || statusCode == 204) {
             outBody.clear();
             outBody.reserve(32768);
-            DWORD avail = 0;
-            while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
-                if (outBody.size() + avail > kMaxHttpBytes) break;
+            bool readOk = true;
+            while (true) {
+                DWORD avail = 0;
+                if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
+                    outErr = "WinHttpQueryDataAvailable failed (" + std::to_string(GetLastError()) + ")";
+                    readOk = false;
+                    break;
+                }
+                if (avail == 0) break;
+                if (outBody.size() + avail > kMaxHttpBytes) {
+                    outErr = "HTTP body exceeded limit";
+                    readOk = false;
+                    break;
+                }
                 size_t oldSize = outBody.size();
                 outBody.resize(oldSize + avail);
                 DWORD read = 0;
-                if (!WinHttpReadData(hRequest, outBody.data() + oldSize, avail, &read) || read == 0) {
+                if (!WinHttpReadData(hRequest, outBody.data() + oldSize, avail, &read)) {
                     outBody.resize(oldSize);
+                    outErr = "WinHttpReadData failed (" + std::to_string(GetLastError()) + ")";
+                    readOk = false;
                     break;
                 }
                 outBody.resize(oldSize + read);
+                if (read == 0) break;
             }
-            ok = true;
+            ok = readOk;
         } else {
             outErr = "HTTP " + std::to_string(statusCode);
         }
@@ -1341,7 +1656,9 @@ bool ProxyApiProbe::RunNamedPipeWebSocket(const std::string& pipeName, const std
     }
 
     std::string_view hdr(preBuf.data(), hdrEnd);
-    if (hdr.find(" 101 ") == std::string_view::npos && hdr.find(" 101\r") == std::string_view::npos) {
+    size_t stEnd = hdr.find("\r\n");
+    std::string_view statusLine = (stEnd == std::string_view::npos) ? hdr : hdr.substr(0, stEnd);
+    if (statusLine.find(" 101 ") == std::string_view::npos && statusLine.find(" 101") != statusLine.size() - 4) {
         CloseHandle(hPipe);
         return false;
     }
@@ -1371,9 +1688,10 @@ bool ProxyApiProbe::RunNamedPipeWebSocket(const std::string& pipeName, const std
     Logger::Info("ProxyApiProbe", "WebSocket stream active via named pipe: " + pipeName);
     std::string msgBuf;
     msgBuf.reserve(65536);
+    bool inTextMessage = false;
+    constexpr size_t kMaxWsMessageBytes = 32ULL * 1024ULL * 1024ULL;
 
-    while (!stopRequested_.load()) {
-        // 若用户切换了模式或关闭了 WebSocket，退出流循环以应用新配置
+    while (!stopRequested_.load(std::memory_order_acquire)) {
         AppConfig liveCfg = configProvider_();
         if (liveCfg.proxyEndpointMode != ProxyEndpointMode::AutoNamedPipe || !liveCfg.useWebSocketProxy) {
             break;
@@ -1397,7 +1715,7 @@ bool ProxyApiProbe::RunNamedPipeWebSocket(const std::string& pipeName, const std
             payloadLen = 0;
             for (int i = 0; i < 8; ++i) payloadLen = (payloadLen << 8) | ext[i];
         }
-        if (payloadLen > 32ULL * 1024ULL * 1024ULL) break;
+        if (payloadLen > kMaxWsMessageBytes) break;
 
         uint8_t maskKey[4]{};
         if (masked) {
@@ -1418,19 +1736,29 @@ bool ProxyApiProbe::RunNamedPipeWebSocket(const std::string& pipeName, const std
         if (opcode == 0x8) {
             break; // Close
         } else if (opcode == 0x9) {
-            // Ping -> 发送 masked 空 Pong
-            uint8_t pong[6] = { 0x8Au, 0x80u, 0x12u, 0x34u, 0x56u, 0x78u };
-            PipeWriteAll(hPipe, pong, sizeof(pong), stopEvent_, 1000);
+            auto pong = BuildMaskedPongFrame(frame);
+            PipeWriteAll(hPipe, pong.data(), pong.size(), stopEvent_, 1000);
             continue;
         } else if (opcode == 0xA) {
             continue; // Pong
-        } else if (opcode == 0x1 || opcode == 0x0) {
-            if (opcode == 0x1) msgBuf.clear();
-            msgBuf.append(frame);
-            if (fin && !msgBuf.empty()) {
-                RefreshRuntimeInfoIfStale(liveCfg, false);
-                ProcessConnectionsPayload(msgBuf, endpointLabel, isUiActiveProvider_(), true);
+        } else if (opcode == 0x2) {
+            inTextMessage = false;
+            msgBuf.clear();
+            continue;
+        } else if (opcode == 0x1 || (opcode == 0x0 && inTextMessage)) {
+            if (opcode == 0x1) {
                 msgBuf.clear();
+                inTextMessage = true;
+            }
+            if (msgBuf.size() + frame.size() > kMaxWsMessageBytes) break;
+            msgBuf.append(frame);
+            if (fin) {
+                inTextMessage = false;
+                if (!msgBuf.empty()) {
+                    RefreshRuntimeInfoIfStale(liveCfg, false);
+                    ProcessConnectionsPayload(msgBuf, endpointLabel, isUiActiveProvider_(), true);
+                    msgBuf.clear();
+                }
             }
         }
     }
@@ -1440,75 +1768,113 @@ bool ProxyApiProbe::RunNamedPipeWebSocket(const std::string& pipeName, const std
 }
 
 bool ProxyApiProbe::RunTcpWebSocket(const AppConfig& cfg, const std::string& endpointLabel) {
-    HINTERNET hSession = WinHttpOpen(L"TrafficLens", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) return false;
-    WinHttpSetTimeouts(hSession, 3000, 3000, 3000, 5000);
+    // 采用非阻塞 Winsock + WSAPoll 实现可瞬时中断的 TCP WebSocket，避免 WinHttpWebSocketReceive 永久阻塞 Stop()
+    SOCKET sock = ConnectTcpInterruptible(cfg.manualHost, cfg.manualPort, 3000, stopRequested_);
+    if (sock == INVALID_SOCKET) return false;
 
-    std::wstring wHost = Utf8ToWide(TrimAscii(cfg.manualHost));
-    HINTERNET hConnect = WinHttpConnect(hSession, wHost.c_str(), static_cast<INTERNET_PORT>(cfg.manualPort), 0);
-    if (!hConnect) {
-        WinHttpCloseHandle(hSession);
-        return false;
-    }
-
-    std::wstring wPath = L"/connections?interval=1000";
+    std::string trimmedHost = TrimAscii(cfg.manualHost);
     std::string trimmedSecret = TrimAscii(cfg.manualSecret);
+    std::string path = "/connections?interval=1000";
     if (!trimmedSecret.empty()) {
-        wPath += L"&token=" + Utf8ToWide(trimmedSecret);
+        path += "&token=" + UrlEncodeQueryValue(trimmedSecret);
     }
-
-    HINTERNET hReq = WinHttpOpenRequest(hConnect, L"GET", wPath.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
-    if (!hReq) {
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return false;
-    }
-
-    WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0);
+    std::string req =
+        "GET " + path + " HTTP/1.1\r\n"
+        "Host: " + trimmedHost + ":" + std::to_string(cfg.manualPort) + "\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n";
     if (!trimmedSecret.empty()) {
-        std::wstring authHeader = L"Authorization: Bearer " + Utf8ToWide(trimmedSecret) + L"\r\n";
-        WinHttpAddRequestHeaders(hReq, authHeader.c_str(), static_cast<DWORD>(-1L), WINHTTP_ADDREQ_FLAG_ADD);
+        req += "Authorization: Bearer " + trimmedSecret + "\r\n";
     }
+    req += "\r\n";
 
-    if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(hReq, nullptr)) {
-        WinHttpCloseHandle(hReq);
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
+    if (!TcpWriteAllInterruptible(sock, req.data(), req.size(), stopRequested_, 3000)) {
+        closesocket(sock);
         return false;
     }
 
-    HINTERNET hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
-    WinHttpCloseHandle(hReq);
-    if (!hWs) {
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
+    std::string preBuf;
+    preBuf.reserve(4096);
+    char tmp[2048];
+    size_t hdrEnd = std::string::npos;
+    while (hdrEnd == std::string::npos && preBuf.size() < 16384) {
+        int r = TcpReadSomeInterruptible(sock, tmp, sizeof(tmp), stopRequested_, 3000);
+        if (r <= 0) {
+            closesocket(sock);
+            return false;
+        }
+        preBuf.append(tmp, static_cast<size_t>(r));
+        hdrEnd = preBuf.find("\r\n\r\n");
+    }
+    if (hdrEnd == std::string::npos) {
+        closesocket(sock);
         return false;
     }
 
-    if (TrimAscii(cfg.manualHost) == "127.0.0.1" || EqualsIgnoreCase(TrimAscii(cfg.manualHost), "localhost")) {
+    std::string_view hdr(preBuf.data(), hdrEnd);
+    size_t stEnd = hdr.find("\r\n");
+    std::string_view statusLine = (stEnd == std::string_view::npos) ? hdr : hdr.substr(0, stEnd);
+    if (statusLine.find(" 101 ") == std::string_view::npos && statusLine.find(" 101") != statusLine.size() - 4) {
+        closesocket(sock);
+        return false;
+    }
+
+    if (IsLocalControllerHost(cfg.manualHost)) {
         uint32_t pid = DualDeduplicator::FindListeningTcpPid(static_cast<uint16_t>(cfg.manualPort));
         if (pid > 4) deduplicator_.SetActiveProxyPid(pid);
     }
 
+    std::string leftover = preBuf.substr(hdrEnd + 4);
+    size_t leftoverPos = 0;
+    auto readExactBuffered = [&](void* dst, size_t need, int timeoutMs, bool allowIdleTimeout, bool& outIdleTimeout) -> bool {
+        outIdleTimeout = false;
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        size_t got = 0;
+        if (leftoverPos < leftover.size()) {
+            size_t avail = std::min(need, leftover.size() - leftoverPos);
+            std::memcpy(out, leftover.data() + leftoverPos, avail);
+            leftoverPos += avail;
+            got += avail;
+            if (leftoverPos >= leftover.size()) {
+                leftover.clear();
+                leftoverPos = 0;
+            }
+        }
+        while (got < need) {
+            int r = TcpReadSomeInterruptible(sock, out + got, need - got, stopRequested_, timeoutMs);
+            if (r > 0) {
+                got += static_cast<size_t>(r);
+            } else if (r == -2 && allowIdleTimeout && got == 0 && !stopRequested_.load(std::memory_order_acquire)) {
+                outIdleTimeout = true;
+                return false;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    };
+
     Logger::Info("ProxyApiProbe", "WebSocket stream active via TCP: " + endpointLabel);
-    std::vector<char> chunk(65536);
     std::string msgBuf;
     msgBuf.reserve(65536);
-
+    bool inTextMessage = false;
     int consecutiveTimeouts = 0;
-    while (!stopRequested_.load()) {
+    constexpr size_t kMaxWsMessageBytes = 32ULL * 1024ULL * 1024ULL;
+
+    while (!stopRequested_.load(std::memory_order_acquire)) {
         AppConfig liveCfg = configProvider_();
         if (liveCfg.proxyEndpointMode != ProxyEndpointMode::ManualTcp || !liveCfg.useWebSocketProxy ||
-            liveCfg.manualHost != cfg.manualHost || liveCfg.manualPort != cfg.manualPort) {
+            liveCfg.manualHost != cfg.manualHost || liveCfg.manualPort != cfg.manualPort ||
+            liveCfg.manualSecret != cfg.manualSecret) {
             break;
         }
 
-        DWORD bytesRead = 0;
-        WINHTTP_WEB_SOCKET_BUFFER_TYPE bufType = WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
-        DWORD err = WinHttpWebSocketReceive(hWs, chunk.data(), static_cast<DWORD>(chunk.size()), &bytesRead, &bufType);
-        if (err != ERROR_SUCCESS) {
-            if (err == ERROR_WINHTTP_TIMEOUT) {
+        uint8_t hdr2[2]{};
+        bool idleTimeout = false;
+        if (!readExactBuffered(hdr2, 2, 5000, true, idleTimeout)) {
+            if (idleTimeout) {
                 if (++consecutiveTimeouts >= 6) break;
                 continue;
             }
@@ -1516,35 +1882,83 @@ bool ProxyApiProbe::RunTcpWebSocket(const AppConfig& cfg, const std::string& end
         }
         consecutiveTimeouts = 0;
 
-        if (bufType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
-        if (bytesRead > 0) {
-            if (msgBuf.size() + bytesRead <= 32ULL * 1024ULL * 1024ULL) {
-                msgBuf.append(chunk.data(), bytesRead);
+        bool fin = (hdr2[0] & 0x80u) != 0;
+        uint8_t opcode = hdr2[0] & 0x0Fu;
+        bool masked = (hdr2[1] & 0x80u) != 0;
+        uint64_t payloadLen = hdr2[1] & 0x7Fu;
+        bool dummyIdle = false;
+
+        if (payloadLen == 126) {
+            uint8_t ext[2]{};
+            if (!readExactBuffered(ext, 2, 4000, false, dummyIdle)) break;
+            payloadLen = (static_cast<uint64_t>(ext[0]) << 8) | ext[1];
+        } else if (payloadLen == 127) {
+            uint8_t ext[8]{};
+            if (!readExactBuffered(ext, 8, 4000, false, dummyIdle)) break;
+            payloadLen = 0;
+            for (int i = 0; i < 8; ++i) payloadLen = (payloadLen << 8) | ext[i];
+        }
+        if (payloadLen > kMaxWsMessageBytes) break;
+
+        uint8_t maskKey[4]{};
+        if (masked) {
+            if (!readExactBuffered(maskKey, 4, 4000, false, dummyIdle)) break;
+        }
+
+        std::string frame;
+        frame.resize(static_cast<size_t>(payloadLen));
+        if (payloadLen > 0 && !readExactBuffered(frame.data(), static_cast<size_t>(payloadLen), 5000, false, dummyIdle)) {
+            break;
+        }
+        if (masked) {
+            for (size_t i = 0; i < frame.size(); ++i) {
+                frame[i] = static_cast<char>(static_cast<uint8_t>(frame[i]) ^ maskKey[i & 3]);
             }
         }
-        if (bufType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) {
-            if (!msgBuf.empty()) {
-                RefreshRuntimeInfoIfStale(liveCfg, false);
-                ProcessConnectionsPayload(msgBuf, endpointLabel, isUiActiveProvider_(), true);
+
+        if (opcode == 0x8) {
+            break;
+        } else if (opcode == 0x9) {
+            auto pong = BuildMaskedPongFrame(frame);
+            TcpWriteAllInterruptible(sock, pong.data(), pong.size(), stopRequested_, 1000);
+            continue;
+        } else if (opcode == 0xA) {
+            continue;
+        } else if (opcode == 0x2) {
+            inTextMessage = false;
+            msgBuf.clear();
+            continue;
+        } else if (opcode == 0x1 || (opcode == 0x0 && inTextMessage)) {
+            if (opcode == 0x1) {
                 msgBuf.clear();
+                inTextMessage = true;
+            }
+            if (msgBuf.size() + frame.size() > kMaxWsMessageBytes) break;
+            msgBuf.append(frame);
+            if (fin) {
+                inTextMessage = false;
+                if (!msgBuf.empty()) {
+                    RefreshRuntimeInfoIfStale(liveCfg, false);
+                    ProcessConnectionsPayload(msgBuf, endpointLabel, isUiActiveProvider_(), true);
+                    msgBuf.clear();
+                }
             }
         }
     }
 
-    WinHttpWebSocketClose(hWs, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
-    WinHttpCloseHandle(hWs);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
+    closesocket(sock);
     return true;
 }
 
 void ProxyApiProbe::PollLoop() {
-    bool wsSupported = true;
-    while (!stopRequested_.load()) {
+    auto wsRetryAfter = std::chrono::steady_clock::time_point{};
+    while (!stopRequested_.load(std::memory_order_acquire)) {
         AppConfig cfg = configProvider_();
         bool uiActive = isUiActiveProvider_();
         int baseIntervalMs = std::clamp(static_cast<int>(cfg.pollIntervalSeconds * 1000.0), 1000, 10000);
         int intervalMs = uiActive ? baseIntervalMs : std::max(baseIntervalMs, 3000);
+        auto nowLoop = std::chrono::steady_clock::now();
+        bool wsAllowedNow = (wsRetryAfter.time_since_epoch().count() == 0 || nowLoop >= wsRetryAfter);
 
         std::string body, err, endpointLabel;
         bool ok = false;
@@ -1572,20 +1986,21 @@ void ProxyApiProbe::PollLoop() {
                 RefreshRuntimeInfoIfStale(cfg, false);
             }
 
-            // 优先使用 WebSocket 长连接流，捕获后台短连接
-            if (cfg.useWebSocketProxy && wsSupported) {
+            // 优先使用 WebSocket 长连接流，捕获后台短连接；失败后 60s 冷却再重试避免永久降级
+            if (cfg.useWebSocketProxy && wsAllowedNow) {
                 bool wsRan = RunNamedPipeWebSocket(activePipeName_, endpointLabel, cfg);
-                if (stopRequested_.load()) break;
+                if (stopRequested_.load(std::memory_order_acquire)) break;
                 if (wsRan) {
                     activePipeName_.clear();
                     kernelVersion_.clear();
+                    wsRetryAfter = {};
                     ResetState(ProbeHealthState::Disconnected, "Probe.Proxy.Disconnected", "WebSocket closed");
                     PublishHealthSnapshot();
                     WaitInterruptible(2000);
                     continue;
                 }
-                wsSupported = false; // 内核不支持 WS 时平滑回退 HTTP 轮询
-                Logger::Warn("ProxyApiProbe", "Named pipe WebSocket upgrade unsupported; falling back to HTTP polling.");
+                wsRetryAfter = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                Logger::Warn("ProxyApiProbe", "Named pipe WebSocket handshake failed; falling back to HTTP polling (retry in 60s).");
             }
 
             uint32_t spid = 0;
@@ -1605,22 +2020,23 @@ void ProxyApiProbe::PollLoop() {
                 RefreshRuntimeInfoIfStale(cfg, false);
             }
 
-            if (cfg.useWebSocketProxy && wsSupported) {
+            if (cfg.useWebSocketProxy && wsAllowedNow) {
                 bool wsRan = RunTcpWebSocket(cfg, endpointLabel);
-                if (stopRequested_.load()) break;
+                if (stopRequested_.load(std::memory_order_acquire)) break;
                 if (wsRan) {
                     kernelVersion_.clear();
+                    wsRetryAfter = {};
                     ResetState(ProbeHealthState::Disconnected, "Probe.Proxy.Disconnected", "WebSocket closed");
                     PublishHealthSnapshot();
                     WaitInterruptible(2000);
                     continue;
                 }
-                wsSupported = false;
-                Logger::Warn("ProxyApiProbe", "TCP WebSocket upgrade unsupported; falling back to HTTP polling.");
+                wsRetryAfter = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+                Logger::Warn("ProxyApiProbe", "TCP WebSocket handshake failed; falling back to HTTP polling (retry in 60s).");
             }
 
             ok = QueryTcpHttp(cfg.manualHost, cfg.manualPort, cfg.manualSecret, "GET", "/connections", body, err);
-            if (ok && (TrimAscii(cfg.manualHost) == "127.0.0.1" || EqualsIgnoreCase(TrimAscii(cfg.manualHost), "localhost"))) {
+            if (ok && IsLocalControllerHost(cfg.manualHost)) {
                 uint32_t pid = DualDeduplicator::FindListeningTcpPid(static_cast<uint16_t>(cfg.manualPort));
                 if (pid > 4) deduplicator_.SetActiveProxyPid(pid);
             }
@@ -1629,7 +2045,7 @@ void ProxyApiProbe::PollLoop() {
         if (!ok) {
             activePipeName_.clear();
             kernelVersion_.clear();
-            wsSupported = true;
+            wsRetryAfter = {};
             ResetState(ProbeHealthState::Disconnected, "Probe.Proxy.Disconnected", err);
             PublishHealthSnapshot();
             WaitInterruptible(4000);
@@ -1687,7 +2103,11 @@ void ProxyApiProbe::DrainExpiredPendingInfoLogs(
     while (!pendingInfoLogs_.empty()) {
         auto& front = pendingInfoLogs_.front();
         if (!flushAll && front.expireAt > now) break;
-        if (seenFromConns_.find(front.sig) == seenFromConns_.end()) {
+        auto seenIt = seenFromConns_.find(front.sig);
+        bool alreadySeen = (seenIt != seenFromConns_.end() && seenIt->second > now);
+        auto cntIt = countedFromLogs_.find(front.sig);
+        bool alreadyCounted = (cntIt != countedFromLogs_.end() && cntIt->second > now);
+        if (!alreadySeen && !alreadyCounted) {
             countedFromLogs_[front.sig] = now + std::chrono::seconds(10);
             outDeltas.push_back(std::move(front.delta));
             if (addedEvs < 64) {
@@ -1898,7 +2318,10 @@ void ProxyApiProbe::HandleProxyLogJsonMessage(
         {
             std::lock_guard<std::mutex> lock(dedupLogMutex_);
             PruneDedupMapsLocked(now);
-            alreadySeen = (seenFromConns_.find(sig) != seenFromConns_.end());
+            auto sit = seenFromConns_.find(sig);
+            auto cit = countedFromLogs_.find(sig);
+            alreadySeen = (sit != seenFromConns_.end() && sit->second > now) ||
+                          (cit != countedFromLogs_.end() && cit->second > now);
             countedFromLogs_[sig] = now + std::chrono::seconds(10);
         }
         if (!alreadySeen) {
@@ -1930,7 +2353,10 @@ void ProxyApiProbe::HandleProxyLogJsonMessage(
 
     std::lock_guard<std::mutex> lock(dedupLogMutex_);
     PruneDedupMapsLocked(now);
-    if (seenFromConns_.find(sig) != seenFromConns_.end()) return;
+    auto sit = seenFromConns_.find(sig);
+    if (sit != seenFromConns_.end() && sit->second > now) return;
+    auto cit = countedFromLogs_.find(sig);
+    if (cit != countedFromLogs_.end() && cit->second > now) return;
     if (pendingInfoLogs_.size() >= 4096) {
         pendingInfoLogs_.pop_front();
     }
@@ -2000,8 +2426,11 @@ bool ProxyApiProbe::RunNamedPipeLogsStream(const std::string& pipeName, const Ap
     }
 
     std::string_view hdr(preBuf.data(), hdrEnd);
-    bool isWs = (hdr.find(" 101 ") != std::string_view::npos || hdr.find(" 101\r") != std::string_view::npos);
-    bool isHttp200 = (!isWs && (hdr.find(" 200 ") != std::string_view::npos || hdr.find(" 200\r") != std::string_view::npos));
+    size_t stEnd = hdr.find("\r\n");
+    std::string_view statusLine = (stEnd == std::string_view::npos) ? hdr : hdr.substr(0, stEnd);
+    bool isWs = (statusLine.find(" 101 ") != std::string_view::npos || statusLine.find(" 101") == statusLine.size() - 4);
+    bool isHttp200 = (!isWs && (statusLine.find(" 200 ") != std::string_view::npos || statusLine.find(" 200") == statusLine.size() - 4));
+    bool isChunkedHttp = isHttp200 && ContainsIgnoreCase(hdr, "transfer-encoding: chunked");
     if (!isWs && !isHttp200) {
         CloseHandle(hPipe);
         return false;
@@ -2064,7 +2493,9 @@ bool ProxyApiProbe::RunNamedPipeLogsStream(const std::string& pipeName, const Ap
     if (isWs) {
         std::string msgBuf;
         msgBuf.reserve(8192);
-        while (!stopRequested_.load()) {
+        bool inTextMessage = false;
+        constexpr size_t kMaxLogWsMessageBytes = 4ULL * 1024ULL * 1024ULL;
+        while (!stopRequested_.load(std::memory_order_acquire)) {
             AppConfig liveCfg = configProvider_();
             if (liveCfg.proxyEndpointMode != ProxyEndpointMode::AutoNamedPipe) break;
 
@@ -2094,7 +2525,7 @@ bool ProxyApiProbe::RunNamedPipeLogsStream(const std::string& pipeName, const Ap
                 payloadLen = 0;
                 for (int i = 0; i < 8; ++i) payloadLen = (payloadLen << 8) | ext[i];
             }
-            if (payloadLen > 4ULL * 1024ULL * 1024ULL) break;
+            if (payloadLen > kMaxLogWsMessageBytes) break;
 
             uint8_t maskKey[4]{};
             if (masked) {
@@ -2115,23 +2546,35 @@ bool ProxyApiProbe::RunNamedPipeLogsStream(const std::string& pipeName, const Ap
             if (opcode == 0x8) {
                 break;
             } else if (opcode == 0x9) {
-                uint8_t pong[6] = { 0x8Au, 0x80u, 0x12u, 0x34u, 0x56u, 0x78u };
-                PipeWriteAll(hPipe, pong, sizeof(pong), stopEvent_, 1000);
+                auto pong = BuildMaskedPongFrame(frame);
+                PipeWriteAll(hPipe, pong.data(), pong.size(), stopEvent_, 1000);
                 continue;
             } else if (opcode == 0xA) {
                 continue;
-            } else if (opcode == 0x1 || opcode == 0x0) {
-                if (opcode == 0x1) msgBuf.clear();
-                msgBuf.append(frame);
-                if (fin && !msgBuf.empty()) {
-                    HandleProxyLogJsonMessage(msgBuf, batchDeltas, batchEvents, rateWinStart, framesInWin, detailsInWin, debugInWin);
+            } else if (opcode == 0x2) {
+                inTextMessage = false;
+                msgBuf.clear();
+                continue;
+            } else if (opcode == 0x1 || (opcode == 0x0 && inTextMessage)) {
+                if (opcode == 0x1) {
                     msgBuf.clear();
-                    maybeFlushBatch(false);
+                    inTextMessage = true;
+                }
+                if (msgBuf.size() + frame.size() > kMaxLogWsMessageBytes) break;
+                msgBuf.append(frame);
+                if (fin) {
+                    inTextMessage = false;
+                    if (!msgBuf.empty()) {
+                        HandleProxyLogJsonMessage(msgBuf, batchDeltas, batchEvents, rateWinStart, framesInWin, detailsInWin, debugInWin);
+                        msgBuf.clear();
+                        maybeFlushBatch(false);
+                    }
                 }
             }
         }
     } else {
-        std::string lineBuf = std::move(leftover);
+        std::string lineBuf;
+        ChunkedStreamDecoder chunkDec;
         char readBuf[4096];
         auto processLines = [&]() {
             size_t pos = 0;
@@ -2147,19 +2590,28 @@ bool ProxyApiProbe::RunNamedPipeLogsStream(const std::string& pipeName, const Ap
             if (pos > 0) lineBuf.erase(0, pos);
             if (lineBuf.size() > 262144) lineBuf.clear();
         };
+        if (isChunkedHttp) {
+            chunkDec.Feed(leftover, lineBuf);
+        } else {
+            lineBuf = std::move(leftover);
+        }
         processLines();
         maybeFlushBatch(false);
 
-        while (!stopRequested_.load()) {
+        while (!stopRequested_.load(std::memory_order_acquire) && (!isChunkedHttp || chunkDec.state != ChunkedStreamDecoder::State::Done)) {
             AppConfig liveCfg = configProvider_();
             if (liveCfg.proxyEndpointMode != ProxyEndpointMode::AutoNamedPipe) break;
 
             int r = PipeReadSome(hPipe, readBuf, sizeof(readBuf), stopEvent_, 1500);
             if (r > 0) {
-                lineBuf.append(readBuf, static_cast<size_t>(r));
+                if (isChunkedHttp) {
+                    if (!chunkDec.Feed(std::string_view(readBuf, static_cast<size_t>(r)), lineBuf)) break;
+                } else {
+                    lineBuf.append(readBuf, static_cast<size_t>(r));
+                }
                 processLines();
                 maybeFlushBatch(false);
-            } else if (r == -2 && !stopRequested_.load()) {
+            } else if (r == -2 && !stopRequested_.load(std::memory_order_acquire)) {
                 maybeFlushBatch(true);
             } else {
                 break;
@@ -2167,7 +2619,7 @@ bool ProxyApiProbe::RunNamedPipeLogsStream(const std::string& pipeName, const Ap
         }
     }
 
-    DrainExpiredPendingInfoLogs(batchDeltas, batchEvents, true);
+    DrainExpiredPendingInfoLogs(batchDeltas, batchEvents, false);
     EmitEventBatch(batchDeltas, batchEvents);
     logsStreamConnected_.store(false, std::memory_order_relaxed);
     CloseHandle(hPipe);
@@ -2175,58 +2627,95 @@ bool ProxyApiProbe::RunNamedPipeLogsStream(const std::string& pipeName, const Ap
 }
 
 bool ProxyApiProbe::RunTcpLogsStream(const AppConfig& cfg) {
-    HINTERNET hSession = WinHttpOpen(L"TrafficLens", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) return false;
-    WinHttpSetTimeouts(hSession, 3000, 3000, 3000, 2000);
+    // 非阻塞 Winsock + WSAPoll：支持秒级中断、空闲定时落盘、WS 与 HTTP Chunked 双模式回退
+    SOCKET sock = ConnectTcpInterruptible(cfg.manualHost, cfg.manualPort, 3000, stopRequested_);
+    if (sock == INVALID_SOCKET) return false;
 
-    std::wstring wHost = Utf8ToWide(TrimAscii(cfg.manualHost));
-    HINTERNET hConnect = WinHttpConnect(hSession, wHost.c_str(), static_cast<INTERNET_PORT>(cfg.manualPort), 0);
-    if (!hConnect) {
-        WinHttpCloseHandle(hSession);
-        return false;
-    }
-
-    std::wstring wPath = L"/logs?level=debug";
+    std::string trimmedHost = TrimAscii(cfg.manualHost);
     std::string trimmedSecret = TrimAscii(cfg.manualSecret);
+    std::string path = "/logs?level=debug";
     if (!trimmedSecret.empty()) {
-        wPath += L"&token=" + Utf8ToWide(trimmedSecret);
+        path += "&token=" + UrlEncodeQueryValue(trimmedSecret);
     }
-
-    HINTERNET hReq = WinHttpOpenRequest(hConnect, L"GET", wPath.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
-    if (!hReq) {
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return false;
-    }
-
-    WinHttpSetOption(hReq, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0);
+    std::string req =
+        "GET " + path + " HTTP/1.1\r\n"
+        "Host: " + trimmedHost + ":" + std::to_string(cfg.manualPort) + "\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n";
     if (!trimmedSecret.empty()) {
-        std::wstring authHeader = L"Authorization: Bearer " + Utf8ToWide(trimmedSecret) + L"\r\n";
-        WinHttpAddRequestHeaders(hReq, authHeader.c_str(), static_cast<DWORD>(-1L), WINHTTP_ADDREQ_FLAG_ADD);
+        req += "Authorization: Bearer " + trimmedSecret + "\r\n";
     }
+    req += "\r\n";
 
-    if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(hReq, nullptr)) {
-        WinHttpCloseHandle(hReq);
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
+    if (!TcpWriteAllInterruptible(sock, req.data(), req.size(), stopRequested_, 3000)) {
+        closesocket(sock);
         return false;
     }
 
-    HINTERNET hWs = WinHttpWebSocketCompleteUpgrade(hReq, 0);
-    WinHttpCloseHandle(hReq);
-    if (!hWs) {
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
+    std::string preBuf;
+    preBuf.reserve(4096);
+    char tmp[2048];
+    size_t hdrEnd = std::string::npos;
+    while (hdrEnd == std::string::npos && preBuf.size() < 16384) {
+        int r = TcpReadSomeInterruptible(sock, tmp, sizeof(tmp), stopRequested_, 3000);
+        if (r <= 0) {
+            closesocket(sock);
+            return false;
+        }
+        preBuf.append(tmp, static_cast<size_t>(r));
+        hdrEnd = preBuf.find("\r\n\r\n");
+    }
+    if (hdrEnd == std::string::npos) {
+        closesocket(sock);
         return false;
     }
+
+    std::string_view hdr(preBuf.data(), hdrEnd);
+    size_t stEnd = hdr.find("\r\n");
+    std::string_view statusLine = (stEnd == std::string_view::npos) ? hdr : hdr.substr(0, stEnd);
+    bool isWs = (statusLine.find(" 101 ") != std::string_view::npos || statusLine.find(" 101") == statusLine.size() - 4);
+    bool isHttp200 = (!isWs && (statusLine.find(" 200 ") != std::string_view::npos || statusLine.find(" 200") == statusLine.size() - 4));
+    bool isChunkedHttp = isHttp200 && ContainsIgnoreCase(hdr, "transfer-encoding: chunked");
+    if (!isWs && !isHttp200) {
+        closesocket(sock);
+        return false;
+    }
+
+    std::string leftover = preBuf.substr(hdrEnd + 4);
+    size_t leftoverPos = 0;
+    auto readExactBuffered = [&](void* dst, size_t need, int timeoutMs, bool allowIdleTimeout, bool& outIdleTimeout) -> bool {
+        outIdleTimeout = false;
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        size_t got = 0;
+        if (leftoverPos < leftover.size()) {
+            size_t avail = std::min(need, leftover.size() - leftoverPos);
+            std::memcpy(out, leftover.data() + leftoverPos, avail);
+            leftoverPos += avail;
+            got += avail;
+            if (leftoverPos >= leftover.size()) {
+                leftover.clear();
+                leftoverPos = 0;
+            }
+        }
+        while (got < need) {
+            int r = TcpReadSomeInterruptible(sock, out + got, need - got, stopRequested_, timeoutMs);
+            if (r > 0) {
+                got += static_cast<size_t>(r);
+            } else if (r == -2 && allowIdleTimeout && got == 0 && !stopRequested_.load(std::memory_order_acquire)) {
+                outIdleTimeout = true;
+                return false;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    };
 
     logsStreamConnected_.store(true, std::memory_order_relaxed);
-    Logger::Info("ProxyApiProbe", "Full-event log stream active via TCP WebSocket: " + TrimAscii(cfg.manualHost) + ":" + std::to_string(cfg.manualPort));
+    Logger::Info("ProxyApiProbe", std::string("Full-event log stream active via TCP (") + (isWs ? "WS" : "HTTP") + "): " + trimmedHost + ":" + std::to_string(cfg.manualPort));
 
-    std::vector<char> chunk(16384);
-    std::string msgBuf;
-    msgBuf.reserve(16384);
     std::vector<TrafficDelta> batchDeltas;
     std::vector<ConnectionEventRow> batchEvents;
     auto lastEmit = std::chrono::steady_clock::now();
@@ -2247,43 +2736,146 @@ bool ProxyApiProbe::RunTcpLogsStream(const AppConfig& cfg) {
         }
     };
 
-    while (!stopRequested_.load()) {
-        AppConfig liveCfg = configProvider_();
-        if (liveCfg.proxyEndpointMode != ProxyEndpointMode::ManualTcp ||
-            liveCfg.manualHost != cfg.manualHost || liveCfg.manualPort != cfg.manualPort) {
-            break;
-        }
-
-        DWORD bytesRead = 0;
-        WINHTTP_WEB_SOCKET_BUFFER_TYPE bufType = WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
-        DWORD err = WinHttpWebSocketReceive(hWs, chunk.data(), static_cast<DWORD>(chunk.size()), &bytesRead, &bufType);
-        if (err != ERROR_SUCCESS) {
-            if (err == ERROR_WINHTTP_TIMEOUT) {
-                maybeFlushBatch(true);
-                continue;
+    if (isWs) {
+        std::string msgBuf;
+        msgBuf.reserve(16384);
+        bool inTextMessage = false;
+        constexpr size_t kMaxLogWsMessageBytes = 4ULL * 1024ULL * 1024ULL;
+        while (!stopRequested_.load(std::memory_order_acquire)) {
+            AppConfig liveCfg = configProvider_();
+            if (liveCfg.proxyEndpointMode != ProxyEndpointMode::ManualTcp ||
+                liveCfg.manualHost != cfg.manualHost || liveCfg.manualPort != cfg.manualPort ||
+                liveCfg.manualSecret != cfg.manualSecret) {
+                break;
             }
-            break;
-        }
 
-        if (bufType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
-        if (bytesRead > 0 && msgBuf.size() + bytesRead <= 4ULL * 1024ULL * 1024ULL) {
-            msgBuf.append(chunk.data(), bytesRead);
+            uint8_t hdr2[2]{};
+            bool idleTimeout = false;
+            if (!readExactBuffered(hdr2, 2, 1500, true, idleTimeout)) {
+                if (idleTimeout) {
+                    maybeFlushBatch(true);
+                    continue;
+                }
+                break;
+            }
+
+            bool fin = (hdr2[0] & 0x80u) != 0;
+            uint8_t opcode = hdr2[0] & 0x0Fu;
+            bool masked = (hdr2[1] & 0x80u) != 0;
+            uint64_t payloadLen = hdr2[1] & 0x7Fu;
+            bool dummyIdle = false;
+
+            if (payloadLen == 126) {
+                uint8_t ext[2]{};
+                if (!readExactBuffered(ext, 2, 3000, false, dummyIdle)) break;
+                payloadLen = (static_cast<uint64_t>(ext[0]) << 8) | ext[1];
+            } else if (payloadLen == 127) {
+                uint8_t ext[8]{};
+                if (!readExactBuffered(ext, 8, 3000, false, dummyIdle)) break;
+                payloadLen = 0;
+                for (int i = 0; i < 8; ++i) payloadLen = (payloadLen << 8) | ext[i];
+            }
+            if (payloadLen > kMaxLogWsMessageBytes) break;
+
+            uint8_t maskKey[4]{};
+            if (masked) {
+                if (!readExactBuffered(maskKey, 4, 3000, false, dummyIdle)) break;
+            }
+
+            std::string frame;
+            frame.resize(static_cast<size_t>(payloadLen));
+            if (payloadLen > 0 && !readExactBuffered(frame.data(), static_cast<size_t>(payloadLen), 4000, false, dummyIdle)) {
+                break;
+            }
+            if (masked) {
+                for (size_t i = 0; i < frame.size(); ++i) {
+                    frame[i] = static_cast<char>(static_cast<uint8_t>(frame[i]) ^ maskKey[i & 3]);
+                }
+            }
+
+            if (opcode == 0x8) {
+                break;
+            } else if (opcode == 0x9) {
+                auto pong = BuildMaskedPongFrame(frame);
+                TcpWriteAllInterruptible(sock, pong.data(), pong.size(), stopRequested_, 1000);
+                continue;
+            } else if (opcode == 0xA) {
+                continue;
+            } else if (opcode == 0x2) {
+                inTextMessage = false;
+                msgBuf.clear();
+                continue;
+            } else if (opcode == 0x1 || (opcode == 0x0 && inTextMessage)) {
+                if (opcode == 0x1) {
+                    msgBuf.clear();
+                    inTextMessage = true;
+                }
+                if (msgBuf.size() + frame.size() > kMaxLogWsMessageBytes) break;
+                msgBuf.append(frame);
+                if (fin) {
+                    inTextMessage = false;
+                    if (!msgBuf.empty()) {
+                        HandleProxyLogJsonMessage(msgBuf, batchDeltas, batchEvents, rateWinStart, framesInWin, detailsInWin, debugInWin);
+                        msgBuf.clear();
+                        maybeFlushBatch(false);
+                    }
+                }
+            }
         }
-        if (bufType == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE && !msgBuf.empty()) {
-            HandleProxyLogJsonMessage(msgBuf, batchDeltas, batchEvents, rateWinStart, framesInWin, detailsInWin, debugInWin);
-            msgBuf.clear();
-            maybeFlushBatch(false);
+    } else {
+        std::string lineBuf;
+        ChunkedStreamDecoder chunkDec;
+        char readBuf[4096];
+        auto processLines = [&]() {
+            size_t pos = 0;
+            while (true) {
+                size_t nl = lineBuf.find('\n', pos);
+                if (nl == std::string::npos) break;
+                std::string line = TrimAscii(std::string_view(lineBuf).substr(pos, nl - pos));
+                pos = nl + 1;
+                if (!line.empty() && line.front() == '{') {
+                    HandleProxyLogJsonMessage(line, batchDeltas, batchEvents, rateWinStart, framesInWin, detailsInWin, debugInWin);
+                }
+            }
+            if (pos > 0) lineBuf.erase(0, pos);
+            if (lineBuf.size() > 262144) lineBuf.clear();
+        };
+        if (isChunkedHttp) {
+            chunkDec.Feed(leftover, lineBuf);
+        } else {
+            lineBuf = std::move(leftover);
+        }
+        processLines();
+        maybeFlushBatch(false);
+
+        while (!stopRequested_.load(std::memory_order_acquire) && (!isChunkedHttp || chunkDec.state != ChunkedStreamDecoder::State::Done)) {
+            AppConfig liveCfg = configProvider_();
+            if (liveCfg.proxyEndpointMode != ProxyEndpointMode::ManualTcp ||
+                liveCfg.manualHost != cfg.manualHost || liveCfg.manualPort != cfg.manualPort ||
+                liveCfg.manualSecret != cfg.manualSecret) {
+                break;
+            }
+            int r = TcpReadSomeInterruptible(sock, readBuf, sizeof(readBuf), stopRequested_, 1500);
+            if (r > 0) {
+                if (isChunkedHttp) {
+                    if (!chunkDec.Feed(std::string_view(readBuf, static_cast<size_t>(r)), lineBuf)) break;
+                } else {
+                    lineBuf.append(readBuf, static_cast<size_t>(r));
+                }
+                processLines();
+                maybeFlushBatch(false);
+            } else if (r == -2 && !stopRequested_.load(std::memory_order_acquire)) {
+                maybeFlushBatch(true);
+            } else {
+                break;
+            }
         }
     }
 
-    DrainExpiredPendingInfoLogs(batchDeltas, batchEvents, true);
+    DrainExpiredPendingInfoLogs(batchDeltas, batchEvents, false);
     EmitEventBatch(batchDeltas, batchEvents);
     logsStreamConnected_.store(false, std::memory_order_relaxed);
-
-    WinHttpWebSocketClose(hWs, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
-    WinHttpCloseHandle(hWs);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
+    closesocket(sock);
     return true;
 }
 
@@ -2336,9 +2928,6 @@ void ProxyApiProbe::ProcessConnectionsPayload(
     int64_t directDownDelta = 0, directUpDelta = 0;
     int64_t rejectDownDelta = 0, rejectUpDelta = 0;
     size_t emittedConnEvents = 0;
-
-    std::vector<ConnSigKey> newlySeenSigs;
-    newlySeenSigs.reserve(items.size());
 
     for (const auto& item : items) {
         if (!item.IsObject()) continue;
@@ -2399,12 +2988,14 @@ void ProxyApiProbe::ProcessConnectionsPayload(
         ConnSigKey sig = MakeConnSigKey(m.protocol, normSrcIp, m.srcPort, m.destPort, m.host);
         int64_t connInc = 0;
         if (isNewConn || hasDelta) {
-            newlySeenSigs.push_back(sig);
-        }
-        if (isNewConn) {
             std::lock_guard<std::mutex> lock(dedupLogMutex_);
-            if (countedFromLogs_.find(sig) == countedFromLogs_.end()) {
-                connInc = 1;
+            PruneDedupMapsLocked(nowSteady);
+            seenFromConns_[sig] = nowSteady + std::chrono::seconds(15);
+            if (isNewConn) {
+                auto cit = countedFromLogs_.find(sig);
+                if (cit == countedFromLogs_.end() || cit->second <= nowSteady) {
+                    connInc = 1;
+                }
             }
         }
 
@@ -2487,15 +3078,6 @@ void ProxyApiProbe::ProcessConnectionsPayload(
             lr.uploadRateBps = static_cast<int64_t>(static_cast<double>(deltaUp) / elapsedSec);
             lr.downloadRateBps = static_cast<int64_t>(static_cast<double>(deltaDown) / elapsedSec);
             snap.liveConnections.push_back(std::move(lr));
-        }
-    }
-
-    if (!newlySeenSigs.empty()) {
-        std::lock_guard<std::mutex> lock(dedupLogMutex_);
-        PruneDedupMapsLocked(nowSteady);
-        auto ttl = nowSteady + std::chrono::seconds(15);
-        for (const auto& s : newlySeenSigs) {
-            seenFromConns_[s] = ttl;
         }
     }
 

@@ -28,6 +28,8 @@ std::atomic<uint64_t> g_logVersion{ 1 };
 
 std::mutex g_crashMutex;
 std::function<void()> g_emergencyFlush;
+wchar_t g_crashLogPathBuf[MAX_PATH * 2]{};
+std::atomic<bool> g_crashLogPathReady{ false };
 
 void RotateIfNeededLocked() {
     if (g_logPath.empty() || g_currentFileSize < kMaxLogFileBytes) return;
@@ -50,33 +52,33 @@ void RotateIfNeededLocked() {
 }
 
 LONG WINAPI UnhandledCrashFilter(EXCEPTION_POINTERS* ep) {
+    // SEH 崩溃处理器禁止阻塞等待 g_logMutex 或执行堆/SQLite/COM 调用，防止二次死锁
+    if (g_crashLogPathReady.load(std::memory_order_acquire)) {
+        HANDLE hFile = CreateFileW(
+            g_crashLogPathBuf, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile != INVALID_HANDLE_VALUE) {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+            void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+            char buf[256];
+            int n = std::snprintf(buf, sizeof(buf),
+                "[%04u-%02u-%02u %02u:%02u:%02u] FATAL UnhandledException code=0x%08lX addr=%p\r\n",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                static_cast<unsigned long>(code), addr);
+            if (n > 0) {
+                DWORD written = 0;
+                WriteFile(hFile, buf, static_cast<DWORD>(n), &written, nullptr);
+            }
+            CloseHandle(hFile);
+        }
+    }
     try {
-        std::wstring crashPath;
-        {
-            std::lock_guard<std::mutex> lock(g_logMutex);
-            if (!g_logDir.empty()) {
-                crashPath = g_logDir + L"\\crash.log";
-            }
-            if (g_logFile.is_open()) {
-                g_logFile.flush();
-            }
-        }
-        if (!crashPath.empty()) {
-            std::ofstream ofs(crashPath, std::ios::binary | std::ios::app);
-            if (ofs) {
-                DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
-                void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
-                char buf[256];
-                std::snprintf(buf, sizeof(buf), "[%s] FATAL UnhandledException code=0x%08lX addr=%p\r\n",
-                    CurrentLocalTimestamp().c_str(), static_cast<unsigned long>(code), addr);
-                ofs << buf;
-                ofs.flush();
-            }
-        }
         std::function<void()> flushFn;
-        {
-            std::lock_guard<std::mutex> lock(g_crashMutex);
+        if (g_crashMutex.try_lock()) {
             flushFn = g_emergencyFlush;
+            g_crashMutex.unlock();
         }
         if (flushFn) {
             flushFn();
@@ -108,6 +110,11 @@ void Logger::Init(const std::wstring& dataDir) {
     std::error_code ec;
     fs::create_directories(g_logDir, ec);
     g_logPath = g_logDir + L"\\trafficlens.log";
+    std::wstring crashPath = g_logDir + L"\\crash.log";
+    if (crashPath.size() < (MAX_PATH * 2 - 1)) {
+        wcsncpy_s(g_crashLogPathBuf, crashPath.c_str(), _TRUNCATE);
+        g_crashLogPathReady.store(true, std::memory_order_release);
+    }
     g_currentFileSize = fs::exists(g_logPath, ec) ? static_cast<uint64_t>(fs::file_size(g_logPath, ec)) : 0;
     RotateIfNeededLocked();
     if (!g_logFile.is_open()) {

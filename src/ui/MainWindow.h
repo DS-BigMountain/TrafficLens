@@ -50,7 +50,7 @@ public:
     void ShowToast(const std::wstring& message, bool isError = false);
 
 private:
-    static constexpr UINT WM_UI_DISPATCH = WM_APP + 201;
+    static constexpr UINT WM_UI_DISPATCH = UiDispatchBridge::WM_UI_DISPATCH;
     static constexpr UINT_PTR kTimerLiveId = 1001;
     static constexpr UINT_PTR kTimerDbId = 1002;
     static constexpr UINT_PTR kTimerToastId = 1003;
@@ -90,8 +90,7 @@ private:
     std::unordered_map<std::string, std::vector<int>>* batchColSave_ = nullptr;
 
     LifecycleGuard lifecycle_;
-    std::mutex uiQueueMutex_;
-    std::deque<std::function<void()>> uiQueue_;
+    std::shared_ptr<UiDispatchBridge> uiBridge_;
 
     ViewHost host_{};
     std::unique_ptr<OverviewView> overviewView_;
@@ -163,6 +162,7 @@ private:
     void OpenExportFlow();
     void OpenRuleBuilderForTarget(const RowActionTarget& target);
     void OpenAddWatchForTarget(const RowActionTarget& target);
+    void OpenProcessFolderGuarded(const std::string& processName);
     void ShowRowContextMenu(const RowActionTarget& target, POINT screenPt);
     void RestartElevated();
 

@@ -58,19 +58,42 @@ void DualDeduplicator::SetOptions(bool enableDedup, bool ignoreLan) {
     ignoreLan_.store(ignoreLan, std::memory_order_relaxed);
 }
 
+namespace {
+
+bool IsIpv4MappedV6(const std::array<uint8_t, 16>& ipBytes) {
+    for (int i = 0; i < 10; ++i) {
+        if (ipBytes[i] != 0) return false;
+    }
+    return ipBytes[10] == 0xFF && ipBytes[11] == 0xFF;
+}
+
+} // namespace
+
 bool DualDeduplicator::IsFakeIpRange(const std::array<uint8_t, 16>& ipBytes, bool isIpv6) {
+    if (isIpv6 && IsIpv4MappedV6(ipBytes)) {
+        return ipBytes[12] == 198 && (ipBytes[13] == 18 || ipBytes[13] == 19);
+    }
     if (!isIpv6) {
         // RFC 2544 / Clash & sing-box 常用 Fake-IP 段: 198.18.0.0/15
         return ipBytes[0] == 198 && (ipBytes[1] == 18 || ipBytes[1] == 19);
     }
-    // fc00::/18 常见 IPv6 Fake-IP 段 (fc00::/7 中的 fc00:0:...)
-    return ipBytes[0] == 0xFC && ipBytes[1] == 0x00 && ipBytes[2] == 0x00 && ipBytes[3] == 0x00;
+    // fc00::/18 常见 IPv6 Fake-IP 段 (前 18 bits = 0xFC, 0x00, top 2 bits of byte[2] == 0)
+    return ipBytes[0] == 0xFC && ipBytes[1] == 0x00 && (ipBytes[2] & 0xC0) == 0;
 }
 
 bool DualDeduplicator::IsPrivateOrMulticastIp(const std::array<uint8_t, 16>& ipBytes, bool isIpv6) {
+    if (isIpv6 && IsIpv4MappedV6(ipBytes)) {
+        std::array<uint8_t, 16> v4{};
+        v4[0] = ipBytes[12];
+        v4[1] = ipBytes[13];
+        v4[2] = ipBytes[14];
+        v4[3] = ipBytes[15];
+        return IsPrivateOrMulticastIp(v4, false);
+    }
     if (!isIpv6) {
         uint8_t a = ipBytes[0];
         uint8_t b = ipBytes[1];
+        if (a == 0) return true;                                   // 0.0.0.0/8 unspecified
         if (a == 10) return true;                                  // 10.0.0.0/8
         if (a == 172 && b >= 16 && b <= 31) return true;           // 172.16.0.0/12
         if (a == 192 && b == 168) return true;                     // 192.168.0.0/16
@@ -79,6 +102,14 @@ bool DualDeduplicator::IsPrivateOrMulticastIp(const std::array<uint8_t, 16>& ipB
         if (a >= 224) return true;                                 // multicast & broadcast
         return false;
     } else {
+        bool allZeroPrefix = true;
+        for (int i = 0; i < 15; ++i) {
+            if (ipBytes[i] != 0) {
+                allZeroPrefix = false;
+                break;
+            }
+        }
+        if (allZeroPrefix && (ipBytes[15] == 0 || ipBytes[15] == 1)) return true; // :: / ::1
         uint8_t b0 = ipBytes[0];
         uint8_t b1 = ipBytes[1];
         if ((b0 & 0xFE) == 0xFC) return true;                      // fc00::/7 ULA
@@ -101,16 +132,17 @@ void DualDeduplicator::RefreshTunAdaptersIfStale() {
 
     ULONG bufLen = 16384;
     std::vector<uint8_t> buf(bufLen);
-    ULONG ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+    ULONG ret = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
         nullptr, reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &bufLen);
     if (ret == ERROR_BUFFER_OVERFLOW) {
         buf.resize(bufLen);
-        ret = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+        ret = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
             nullptr, reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &bufLen);
     }
     if (ret != NO_ERROR) return;
 
-    std::vector<TunSubnetV4> detected;
+    std::vector<TunSubnetV4> detectedV4;
+    std::vector<TunSubnetV6> detectedV6;
     for (auto* aa = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()); aa != nullptr; aa = aa->Next) {
         if (aa->OperStatus != IfOperStatusUp) continue;
         std::string desc = aa->Description ? ToLowerAscii(WideToUtf8(aa->Description)) : "";
@@ -127,18 +159,40 @@ void DualDeduplicator::RefreshTunAdaptersIfStale() {
         if (!looksTun) continue;
 
         for (auto* ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
-            if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
-            auto* sin = reinterpret_cast<const sockaddr_in*>(ua->Address.lpSockaddr);
-            uint32_t ipHost = ntohl(sin->sin_addr.S_un.S_addr);
-            uint8_t prefix = ua->OnLinkPrefixLength;
-            if (prefix == 0 || prefix > 32) continue;
-            uint32_t mask = (prefix == 32) ? 0xFFFFFFFFu : (~0u << (32 - prefix));
-            detected.push_back({ ipHost & mask, mask });
+            if (!ua->Address.lpSockaddr) continue;
+            if (ua->Address.lpSockaddr->sa_family == AF_INET) {
+                auto* sin = reinterpret_cast<const sockaddr_in*>(ua->Address.lpSockaddr);
+                uint32_t ipHost = ntohl(sin->sin_addr.S_un.S_addr);
+                uint8_t prefix = ua->OnLinkPrefixLength;
+                if (prefix == 0 || prefix > 32) continue;
+                uint32_t mask = (prefix == 32) ? 0xFFFFFFFFu : (~0u << (32 - prefix));
+                detectedV4.push_back({ ipHost & mask, mask });
+            } else if (ua->Address.lpSockaddr->sa_family == AF_INET6) {
+                auto* sin6 = reinterpret_cast<const sockaddr_in6*>(ua->Address.lpSockaddr);
+                uint8_t prefix = ua->OnLinkPrefixLength;
+                if (prefix == 0 || prefix > 128) continue;
+                TunSubnetV6 sub{};
+                sub.prefixLen = prefix;
+                std::memcpy(sub.network.data(), &sin6->sin6_addr, 16);
+                uint8_t fullBytes = prefix / 8;
+                uint8_t remBits = prefix % 8;
+                if (fullBytes < 16) {
+                    if (remBits > 0) {
+                        uint8_t mask = static_cast<uint8_t>(0xFFu << (8 - remBits));
+                        sub.network[fullBytes] &= mask;
+                        for (size_t k = fullBytes + 1; k < 16; ++k) sub.network[k] = 0;
+                    } else {
+                        for (size_t k = fullBytes; k < 16; ++k) sub.network[k] = 0;
+                    }
+                }
+                detectedV6.push_back(sub);
+            }
         }
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    tunSubnetsV4_ = std::move(detected);
+    tunSubnetsV4_ = std::move(detectedV4);
+    tunSubnetsV6_ = std::move(detectedV6);
 }
 
 bool DualDeduplicator::ShouldExcludeEtwFlow(
@@ -176,15 +230,43 @@ bool DualDeduplicator::ShouldExcludeEtwFlow(
     if (!normProc.empty() && excludedProcessNames_.count(normProc) > 0) {
         return true;
     }
-    if (!isIpv6 && !tunSubnetsV4_.empty()) {
-        uint32_t ipHost = (static_cast<uint32_t>(destIpBytes[0]) << 24) |
-                          (static_cast<uint32_t>(destIpBytes[1]) << 16) |
-                          (static_cast<uint32_t>(destIpBytes[2]) << 8)  |
-                          static_cast<uint32_t>(destIpBytes[3]);
+    bool effectiveV6 = isIpv6;
+    std::array<uint8_t, 16> effectiveIp = destIpBytes;
+    if (isIpv6 && IsIpv4MappedV6(destIpBytes)) {
+        effectiveV6 = false;
+        effectiveIp[0] = destIpBytes[12];
+        effectiveIp[1] = destIpBytes[13];
+        effectiveIp[2] = destIpBytes[14];
+        effectiveIp[3] = destIpBytes[15];
+    }
+    if (!effectiveV6 && !tunSubnetsV4_.empty()) {
+        uint32_t ipHost = (static_cast<uint32_t>(effectiveIp[0]) << 24) |
+                          (static_cast<uint32_t>(effectiveIp[1]) << 16) |
+                          (static_cast<uint32_t>(effectiveIp[2]) << 8)  |
+                          static_cast<uint32_t>(effectiveIp[3]);
         for (const auto& sub : tunSubnetsV4_) {
             if ((ipHost & sub.maskHostOrder) == sub.networkHostOrder) {
                 return true;
             }
+        }
+    } else if (effectiveV6 && !tunSubnetsV6_.empty()) {
+        for (const auto& sub : tunSubnetsV6_) {
+            uint8_t fullBytes = sub.prefixLen / 8;
+            uint8_t remBits = sub.prefixLen % 8;
+            bool match = true;
+            for (uint8_t i = 0; i < fullBytes; ++i) {
+                if (effectiveIp[i] != sub.network[i]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match && remBits > 0) {
+                uint8_t mask = static_cast<uint8_t>(0xFFu << (8 - remBits));
+                if ((effectiveIp[fullBytes] & mask) != sub.network[fullBytes]) {
+                    match = false;
+                }
+            }
+            if (match) return true;
         }
     }
     return false;
@@ -192,21 +274,49 @@ bool DualDeduplicator::ShouldExcludeEtwFlow(
 
 uint32_t DualDeduplicator::FindListeningTcpPid(uint16_t port) {
     if (port == 0) return 0;
-    DWORD size = 0;
-    GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
-    if (size == 0) return 0;
-    std::vector<uint8_t> buf(size);
-    if (GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) != NO_ERROR) {
-        return 0;
-    }
-    auto* tbl = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
     uint16_t netPort = htons(port);
-    for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
-        if (static_cast<uint16_t>(tbl->table[i].dwLocalPort & 0xFFFFu) == netPort) {
-            return tbl->table[i].dwOwningPid;
+
+    auto queryFamily = [netPort](ULONG family) -> uint32_t {
+        DWORD size = 0;
+        std::vector<uint8_t> buf;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            DWORD rc = GetExtendedTcpTable(
+                buf.empty() ? nullptr : buf.data(),
+                &size,
+                FALSE,
+                family,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0);
+            if (rc == ERROR_INSUFFICIENT_BUFFER) {
+                if (size == 0) return 0;
+                buf.resize(static_cast<size_t>(size) + 4096);
+                size = static_cast<DWORD>(buf.size());
+                continue;
+            }
+            if (rc != NO_ERROR) return 0;
+            if (family == AF_INET) {
+                auto* tbl = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
+                for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
+                    if (static_cast<uint16_t>(tbl->table[i].dwLocalPort & 0xFFFFu) == netPort) {
+                        return tbl->table[i].dwOwningPid;
+                    }
+                }
+            } else {
+                auto* tbl = reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID*>(buf.data());
+                for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
+                    if (static_cast<uint16_t>(tbl->table[i].dwLocalPort & 0xFFFFu) == netPort) {
+                        return tbl->table[i].dwOwningPid;
+                    }
+                }
+            }
+            return 0;
         }
-    }
-    return 0;
+        return 0;
+    };
+
+    uint32_t pid = queryFamily(AF_INET);
+    if (pid != 0) return pid;
+    return queryFamily(AF_INET6);
 }
 
 } // namespace tl

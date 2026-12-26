@@ -56,6 +56,9 @@ void WatchlistView::CreateControls() {
         { Localization::TW("Col.Download"), res.S(84), LVCFMT_RIGHT },
         { Localization::TW("Col.Upload"), res.S(84), LVCFMT_RIGHT }
     });
+    auto savedCfg = host_.coordinator->GetConfig();
+    hasSavedRulesCols_ = (savedCfg.columnWidths.count("watch_rules_v3") > 0);
+    hasSavedDetailCols_ = (savedCfg.columnWidths.count("watch_detail_v3") > 0);
     if (host_.onApplySavedColumnWidths) host_.onApplySavedColumnWidths("watch_rules_v3", lvRules_);
     VirtualListView::UpdateSortArrows(lvRules_, host_.state->watchSort);
 
@@ -197,15 +200,17 @@ void WatchlistView::Layout(const RECT& rc) {
     int btnH = res.S(34);
     int btnY = rcRulesCard_.top + (hdrH - btnH) / 2;
     int rx = rcRulesCard_.right - pad;
-    auto placeBtnRight = [&](HWND b, int w) {
+    auto placeBtnRight = [&](HWND b, int w) -> RECT {
         rx -= w;
-        if (b) VirtualListView::SetChildRect(b, rx, btnY, w, btnH);
+        RECT r{ rx, btnY, rx + w, btnY + btnH };
+        if (b) VirtualListView::SetChildRect(b, r.left, r.top, w, btnH);
         rx -= res.S(8);
+        return r;
     };
     placeBtnRight(btnReset_, res.S(118));
     placeBtnRight(btnDelete_, res.S(88));
     placeBtnRight(btnEdit_, res.S(88));
-    placeBtnRight(btnAdd_, res.S(116));
+    rcBtnAdd_ = placeBtnRight(btnAdd_, res.S(116));
 
     if (lvRules_) {
         int lvW = std::max(10, W - res.S(2));
@@ -214,19 +219,21 @@ void WatchlistView::Layout(const RECT& rc) {
             rcRulesCard_.top + hdrH,
             lvW,
             std::max(10, static_cast<int>(rcRulesCard_.bottom - rcRulesCard_.top - hdrH - res.S(2))));
-        VirtualListView::FitColumnsToWidth(lvRules_, {
-            { 0.00, res.S(38),  res.S(42) },  // Checkbox
-            { 0.20, res.S(160), 0 },          // Rule Name
-            { 0.22, res.S(168), 0 },          // Condition
-            { 0.08, res.S(76),  res.S(136) }, // Alert
-            { 0.04, res.S(52),  res.S(72) },  // Active
-            { 0.08, res.S(82),  res.S(120) }, // Down Rate
-            { 0.08, res.S(80),  res.S(118) }, // Up Rate
-            { 0.09, res.S(88),  res.S(124) }, // Period Total
-            { 0.05, res.S(60),  res.S(82) },  // Share
-            { 0.08, res.S(84),  res.S(120) }, // Download
-            { 0.08, res.S(80),  res.S(116) }  // Upload
-        }, lvW, res.dpi);
+        if (!hasSavedRulesCols_) {
+            VirtualListView::FitColumnsToWidth(lvRules_, {
+                { 0.00, res.S(38),  res.S(42) },  // Checkbox
+                { 0.20, res.S(160), 0 },          // Rule Name
+                { 0.22, res.S(168), 0 },          // Condition
+                { 0.08, res.S(76),  res.S(136) }, // Alert
+                { 0.04, res.S(52),  res.S(72) },  // Active
+                { 0.08, res.S(82),  res.S(120) }, // Down Rate
+                { 0.08, res.S(80),  res.S(118) }, // Up Rate
+                { 0.09, res.S(88),  res.S(124) }, // Period Total
+                { 0.05, res.S(60),  res.S(82) },  // Share
+                { 0.08, res.S(84),  res.S(120) }, // Download
+                { 0.08, res.S(80),  res.S(116) }  // Upload
+            }, lvW, res.dpi);
+        }
     }
 
     // 底部命中明细卡头部：[历史明细 | 实时活跃] + 搜索框
@@ -273,18 +280,20 @@ void WatchlistView::Layout(const RECT& rc) {
             rcDetailCard_.top + hdrH,
             lvW,
             std::max(10, static_cast<int>(rcDetailCard_.bottom - rcDetailCard_.top - hdrH - res.S(2))));
-        VirtualListView::FitColumnsToWidth(lvDetail_, {
-            { 0.00, res.S(74),  res.S(80) },  // Type
-            { 0.14, res.S(126), res.S(210) }, // Process
-            { 0.21, res.S(162), 0 },          // Host
-            { 0.15, res.S(126), 0 },          // Endpoint
-            { 0.00, res.S(52),  res.S(58) },  // Proto
-            { 0.13, res.S(112), 0 },          // Rule
-            { 0.12, res.S(102), res.S(190) }, // Outbound
-            { 0.09, res.S(90),  res.S(126) }, // Total / DownRate
-            { 0.08, res.S(88),  res.S(124) }, // Download / UpRate
-            { 0.08, res.S(86),  res.S(120) }  // Upload / Total
-        }, lvW, res.dpi);
+        if (!hasSavedDetailCols_) {
+            VirtualListView::FitColumnsToWidth(lvDetail_, {
+                { 0.00, res.S(74),  res.S(80) },  // Type
+                { 0.14, res.S(126), res.S(210) }, // Process
+                { 0.21, res.S(162), 0 },          // Host
+                { 0.15, res.S(126), 0 },          // Endpoint
+                { 0.00, res.S(52),  res.S(58) },  // Proto
+                { 0.13, res.S(112), 0 },          // Rule
+                { 0.12, res.S(102), res.S(190) }, // Outbound
+                { 0.09, res.S(90),  res.S(126) }, // Total / DownRate
+                { 0.08, res.S(88),  res.S(124) }, // Download / UpRate
+                { 0.08, res.S(86),  res.S(120) }  // Upload / Total
+            }, lvW, res.dpi);
+        }
     }
 }
 
@@ -292,12 +301,14 @@ void WatchlistView::RequestDbRefresh() {
     auto spec = host_.state->BuildTimeRangeSpec();
     auto [startEp, endEp] = ResolveTimeRangeEpochs(spec);
     std::string scope = host_.state->scope;
-    auto token = host_.lifecycleToken;
 
-    host_.runner->PostLatest(TaskLane::Query, [this, startEp, endEp, scope, token]() {
-        if (!token || !token->IsAlive()) return;
-        auto stats = host_.coordinator->ComputeWatchStatsEpoch(startEp, endEp, scope);
-        host_.postToUi([this, stats = std::move(stats)]() mutable {
+    host_.RunGuarded(
+        TaskLane::Query,
+        true,
+        [startEp, endEp, scope](TelemetryCoordinator& coord) {
+            return coord.ComputeWatchStatsEpoch(startEp, endEp, scope);
+        },
+        [this](std::vector<WatchStatRow> stats) {
             rules_ = std::move(stats);
             SortRules();
             if (host_.state->selectedWatchRuleId.empty() && !rules_.empty()) {
@@ -307,7 +318,6 @@ void WatchlistView::RequestDbRefresh() {
             RequestDetailRefresh();
             if (visible_) InvalidateRect(host_.hwnd, &bounds_, FALSE);
         });
-    });
 }
 
 void WatchlistView::RefreshLive() {
@@ -375,22 +385,24 @@ void WatchlistView::RequestDetailRefresh() {
     }
 
     WatchRule ruleCopy = sel->rule;
+    std::string ruleId = ruleCopy.id;
     auto spec = host_.state->BuildTimeRangeSpec();
     auto [startEp, endEp] = ResolveTimeRangeEpochs(spec);
     std::string scope = host_.state->scope;
-    auto token = host_.lifecycleToken;
 
-    host_.runner->Post(TaskLane::Query, [this, ruleCopy, startEp, endEp, scope, token]() {
-        if (!token || !token->IsAlive()) return;
-        auto flows = host_.coordinator->GetWatchMatchedFlowsEpoch(ruleCopy, startEp, endEp, scope);
-        host_.postToUi([this, ruleId = ruleCopy.id, flows = std::move(flows)]() mutable {
+    host_.RunGuarded(
+        TaskLane::Query,
+        false,
+        [ruleCopy = std::move(ruleCopy), startEp, endEp, scope](TelemetryCoordinator& coord) {
+            return coord.GetWatchMatchedFlowsEpoch(ruleCopy, startEp, endEp, scope);
+        },
+        [this, ruleId = std::move(ruleId)](std::vector<DetailedFlowRow> flows) {
             if (host_.state->selectedWatchRuleId != ruleId || host_.state->watchDetailLiveMode) return;
             rawHistoryFlows_ = std::move(flows);
             FilterAndSortDetail();
             SyncDetailList();
             if (visible_) InvalidateRect(host_.hwnd, &rcDetailCard_, FALSE);
         });
-    });
 }
 
 void WatchlistView::SortRules() {
@@ -403,6 +415,14 @@ void WatchlistView::SortRules() {
             case 0: cmp = (a.rule.enabled == b.rule.enabled) ? 0 : (a.rule.enabled ? 1 : -1); break;
             case 1: cmp = _stricmp(CompiledWatchRule::LocalizedDisplayName(a.rule).c_str(), CompiledWatchRule::LocalizedDisplayName(b.rule).c_str()); break;
             case 2: cmp = _stricmp(a.TargetSummary().c_str(), b.TargetSummary().c_str()); break;
+            case 3: {
+                int alertA = (a.quotaAlertActive || a.rateAlertActive) ? 2 : ((a.rule.dailyQuotaBytes > 0 || a.rule.rateAlertBps > 0) ? 1 : 0);
+                int alertB = (b.quotaAlertActive || b.rateAlertActive) ? 2 : ((b.rule.dailyQuotaBytes > 0 || b.rule.rateAlertBps > 0) ? 1 : 0);
+                if (alertA != alertB) cmp = (alertA < alertB) ? -1 : 1;
+                else if (a.rule.dailyQuotaBytes != b.rule.dailyQuotaBytes) cmp = (a.rule.dailyQuotaBytes < b.rule.dailyQuotaBytes) ? -1 : 1;
+                else if (a.rule.rateAlertBps != b.rule.rateAlertBps) cmp = (a.rule.rateAlertBps < b.rule.rateAlertBps) ? -1 : 1;
+                break;
+            }
             case 4: cmp = (a.activeMatchCount < b.activeMatchCount) ? -1 : (a.activeMatchCount > b.activeMatchCount ? 1 : 0); break;
             case 5: cmp = (a.liveDownloadBps < b.liveDownloadBps) ? -1 : (a.liveDownloadBps > b.liveDownloadBps ? 1 : 0); break;
             case 6: cmp = (a.liveUploadBps < b.liveUploadBps) ? -1 : (a.liveUploadBps > b.liveUploadBps ? 1 : 0); break;
@@ -572,12 +592,12 @@ void WatchlistView::DeleteSelectedRule() {
         host_.onShowToast(Localization::TW("Watch.SelectFirst"), true);
         return;
     }
+    std::string delId = sel->rule.id;
     std::wstring nameW = Utf8ToWide(CompiledWatchRule::LocalizedDisplayName(sel->rule));
     std::wstring prompt = Localization::F1W("Watch.DeleteConfirm", nameW);
     if (MessageBoxW(host_.hwnd, prompt.c_str(), Localization::TW("Common.Confirm").c_str(), MB_YESNO | MB_ICONQUESTION) != IDYES) {
         return;
     }
-    std::string delId = sel->rule.id;
     auto cfg = host_.coordinator->GetConfig();
     cfg.watchRules.erase(std::remove_if(cfg.watchRules.begin(), cfg.watchRules.end(), [&delId](const WatchRule& r) {
         return r.id == delId;
@@ -622,12 +642,17 @@ void WatchlistView::FocusSearch() {
 bool WatchlistView::HandleEscape() {
     if (!visible_ || host_.state->watchDetailSearch.empty()) return false;
     host_.state->watchDetailSearch.clear();
+    hoveredSearchClear_ = false;
     suppressSearchChange_ = true;
     if (editDetailSearch_) SetWindowTextW(editDetailSearch_, L"");
     suppressSearchChange_ = false;
     Layout(bounds_);
-    FilterAndSortDetail();
-    SyncDetailList();
+    if (host_.state->watchDetailLiveMode) {
+        RefreshLive();
+    } else {
+        FilterAndSortDetail();
+        SyncDetailList();
+    }
     InvalidateRect(host_.hwnd, &rcDetailCard_, FALSE);
     return true;
 }
@@ -645,14 +670,17 @@ void WatchlistView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     const auto& acc = ThemeManager::Accent();
     SetBkMode(hdc, TRANSPARENT);
     int pad = res.S(14);
-    int hdrH = res.S(50);
+    int hdrH = res.S(54);
 
-    // 规则卡片头部
+    // 规则卡片头部（严格锚定 Layout 产出的 rcBtnAdd_.left）
     DrawElevatedCard(g, rcRulesCard_, res.Sf(6.0f));
     HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
     SetTextColor(hdc, pal.textPrimary);
-    RECT rTitle = { rcRulesCard_.left + pad, rcRulesCard_.top, rcRulesCard_.right - res.S(410), rcRulesCard_.top + hdrH };
-    DrawTextW(hdc, Localization::TW("Watch.RulesTitle").c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    int rTitleMaxR = (rcBtnAdd_.left > rcRulesCard_.left + pad + res.S(40))
+        ? (rcBtnAdd_.left - res.S(10))
+        : (rcRulesCard_.right - pad);
+    RECT rTitle = { rcRulesCard_.left + pad, rcRulesCard_.top, rTitleMaxR, rcRulesCard_.top + hdrH };
+    DrawTextW(hdc, Localization::TW("Watch.RulesTitle").c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     // 明细卡片头部
     DrawElevatedCard(g, rcDetailCard_, res.Sf(6.0f));
@@ -803,6 +831,9 @@ RowActionTarget WatchlistView::BuildDetailRowTarget(int rowIdx) const {
         t.host = c.host;
         t.destIp = c.destIp;
         t.destPort = c.destPort;
+        t.sourceIp = c.sourceIp;
+        t.inboundPort = c.inboundPort;
+        t.inboundType = c.inboundType;
         t.protocol = c.protocol;
         t.rule = c.rule;
         t.outbound = c.outbound;

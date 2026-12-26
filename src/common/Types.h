@@ -144,29 +144,47 @@ inline int64_t CurrentUtcEpochMillis() {
     return ms >= kEpochDiffMs ? static_cast<int64_t>(ms - kEpochDiffMs) : 0;
 }
 
-inline int64_t FloorToHourEpoch(int64_t unixSec) {
-    return (unixSec / 3600LL) * 3600LL;
-}
-
-inline int64_t CurrentUtcHourEpoch() {
-    return FloorToHourEpoch(CurrentUtcEpochSeconds());
-}
-
 inline SYSTEMTIME UtcEpochToLocalSystemTime(int64_t unixSec) {
     FILETIME utcFt = UnixSecondsToFileTime(unixSec);
+    SYSTEMTIME utcSt{};
+    FileTimeToSystemTime(&utcFt, &utcSt);
+    SYSTEMTIME localSt{};
+    if (SystemTimeToTzSpecificLocalTime(nullptr, &utcSt, &localSt)) {
+        return localSt;
+    }
     FILETIME localFt{};
     FileTimeToLocalFileTime(&utcFt, &localFt);
-    SYSTEMTIME st{};
-    FileTimeToSystemTime(&localFt, &st);
-    return st;
+    FileTimeToSystemTime(&localFt, &localSt);
+    return localSt;
 }
 
 inline int64_t LocalSystemTimeToUtcEpoch(const SYSTEMTIME& localSt) {
+    SYSTEMTIME utcSt{};
+    if (TzSpecificLocalTimeToSystemTime(nullptr, &localSt, &utcSt)) {
+        FILETIME utcFt{};
+        if (SystemTimeToFileTime(&utcSt, &utcFt)) {
+            return FileTimeToUnixSeconds(utcFt);
+        }
+    }
     FILETIME localFt{};
     if (!SystemTimeToFileTime(&localSt, &localFt)) return 0;
     FILETIME utcFt{};
     if (!LocalFileTimeToFileTime(&localFt, &utcFt)) return 0;
     return FileTimeToUnixSeconds(utcFt);
+}
+
+inline int64_t FloorToHourEpoch(int64_t unixSec) {
+    if (unixSec <= 0) return 0;
+    SYSTEMTIME localSt = UtcEpochToLocalSystemTime(unixSec);
+    localSt.wMinute = 0;
+    localSt.wSecond = 0;
+    localSt.wMilliseconds = 0;
+    int64_t floored = LocalSystemTimeToUtcEpoch(localSt);
+    return floored > 0 ? floored : ((unixSec / 3600LL) * 3600LL);
+}
+
+inline int64_t CurrentUtcHourEpoch() {
+    return FloorToHourEpoch(CurrentUtcEpochSeconds());
 }
 
 inline std::string LocalHourBucketFromEpoch(int64_t hourEpoch) {
@@ -201,49 +219,41 @@ inline int64_t EpochFromLocalHourBucket(const std::string& bucket) {
     return FloorToHourEpoch(LocalSystemTimeToUtcEpoch(st));
 }
 
-inline std::string OffsetDaysHourBucket(int deltaDays, bool startOfDay = false) {
+inline SYSTEMTIME LocalDateFromOffsetDays(int deltaDays) {
+    SYSTEMTIME nowLocal{};
+    GetLocalTime(&nowLocal);
+    nowLocal.wHour = 12;
+    nowLocal.wMinute = 0;
+    nowLocal.wSecond = 0;
+    nowLocal.wMilliseconds = 0;
     FILETIME ft{};
-    GetSystemTimeAsFileTime(&ft);
-    ULARGE_INTEGER uli{};
-    uli.LowPart = ft.dwLowDateTime;
-    uli.HighPart = ft.dwHighDateTime;
-    int64_t ticks = static_cast<int64_t>(uli.QuadPart) + static_cast<int64_t>(deltaDays) * 86400LL * 10000000LL;
-    uli.QuadPart = static_cast<ULONGLONG>(ticks > 0 ? ticks : 0);
-    ft.dwLowDateTime = uli.LowPart;
-    ft.dwHighDateTime = uli.HighPart;
-
-    FILETIME localFt{};
-    FileTimeToLocalFileTime(&ft, &localFt);
-    SYSTEMTIME st{};
-    FileTimeToSystemTime(&localFt, &st);
-    if (startOfDay) {
-        st.wHour = 0;
-        st.wMinute = 0;
-        st.wSecond = 0;
+    if (SystemTimeToFileTime(&nowLocal, &ft)) {
+        ULARGE_INTEGER uli{};
+        uli.LowPart = ft.dwLowDateTime;
+        uli.HighPart = ft.dwHighDateTime;
+        int64_t ticks = static_cast<int64_t>(uli.QuadPart) + static_cast<int64_t>(deltaDays) * 86400LL * 10000000LL;
+        uli.QuadPart = static_cast<ULONGLONG>(ticks > 0 ? ticks : 0);
+        ft.dwLowDateTime = uli.LowPart;
+        ft.dwHighDateTime = uli.HighPart;
+        SYSTEMTIME st{};
+        if (FileTimeToSystemTime(&ft, &st)) {
+            st.wHour = 0;
+            st.wMinute = 0;
+            st.wSecond = 0;
+            st.wMilliseconds = 0;
+            return st;
+        }
     }
-    return FormatLocalTime(st, true);
+    nowLocal.wHour = 0;
+    return nowLocal;
 }
 
-inline SYSTEMTIME LocalDateFromOffsetDays(int deltaDays) {
-    FILETIME ft{};
-    GetSystemTimeAsFileTime(&ft);
-    ULARGE_INTEGER uli{};
-    uli.LowPart = ft.dwLowDateTime;
-    uli.HighPart = ft.dwHighDateTime;
-    int64_t ticks = static_cast<int64_t>(uli.QuadPart) + static_cast<int64_t>(deltaDays) * 86400LL * 10000000LL;
-    uli.QuadPart = static_cast<ULONGLONG>(ticks > 0 ? ticks : 0);
-    ft.dwLowDateTime = uli.LowPart;
-    ft.dwHighDateTime = uli.HighPart;
-
-    FILETIME localFt{};
-    FileTimeToLocalFileTime(&ft, &localFt);
-    SYSTEMTIME st{};
-    FileTimeToSystemTime(&localFt, &st);
-    st.wHour = 0;
-    st.wMinute = 0;
-    st.wSecond = 0;
-    st.wMilliseconds = 0;
-    return st;
+inline std::string OffsetDaysHourBucket(int deltaDays, bool startOfDay = false) {
+    if (startOfDay) {
+        return FormatLocalTime(LocalDateFromOffsetDays(deltaDays), true);
+    }
+    int64_t shifted = CurrentUtcEpochSeconds() + static_cast<int64_t>(deltaDays) * 86400LL;
+    return FormatLocalTime(UtcEpochToLocalSystemTime(shifted > 0 ? shifted : 0), true);
 }
 
 inline bool IsValidLocalDate(const SYSTEMTIME& st) {
@@ -522,6 +532,7 @@ struct ProcessProxyConfig {
     int socksPort = 7897;
     std::string socksUser;
     std::string socksPass;
+    std::string socksPassEncPreserved;
     bool bypassLan = true;
     ProcessProxyFailPolicy failPolicy = ProcessProxyFailPolicy::FailClosed;
     bool enableLocalSniff = true;
@@ -808,6 +819,7 @@ struct AppConfig {
     std::string manualHost = "127.0.0.1";
     int manualPort = 9097;
     std::string manualSecret;
+    std::string manualSecretEncPreserved;
     std::string preferredPipeName; // 用户在自动发现多个管道时可选指定
     bool useWebSocketProxy = true;
     double pollIntervalSeconds = 2.0;

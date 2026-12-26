@@ -345,17 +345,21 @@ bool TrafficDatabase::IsHealthy() const {
     return db_ != nullptr;
 }
 
-bool TrafficDatabase::CheckIntegrityLocked() {
-    if (!db_) return false;
+int TrafficDatabase::CheckIntegrityLocked() {
+    if (!db_) return -1;
     StmtGuard s;
-    if (sqlite3_prepare_v2(db_, "PRAGMA quick_check(1);", -1, &s.stmt, nullptr) != SQLITE_OK) {
-        return false;
+    int rc = sqlite3_prepare_v2(db_, "PRAGMA quick_check(1);", -1, &s.stmt, nullptr);
+    if (rc != SQLITE_OK) {
+        if (rc == SQLITE_CORRUPT || rc == SQLITE_NOTADB) return 0;
+        return -1;
     }
-    if (sqlite3_step(s.stmt) == SQLITE_ROW) {
+    rc = sqlite3_step(s.stmt);
+    if (rc == SQLITE_ROW) {
         std::string res = ColText(s.stmt, 0);
-        return EqualsIgnoreCase(res, "ok");
+        return EqualsIgnoreCase(res, "ok") ? 1 : 0;
     }
-    return false;
+    if (rc == SQLITE_CORRUPT || rc == SQLITE_NOTADB) return 0;
+    return -1;
 }
 
 void TrafficDatabase::QuarantineCorruptDbLocked() {
@@ -369,13 +373,41 @@ void TrafficDatabase::QuarantineCorruptDbLocked() {
     std::swprintf(suf, 48, L".corrupt.%04u%02u%02u_%02u%02u%02u",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     std::error_code ec;
+    bool moved = false;
     if (fs::exists(dbPath_, ec)) {
         fs::rename(dbPath_, dbPath_ + suf, ec);
+        moved = !ec;
     }
-    fs::remove(dbPath_ + L"-wal", ec);
+    if (fs::exists(dbPath_ + L"-wal", ec)) {
+        fs::rename(dbPath_ + L"-wal", dbPath_ + suf + L"-wal", ec);
+    }
     fs::remove(dbPath_ + L"-shm", ec);
-    recoveredFromCorruption_ = true;
-    Logger::Error("TrafficDatabase", "Corrupt database quarantined and recreated cleanly.");
+    if (moved) {
+        recoveredFromCorruption_ = true;
+        Logger::Error("TrafficDatabase", "Corrupt database quarantined and recreated cleanly.");
+    } else {
+        Logger::Error("TrafficDatabase", "Failed to quarantine database file (may be locked).");
+    }
+}
+
+void TrafficDatabase::PruneOrphanDimensionsLocked() {
+    if (!db_) return;
+    const char* pruneSql =
+        "DELETE FROM dim_process WHERE id NOT IN (SELECT DISTINCT process_id FROM traffic_hourly_v3) "
+        "AND id NOT IN (SELECT DISTINCT process_id FROM traffic_daily_rollup) "
+        "AND id NOT IN (SELECT DISTINCT process_id FROM connection_events);"
+        "DELETE FROM dim_host WHERE id NOT IN (SELECT DISTINCT host_id FROM traffic_hourly_v3) "
+        "AND id NOT IN (SELECT DISTINCT host_id FROM connection_events);"
+        "DELETE FROM dim_rule WHERE id NOT IN (SELECT DISTINCT rule_id FROM traffic_hourly_v3) "
+        "AND id NOT IN (SELECT DISTINCT rule_id FROM connection_events);"
+        "DELETE FROM dim_outbound WHERE id NOT IN (SELECT DISTINCT outbound_id FROM traffic_hourly_v3) "
+        "AND id NOT IN (SELECT DISTINCT outbound_id FROM traffic_daily_rollup) "
+        "AND id NOT IN (SELECT DISTINCT outbound_id FROM connection_events);"
+        "DELETE FROM dim_source_ip WHERE id NOT IN (SELECT DISTINCT source_ip_id FROM traffic_hourly_v3) "
+        "AND id NOT IN (SELECT DISTINCT source_ip_id FROM connection_events);"
+        "DELETE FROM dim_inbound_type WHERE id NOT IN (SELECT DISTINCT inbound_type_id FROM traffic_hourly_v3);";
+    sqlite3_exec(db_, pruneSql, nullptr, nullptr, nullptr);
+    LoadDimCachesLocked();
 }
 
 void TrafficDatabase::CreateV3TablesLocked() {
@@ -688,10 +720,16 @@ void TrafficDatabase::MigrateFromV1IfNeededLocked() {
         }
         sqlite3_exec(db_, "DROP TABLE IF EXISTS traffic_hourly; DROP TABLE IF EXISTS collector_meta;", nullptr, nullptr, nullptr);
         sqlite3_exec(db_, "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '3');", nullptr, nullptr, nullptr);
-        sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr);
-        Logger::Info("TrafficDatabase", "Migration from v1 to Schema v3 completed: " + std::to_string(migrated) + " rows migrated.");
+        if (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
+            Logger::Info("TrafficDatabase", "Migration from v1 to Schema v3 completed: " + std::to_string(migrated) + " rows migrated.");
+        } else {
+            sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+            LoadDimCachesLocked();
+            Logger::Error("TrafficDatabase", "Migration from v1 to Schema v3 COMMIT failed; rolled back.");
+        }
     } else {
         sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        LoadDimCachesLocked();
         Logger::Error("TrafficDatabase", "Migration from v1 to Schema v3 failed; rolled back.");
     }
 }
@@ -841,17 +879,20 @@ void TrafficDatabase::MigrateFromV2IfNeededLocked() {
         } else {
             errMsg = sqlite3_errmsg(db_);
             sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+            LoadDimCachesLocked();
             Logger::Error("TrafficDatabase", "Migration from Schema v2 to v3 COMMIT failed: " + errMsg);
         }
     } else {
         sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        LoadDimCachesLocked();
         Logger::Error("TrafficDatabase", "Migration from Schema v2 to v3 failed: " + errMsg);
     }
 }
 
 void TrafficDatabase::OpenAndInitializeLocked() {
-    auto tryOpen = [&]() -> bool {
-        if (sqlite3_open_v2(dbPathUtf8_.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+    auto tryOpen = [&](int& outRc) -> bool {
+        outRc = sqlite3_open_v2(dbPathUtf8_.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
+        if (outRc != SQLITE_OK) {
             if (db_) { sqlite3_close(db_); db_ = nullptr; }
             return false;
         }
@@ -859,12 +900,18 @@ void TrafficDatabase::OpenAndInitializeLocked() {
         return true;
     };
 
-    if (!tryOpen() || !CheckIntegrityLocked()) {
+    int openRc = SQLITE_OK;
+    bool opened = tryOpen(openRc);
+    int integrity = opened ? CheckIntegrityLocked() : ((openRc == SQLITE_CORRUPT || openRc == SQLITE_NOTADB) ? 0 : -1);
+    if (integrity == 0) {
         QuarantineCorruptDbLocked();
-        if (!tryOpen()) {
+        if (!tryOpen(openRc)) {
             Logger::Error("TrafficDatabase", "Fatal: failed to open newly recreated SQLite database.");
             return;
         }
+    } else if (!opened || integrity < 0) {
+        Logger::Error("TrafficDatabase", "Database open/integrity check failed due to lock or I/O error; refusing destructive quarantine.");
+        if (!opened) return;
     }
 
     CreateV3TablesLocked();
@@ -889,22 +936,37 @@ void TrafficDatabase::MigrateToV4IfNeededLocked() {
         }
     }
 
-    if (!hasConnCount) {
-        if (sqlite3_exec(db_, "ALTER TABLE traffic_hourly_v3 ADD COLUMN conn_count INTEGER NOT NULL DEFAULT 0;", nullptr, nullptr, nullptr) != SQLITE_OK) {
-            Logger::Error("TrafficDatabase", std::string("Failed adding conn_count column: ") + sqlite3_errmsg(db_));
-        }
-    }
-    if (!hasFailCount) {
-        if (sqlite3_exec(db_, "ALTER TABLE traffic_hourly_v3 ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0;", nullptr, nullptr, nullptr) != SQLITE_OK) {
-            Logger::Error("TrafficDatabase", std::string("Failed adding fail_count column: ") + sqlite3_errmsg(db_));
-        }
-    }
-    sqlite3_exec(db_,
-        "CREATE INDEX IF NOT EXISTS idx_v3_fail_hour ON traffic_hourly_v3 (hour_epoch) WHERE fail_count > 0;"
-        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '4');",
-        nullptr, nullptr, nullptr);
+    bool ok = true;
     if (!hasConnCount || !hasFailCount) {
-        Logger::Info("TrafficDatabase", "Migrated traffic_hourly_v3 to Schema v4 (conn_count, fail_count, connection_events).");
+        if (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) return;
+        if (!hasConnCount) {
+            if (sqlite3_exec(db_, "ALTER TABLE traffic_hourly_v3 ADD COLUMN conn_count INTEGER NOT NULL DEFAULT 0;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+                Logger::Error("TrafficDatabase", std::string("Failed adding conn_count column: ") + sqlite3_errmsg(db_));
+                ok = false;
+            }
+        }
+        if (ok && !hasFailCount) {
+            if (sqlite3_exec(db_, "ALTER TABLE traffic_hourly_v3 ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+                Logger::Error("TrafficDatabase", std::string("Failed adding fail_count column: ") + sqlite3_errmsg(db_));
+                ok = false;
+            }
+        }
+        if (ok) {
+            ok = (sqlite3_exec(db_,
+                "CREATE INDEX IF NOT EXISTS idx_v3_fail_hour ON traffic_hourly_v3 (hour_epoch) WHERE fail_count > 0;"
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '4');",
+                nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+        if (ok && sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
+            Logger::Info("TrafficDatabase", "Migrated traffic_hourly_v3 to Schema v4 (conn_count, fail_count, connection_events).");
+        } else {
+            sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        }
+    } else {
+        sqlite3_exec(db_,
+            "CREATE INDEX IF NOT EXISTS idx_v3_fail_hour ON traffic_hourly_v3 (hour_epoch) WHERE fail_count > 0;"
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '4');",
+            nullptr, nullptr, nullptr);
     }
 }
 
@@ -982,6 +1044,10 @@ bool TrafficDatabase::FlushBatch(
                 std::string normSrcIp = key.sourceIp.empty() ? "127.0.0.1" : key.sourceIp;
                 int64_t srcIpId = GetOrCreateDimIdLocked("dim_source_ip", dimSrcIpCache_, normSrcIp);
                 int64_t inTypeId = GetOrCreateDimIdLocked("dim_inbound_type", dimInTypeCache_, key.inboundType);
+                if (procId <= 0 || hostId <= 0 || ruleId <= 0 || obId <= 0 || srcIpId <= 0 || inTypeId <= 0) {
+                    ok = false;
+                    break;
+                }
 
                 sqlite3_reset(uh.stmt);
                 sqlite3_bind_int64(uh.stmt, 1, hrEpoch);
@@ -1028,6 +1094,10 @@ bool TrafficDatabase::FlushBatch(
                 int64_t obId = GetOrCreateDimIdLocked("dim_outbound", dimOutboundCache_, ev.outbound.empty() ? "<unknown>" : ev.outbound);
                 std::string normSrcIp = ev.sourceIp.empty() ? "127.0.0.1" : ev.sourceIp;
                 int64_t srcIpId = GetOrCreateDimIdLocked("dim_source_ip", dimSrcIpCache_, normSrcIp);
+                if (procId <= 0 || hostId <= 0 || ruleId <= 0 || obId <= 0 || srcIpId <= 0) {
+                    ok = false;
+                    break;
+                }
 
                 sqlite3_reset(ie.stmt);
                 sqlite3_bind_int64(ie.stmt, 1, ts);
@@ -1069,12 +1139,14 @@ bool TrafficDatabase::FlushBatch(
         if (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
             Logger::Error("TrafficDatabase", std::string("COMMIT failed: ") + sqlite3_errmsg(db_));
             sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+            LoadDimCachesLocked();
             return false;
         }
         return true;
     } else {
         Logger::Error("TrafficDatabase", std::string("FlushBatch rolled back: ") + sqlite3_errmsg(db_));
         sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        LoadDimCachesLocked();
         return false;
     }
 }
@@ -1521,7 +1593,8 @@ std::vector<ConnectionEventRow> TrafficDatabase::QueryConnectionEventsEpoch(
     const std::string& scope,
     const std::string& searchKeyword,
     const DrillFilter& drill,
-    int limit) const {
+    int limit,
+    const std::string& levelFilter) const {
     std::lock_guard<std::mutex> lock(dbMutex_);
     std::vector<ConnectionEventRow> out;
     if (!db_) return out;
@@ -1545,6 +1618,18 @@ std::vector<ConnectionEventRow> TrafficDatabase::QueryConnectionEventsEpoch(
     else if (scope == "SYSTEM") { clauses.push_back("e.type_id = ?"); bindType = 2; }
     else if (scope == "REJECT") { clauses.push_back("(e.event_kind = 1 OR e.type_id = 3)"); }
     else if (scope == "ERROR") { clauses.push_back("e.event_kind IN (0, 2)"); }
+
+    if (!levelFilter.empty() && !EqualsIgnoreCase(levelFilter, "ALL")) {
+        if (EqualsIgnoreCase(levelFilter, "WARNING")) {
+            clauses.push_back("e.event_kind = 0");
+        } else if (EqualsIgnoreCase(levelFilter, "ERROR")) {
+            clauses.push_back("e.event_kind = 2");
+        } else if (EqualsIgnoreCase(levelFilter, "INFO")) {
+            clauses.push_back("e.event_kind IN (1, 3)");
+        } else if (EqualsIgnoreCase(levelFilter, "DEBUG")) {
+            return out;
+        }
+    }
 
     if (drill.process.has_value() && !drill.process->empty()) {
         clauses.push_back("p.name = ?");
@@ -1600,6 +1685,12 @@ std::vector<ConnectionEventRow> TrafficDatabase::QueryConnectionEventsEpoch(
             "OR CAST(e.dest_port AS TEXT) LIKE ? ESCAPE '\\' OR LOWER(r.name) LIKE ? ESCAPE '\\' OR LOWER(o.name) LIKE ? ESCAPE '\\' "
             "OR LOWER(s.name) LIKE ? ESCAPE '\\' OR LOWER(e.error_reason) LIKE ? ESCAPE '\\'";
         auto cm = LanDeviceService::ExpandKeywordForClients(kw);
+        if (cm.matchAllHotspot) {
+            kwExpr += " OR s.name LIKE '192.168.137.%' OR LOWER(p.name) LIKE '[hotspot]%'";
+        }
+        if (cm.matchAllRemote) {
+            kwExpr += " OR (s.name != '' AND s.name != '127.0.0.1' AND s.name != '::1') OR LOWER(p.name) LIKE '[lan]%' OR LOWER(p.name) LIKE '[hotspot]%'";
+        }
         KeywordLikeBind kb;
         kb.likePattern = "%" + EscapeLikePattern(ToLowerAscii(kw)) + "%";
         if (!cm.matchedIps.empty()) {
@@ -1681,7 +1772,7 @@ std::vector<ConnectionEventRow> TrafficDatabase::QueryHourlyFallbackEventsEpoch(
 
     V3Filter f = BuildV3Filter(startEpoch, endEpoch, scope, {}, drill);
     std::string sql =
-        "SELECT t.hour_epoch, t.source_id, t.type_id, p.name, h.name, t.dest_ip, t.dest_port, t.proto_id, r.name, o.name, s.name, "
+        "SELECT t.hour_epoch, MAX(t.source_id), t.type_id, p.name, h.name, t.dest_ip, t.dest_port, t.proto_id, r.name, o.name, s.name, "
         "COALESCE(SUM(t.upload_bytes), 0) AS up_b, COALESCE(SUM(t.download_bytes), 0) AS down_b, "
         "COALESCE(SUM(t.conn_count), 0) AS conn_c, COALESCE(SUM(t.fail_count), 0) AS fail_c " +
         std::string(kV3FromJoin) + "WHERE " + f.whereSql +
@@ -1737,11 +1828,12 @@ std::vector<AggregateRow> TrafficDatabase::QueryInboundBreakdownEpoch(
         "CASE "
         "WHEN it.name != '' AND t.inbound_port > 0 THEN it.name || ':' || CAST(t.inbound_port AS TEXT) "
         "WHEN it.name != '' THEN it.name "
-        "WHEN t.inbound_port > 0 THEN 'PORT:' || CAST(t.inbound_port AS TEXT) "
+        "WHEN t.inbound_port > 0 THEN ':' || CAST(t.inbound_port AS TEXT) "
         "ELSE '<direct/legacy>' END";
 
     std::string sql =
-        "SELECT " + expr + " AS in_label, COALESCE(SUM(t.upload_bytes), 0) AS up_b, COALESCE(SUM(t.download_bytes), 0) AS down_b " +
+        "SELECT " + expr + " AS in_label, COALESCE(SUM(t.upload_bytes), 0) AS up_b, COALESCE(SUM(t.download_bytes), 0) AS down_b, "
+        "COALESCE(SUM(t.conn_count), 0) AS conn_c, COALESCE(SUM(t.fail_count), 0) AS fail_c " +
         std::string(kV3FromJoin) + "WHERE " + f.whereSql +
         " GROUP BY in_label ORDER BY (up_b + down_b) DESC";
     if (limit > 0) sql += " LIMIT ?";
@@ -1757,6 +1849,8 @@ std::vector<AggregateRow> TrafficDatabase::QueryInboundBreakdownEpoch(
             r.name = ColText(q.stmt, 0);
             r.uploadBytes = sqlite3_column_int64(q.stmt, 1);
             r.downloadBytes = sqlite3_column_int64(q.stmt, 2);
+            r.connCount = sqlite3_column_int64(q.stmt, 3);
+            r.failCount = sqlite3_column_int64(q.stmt, 4);
             total += r.TotalBytes();
             out.push_back(std::move(r));
         }
@@ -1775,8 +1869,20 @@ bool TrafficDatabase::StreamRawHourlyFlows(
     const std::string& scope,
     const std::function<bool(const RawFlowExportRow&)>& onRow,
     int64_t* outGrandTotal) const {
-    std::lock_guard<std::mutex> lock(dbMutex_);
-    if (!db_) return false;
+    if (!IsHealthy()) return false;
+
+    // 在 WAL 模式下使用独立只读连接流式遍历，不持有 dbMutex_，避免磁盘导出阻塞实时查询与落盘
+    sqlite3* roDb = nullptr;
+    if (sqlite3_open_v2(dbPathUtf8_.c_str(), &roDb, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        if (roDb) sqlite3_close(roDb);
+        return false;
+    }
+    struct DbCloser {
+        sqlite3* h = nullptr;
+        ~DbCloser() { if (h) sqlite3_close(h); }
+    } roGuard{ roDb };
+    sqlite3_busy_timeout(roDb, 10000);
+    sqlite3_exec(roDb, "BEGIN DEFERRED;", nullptr, nullptr, nullptr);
 
     V3Filter f = BuildV3Filter(startEpoch, endEpoch, scope, {}, {});
 
@@ -1784,7 +1890,7 @@ bool TrafficDatabase::StreamRawHourlyFlows(
         *outGrandTotal = 0;
         std::string sumSql = "SELECT COALESCE(SUM(t.upload_bytes + t.download_bytes), 0) " + std::string(kV3FromJoin) + "WHERE " + f.whereSql + ";";
         StmtGuard sq;
-        if (sqlite3_prepare_v2(db_, sumSql.c_str(), -1, &sq.stmt, nullptr) == SQLITE_OK) {
+        if (sqlite3_prepare_v2(roDb, sumSql.c_str(), -1, &sq.stmt, nullptr) == SQLITE_OK) {
             BindV3Filter(sq.stmt, f);
             if (sqlite3_step(sq.stmt) == SQLITE_ROW) {
                 *outGrandTotal = sqlite3_column_int64(sq.stmt, 0);
@@ -1798,9 +1904,14 @@ bool TrafficDatabase::StreamRawHourlyFlows(
         "WHERE " + f.whereSql + " ORDER BY t.hour_epoch DESC, (t.upload_bytes + t.download_bytes) DESC, t.fail_count DESC;";
 
     StmtGuard q;
-    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &q.stmt, nullptr) != SQLITE_OK) return false;
+    if (sqlite3_prepare_v2(roDb, sql.c_str(), -1, &q.stmt, nullptr) != SQLITE_OK) {
+        sqlite3_exec(roDb, "END;", nullptr, nullptr, nullptr);
+        return false;
+    }
     BindV3Filter(q.stmt, f);
-    while (sqlite3_step(q.stmt) == SQLITE_ROW) {
+    int rc = SQLITE_OK;
+    bool callbackOk = true;
+    while ((rc = sqlite3_step(q.stmt)) == SQLITE_ROW) {
         RawFlowExportRow r;
         r.hourBucket = LocalHourBucketFromEpoch(sqlite3_column_int64(q.stmt, 0));
         r.source = IdToSource(sqlite3_column_int(q.stmt, 1));
@@ -1819,9 +1930,13 @@ bool TrafficDatabase::StreamRawHourlyFlows(
         r.downloadBytes = sqlite3_column_int64(q.stmt, 14);
         r.connCount = sqlite3_column_int64(q.stmt, 15);
         r.failCount = sqlite3_column_int64(q.stmt, 16);
-        if (!onRow(r)) return false;
+        if (!onRow(r)) {
+            callbackOk = false;
+            break;
+        }
     }
-    return true;
+    sqlite3_exec(roDb, "END;", nullptr, nullptr, nullptr);
+    return callbackOk && rc == SQLITE_DONE;
 }
 
 void TrafficDatabase::FormatOutboundDistribution(
@@ -1948,9 +2063,19 @@ int TrafficDatabase::DeleteBeforeEpoch(int64_t cutoffEpoch, bool incrementalVacu
         }
     }
 
-    sqlite3_exec(db_, ok ? "COMMIT;" : "ROLLBACK;", nullptr, nullptr, nullptr);
-    if (ok && deleted > 0 && incrementalVacuum) {
-        sqlite3_exec(db_, "PRAGMA incremental_vacuum(200);", nullptr, nullptr, nullptr);
+    if (ok) {
+        if (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+            sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+            ok = false;
+        }
+    } else {
+        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    }
+    if (ok && deleted > 0) {
+        PruneOrphanDimensionsLocked();
+        if (incrementalVacuum) {
+            sqlite3_exec(db_, "PRAGMA incremental_vacuum(200);", nullptr, nullptr, nullptr);
+        }
     }
     return ok ? deleted : 0;
 }
@@ -1964,23 +2089,35 @@ int TrafficDatabase::DeleteBefore(const std::string& cutoffBucket, bool vacuum) 
 void TrafficDatabase::ClearAllData() {
     std::lock_guard<std::mutex> lock(dbMutex_);
     if (!db_) return;
-    sqlite3_exec(db_,
-        "BEGIN IMMEDIATE;"
-        "DELETE FROM traffic_hourly_v3;"
-        "DELETE FROM traffic_daily_rollup;"
-        "DELETE FROM connection_events;"
-        "DELETE FROM dim_process; DELETE FROM dim_host; DELETE FROM dim_rule; DELETE FROM dim_outbound; DELETE FROM dim_source_ip; DELETE FROM dim_inbound_type;"
-        "DELETE FROM schema_meta WHERE key IN ('first_seen_at', 'last_seen_at');"
-        "COMMIT;",
-        nullptr, nullptr, nullptr);
-    dimProcCache_.clear();
-    dimHostCache_.clear();
-    dimRuleCache_.clear();
-    dimOutboundCache_.clear();
-    dimSrcIpCache_.clear();
-    dimInTypeCache_.clear();
-    sqlite3_exec(db_, "PRAGMA incremental_vacuum(400); PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
-    Logger::Info("TrafficDatabase", "All historical traffic data cleared.");
+    if (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        Logger::Error("TrafficDatabase", std::string("ClearAllData BEGIN failed: ") + sqlite3_errmsg(db_));
+        return;
+    }
+    bool ok =
+        sqlite3_exec(db_, "DELETE FROM traffic_hourly_v3;", nullptr, nullptr, nullptr) == SQLITE_OK &&
+        sqlite3_exec(db_, "DELETE FROM traffic_daily_rollup;", nullptr, nullptr, nullptr) == SQLITE_OK &&
+        sqlite3_exec(db_, "DELETE FROM connection_events;", nullptr, nullptr, nullptr) == SQLITE_OK &&
+        sqlite3_exec(db_, "DELETE FROM dim_process;", nullptr, nullptr, nullptr) == SQLITE_OK &&
+        sqlite3_exec(db_, "DELETE FROM dim_host;", nullptr, nullptr, nullptr) == SQLITE_OK &&
+        sqlite3_exec(db_, "DELETE FROM dim_rule;", nullptr, nullptr, nullptr) == SQLITE_OK &&
+        sqlite3_exec(db_, "DELETE FROM dim_outbound;", nullptr, nullptr, nullptr) == SQLITE_OK &&
+        sqlite3_exec(db_, "DELETE FROM dim_source_ip;", nullptr, nullptr, nullptr) == SQLITE_OK &&
+        sqlite3_exec(db_, "DELETE FROM dim_inbound_type;", nullptr, nullptr, nullptr) == SQLITE_OK &&
+        sqlite3_exec(db_, "DELETE FROM schema_meta WHERE key IN ('first_seen_at', 'last_seen_at');", nullptr, nullptr, nullptr) == SQLITE_OK;
+    if (ok && sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK) {
+        dimProcCache_.clear();
+        dimHostCache_.clear();
+        dimRuleCache_.clear();
+        dimOutboundCache_.clear();
+        dimSrcIpCache_.clear();
+        dimInTypeCache_.clear();
+        sqlite3_exec(db_, "PRAGMA incremental_vacuum(400); PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
+        Logger::Info("TrafficDatabase", "All historical traffic data cleared.");
+    } else {
+        Logger::Error("TrafficDatabase", std::string("ClearAllData failed; rolled back: ") + sqlite3_errmsg(db_));
+        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        LoadDimCachesLocked();
+    }
 }
 
 DbStats TrafficDatabase::GetDbStats() const {
@@ -2021,10 +2158,19 @@ DbStats TrafficDatabase::GetDbStats() const {
 bool TrafficDatabase::BackupTo(const std::wstring& destPath) const {
     std::lock_guard<std::mutex> lock(dbMutex_);
     if (!db_) return false;
-    std::string dstUtf8 = WideToUtf8(destPath);
+    std::error_code ec;
+    if (fs::exists(destPath, ec) && fs::equivalent(destPath, dbPath_, ec)) {
+        Logger::Error("TrafficDatabase", "Online backup aborted: destination equals active database path.");
+        return false;
+    }
+
+    std::wstring tmpDest = destPath + L".tmp." + std::to_wstring(GetCurrentProcessId());
+    fs::remove(tmpDest, ec);
+    std::string tmpUtf8 = WideToUtf8(tmpDest);
     sqlite3* destDb = nullptr;
-    if (sqlite3_open_v2(dstUtf8.c_str(), &destDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
+    if (sqlite3_open_v2(tmpUtf8.c_str(), &destDb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK) {
         if (destDb) sqlite3_close(destDb);
+        fs::remove(tmpDest, ec);
         return false;
     }
     sqlite3_backup* b = sqlite3_backup_init(destDb, "main", db_, "main");
@@ -2035,6 +2181,15 @@ bool TrafficDatabase::BackupTo(const std::wstring& destPath) const {
         ok = (rc == SQLITE_DONE);
     }
     sqlite3_close(destDb);
+    if (ok) {
+        if (!MoveFileExW(tmpDest.c_str(), destPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            ok = false;
+            fs::remove(tmpDest, ec);
+        }
+    } else {
+        fs::remove(tmpDest, ec);
+    }
+    std::string dstUtf8 = WideToUtf8(destPath);
     if (ok) Logger::Info("TrafficDatabase", "Online backup succeeded to " + dstUtf8);
     else Logger::Error("TrafficDatabase", "Online backup failed to " + dstUtf8);
     return ok;
@@ -2043,24 +2198,40 @@ bool TrafficDatabase::BackupTo(const std::wstring& destPath) const {
 bool TrafficDatabase::RestoreFrom(const std::wstring& srcPath) {
     std::lock_guard<std::mutex> lock(dbMutex_);
     if (!db_) return false;
+    std::error_code ec;
+    if (fs::exists(srcPath, ec) && fs::equivalent(srcPath, dbPath_, ec)) {
+        Logger::Error("TrafficDatabase", "Restore aborted: source equals active database path.");
+        return false;
+    }
+
     std::string srcUtf8 = WideToUtf8(srcPath);
     sqlite3* srcDb = nullptr;
     if (sqlite3_open_v2(srcUtf8.c_str(), &srcDb, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
         if (srcDb) sqlite3_close(srcDb);
         return false;
     }
-    // 验证源库完整性
+    // 验证源库完整性及是否为有效的 TrafficLens 数据库结构
     bool srcValid = false;
+    bool hasTlSchema = false;
     {
         StmtGuard chk;
         if (sqlite3_prepare_v2(srcDb, "PRAGMA quick_check(1);", -1, &chk.stmt, nullptr) == SQLITE_OK &&
             sqlite3_step(chk.stmt) == SQLITE_ROW) {
             srcValid = EqualsIgnoreCase(ColText(chk.stmt, 0), "ok");
         }
+        if (srcValid) {
+            StmtGuard tbl;
+            if (sqlite3_prepare_v2(srcDb,
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN "
+                "('traffic_hourly_v3', 'traffic_hourly_v2', 'traffic_hourly', 'schema_meta') LIMIT 1;",
+                -1, &tbl.stmt, nullptr) == SQLITE_OK) {
+                hasTlSchema = (sqlite3_step(tbl.stmt) == SQLITE_ROW);
+            }
+        }
     }
-    if (!srcValid) {
+    if (!srcValid || !hasTlSchema) {
         sqlite3_close(srcDb);
-        Logger::Error("TrafficDatabase", "Restore aborted: source backup failed integrity check.");
+        Logger::Error("TrafficDatabase", "Restore aborted: source file is not a valid TrafficLens database.");
         return false;
     }
 
@@ -2114,7 +2285,13 @@ void TrafficDatabase::SaveProcessPaths(const std::unordered_map<std::string, std
             if (sqlite3_step(ins.stmt) != SQLITE_DONE) { ok = false; break; }
         }
     }
-    sqlite3_exec(db_, ok ? "COMMIT;" : "ROLLBACK;", nullptr, nullptr, nullptr);
+    if (ok) {
+        if (sqlite3_exec(db_, "COMMIT;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+            sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        }
+    } else {
+        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    }
 }
 
 bool TrafficDatabase::ExportCsv(

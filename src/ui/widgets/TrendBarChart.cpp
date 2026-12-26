@@ -81,6 +81,11 @@ void TrendBarChart::Draw(
     double slotW = static_cast<double>(plotW) / static_cast<double>(n);
     int barW = std::clamp(static_cast<int>(slotW * 0.56), res.S(5), res.S(28));
     int labelStep = std::max(1, static_cast<int>(std::ceil(static_cast<double>(res.S(56)) / std::max(1.0, slotW))));
+    int halfLblW = res.S(22);
+    int minLblGap = res.S(52);
+    int lastSlotL = plot.left + static_cast<int>(std::floor((n - 1) * slotW));
+    int lastSlotR = plot.left + static_cast<int>(std::floor(n * slotW));
+    int lastCenterX = lastSlotL + std::max(0, (lastSlotR - lastSlotL - barW) / 2) + barW / 2;
 
     outHits.reserve(n);
     std::vector<int> barTops(n, plot.bottom);
@@ -143,9 +148,25 @@ void TrendBarChart::Draw(
             curY -= segH;
         }
 
-        // X 轴稀疏标签（保证永不重叠）
-        if (i % static_cast<size_t>(labelStep) == 0 || i == n - 1) {
-            RECT xRc{ bx - res.S(22), plot.bottom + res.S(4), bx + barW + res.S(22), rc.bottom };
+        // X 轴稀疏标签（保证永不重叠且右侧不越界）
+        bool isLast = (i == n - 1);
+        bool drawLbl = isLast || (i % static_cast<size_t>(labelStep) == 0);
+        if (drawLbl && !isLast && (lastCenterX - (bx + barW / 2)) < minLblGap) {
+            drawLbl = false;
+        }
+        if (drawLbl) {
+            int lblL = bx - halfLblW;
+            int lblR = bx + barW + halfLblW;
+            int maxR = static_cast<int>(rc.right) - res.S(2);
+            if (lblR > maxR) {
+                int shift = lblR - maxR;
+                lblL -= shift;
+                lblR -= shift;
+            }
+            if (lblL < static_cast<int>(rc.left) + res.S(2)) {
+                lblL = static_cast<int>(rc.left) + res.S(2);
+            }
+            RECT xRc{ lblL, plot.bottom + res.S(4), lblR, rc.bottom };
             std::wstring xl = Utf8ToWide(pt.label);
             SetTextColor(hdc, hov ? th.textPrimary : th.textMuted);
             DrawTextW(hdc, xl.c_str(), -1, &xRc, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);

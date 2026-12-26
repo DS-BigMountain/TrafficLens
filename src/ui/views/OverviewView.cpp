@@ -153,8 +153,9 @@ void OverviewView::Layout(const RECT& rc) {
 
     // 1. 顶部双联遥测主带：左 63% 历史统计 KPI | 右 37% 集成实时带宽波形
     int heroH = res.S(130);
-    int kpiW = std::max<int>(res.S(500), (W - gap) * 63 / 100);
-    if (kpiW > W - gap - res.S(330)) kpiW = std::max<int>(res.S(400), W - gap - res.S(330));
+    int minLiveW = std::min<int>(res.S(310), std::max<int>(res.S(220), (W - gap) * 37 / 100));
+    int kpiW = (W - gap) * 63 / 100;
+    if (W - gap - kpiW < minLiveW) kpiW = std::max<int>(res.S(320), W - gap - minLiveW);
 
     rcKpiStrip_ = { rc.left, rc.top, rc.left + kpiW, rc.top + heroH };
     rcLiveHero_ = { rcKpiStrip_.right + gap, rc.top, rc.right, rc.top + heroH };
@@ -169,7 +170,7 @@ void OverviewView::Layout(const RECT& rc) {
     }
 
     int liveW = rcLiveHero_.right - rcLiveHero_.left;
-    int rateColW = std::clamp<int>(liveW * 39 / 100, res.S(150), res.S(204));
+    int rateColW = std::clamp<int>(liveW * 42 / 100, res.S(116), res.S(204));
     rcLiveSpark_ = {
         rcLiveHero_.left + rateColW + res.S(12),
         rcLiveHero_.top + res.S(38),
@@ -179,7 +180,7 @@ void OverviewView::Layout(const RECT& rc) {
 
     // 2. 中部：历史流量时序趋势柱状图
     int trendY = rcKpiStrip_.bottom + gap;
-    int trendH = std::clamp<int>((H - heroH - gap * 2) * 28 / 100, res.S(168), res.S(216));
+    int trendH = std::clamp<int>((H - heroH - gap * 2) * 28 / 100, res.S(152), res.S(216));
     rcTrendCard_ = { rc.left, trendY, rc.right, trendY + trendH };
     rcTrendPlot_ = {
         rcTrendCard_.left + res.S(14),
@@ -188,10 +189,10 @@ void OverviewView::Layout(const RECT& rc) {
         rcTrendCard_.bottom - res.S(10)
     };
 
-    // 3. 下半区全高双栏：左 55% 应用流量排行（Top 100） | 右 45% 实时活跃连接（全高铺满）
+    // 3. 下半区全高双栏：左 55% 应用流量排行（Top 100） | 右 45% 实时活跃连接（全高铺满，严格不超出 rc.bottom）
     int botY = rcTrendCard_.bottom + gap;
-    int botH = std::max<int>(res.S(200), static_cast<int>(rc.bottom - botY));
-    int leftW = std::max<int>(res.S(450), (W - gap) * 55 / 100);
+    int botH = std::max<int>(res.S(120), static_cast<int>(rc.bottom - botY));
+    int leftW = std::clamp<int>((W - gap) * 55 / 100, res.S(360), std::max<int>(res.S(360), W - gap - res.S(300)));
     rcProcCard_     = { rc.left, botY, rc.left + leftW, botY + botH };
     rcLiveListCard_ = { rcProcCard_.right + gap, botY, rc.right, botY + botH };
 
@@ -200,8 +201,9 @@ void OverviewView::Layout(const RECT& rc) {
     int btnW = res.S(112);
     int btnH = res.S(32);
 
+    rcBtnViewAllProc_ = { rcProcCard_.right - pad - btnW, rcProcCard_.top + (hdrH - btnH) / 2, rcProcCard_.right - pad, rcProcCard_.top + (hdrH - btnH) / 2 + btnH };
     if (btnViewAllProc_) {
-        VirtualListView::SetChildRect(btnViewAllProc_, rcProcCard_.right - pad - btnW, rcProcCard_.top + (hdrH - btnH) / 2, btnW, btnH);
+        VirtualListView::SetChildRect(btnViewAllProc_, rcBtnViewAllProc_.left, rcBtnViewAllProc_.top, btnW, btnH);
     }
     if (lvTopProc_) {
         VirtualListView::SetChildRect(lvTopProc_,
@@ -211,8 +213,9 @@ void OverviewView::Layout(const RECT& rc) {
             std::max<int>(10, static_cast<int>(rcProcCard_.bottom - rcProcCard_.top - hdrH - res.S(2))));
     }
 
+    rcBtnViewAllLive_ = { rcLiveListCard_.right - pad - btnW, rcLiveListCard_.top + (hdrH - btnH) / 2, rcLiveListCard_.right - pad, rcLiveListCard_.top + (hdrH - btnH) / 2 + btnH };
     if (btnViewAllLive_) {
-        VirtualListView::SetChildRect(btnViewAllLive_, rcLiveListCard_.right - pad - btnW, rcLiveListCard_.top + (hdrH - btnH) / 2, btnW, btnH);
+        VirtualListView::SetChildRect(btnViewAllLive_, rcBtnViewAllLive_.left, rcBtnViewAllLive_.top, btnW, btnH);
     }
     if (lvLive_) {
         VirtualListView::SetChildRect(lvLive_,
@@ -230,29 +233,35 @@ void OverviewView::RequestDbRefresh() {
     auto [startEp, endEp] = ResolveTimeRangeEpochs(spec);
     std::string scope = host_.state->scope;
     bool hourly = host_.state->PreferHourlyTrend();
-    auto token = host_.lifecycleToken;
 
-    host_.runner->PostLatest(TaskLane::Query, [this, startEp, endEp, scope, hourly, token]() {
-        if (!token || !token->IsAlive()) return;
-        OverviewStats st = host_.coordinator->QueryOverviewMerged(startEp, endEp);
-        auto trend = host_.coordinator->QueryTimeSeriesMerged(startEp, endEp, scope, {}, hourly);
-        auto procs = host_.coordinator->QueryTopByDimensionMerged("process", startEp, endEp, scope, {}, {}, 100);
+    struct OverviewPayload {
+        OverviewStats st;
+        std::vector<HourlyTrendPoint> trend;
+        std::vector<AggregateRow> procs;
+        bool hourly = false;
+    };
 
-        host_.postToUi([this,
-            st = std::move(st),
-            trend = std::move(trend),
-            procs = std::move(procs),
-            hourly]() mutable {
-            stats_ = std::move(st);
-            trendPoints_ = std::move(trend);
-            trendHourly_ = hourly;
-            topProcs_ = std::move(procs);
+    host_.RunGuarded(
+        TaskLane::Query,
+        true,
+        [startEp, endEp, scope, hourly](TelemetryCoordinator& coord) -> OverviewPayload {
+            OverviewPayload p;
+            p.st = coord.QueryOverviewMerged(startEp, endEp);
+            p.trend = coord.QueryTimeSeriesMerged(startEp, endEp, scope, {}, hourly);
+            p.procs = coord.QueryTopByDimensionMerged("process", startEp, endEp, scope, {}, {}, 100);
+            p.hourly = hourly;
+            return p;
+        },
+        [this](OverviewPayload p) {
+            stats_ = std::move(p.st);
+            trendPoints_ = std::move(p.trend);
+            trendHourly_ = p.hourly;
+            topProcs_ = std::move(p.procs);
             hoveredTrendIdx_ = -1;
             RebuildKpiSlots();
             SyncTopProcList();
             if (visible_) InvalidateRect(host_.hwnd, &bounds_, FALSE);
         });
-    });
 }
 
 void OverviewView::RefreshLive() {
@@ -488,11 +497,10 @@ void OverviewView::PaintTrendCard(HDC hdc, Gdiplus::Graphics& g) {
     DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(hdc, res.fontSmall);
-    std::wstring meta = Localization::TW(trendHourly_ ? "Overview.TrendHourly" : "Overview.TrendDaily")
-        + L"  ·  " + Localization::TW("Overview.TrendHint");
+    std::wstring meta = Localization::TW(trendHourly_ ? "Overview.TrendHourly" : "Overview.TrendDaily");
     SetTextColor(hdc, pal.textMuted);
     RECT hr = { tr.right + res.S(4), rcTrendCard_.top + res.S(11), rcTrendCard_.right - res.S(250), rcTrendCard_.top + res.S(35) };
-    if (hr.right > hr.left + res.S(60)) {
+    if (hr.right > hr.left + res.S(40)) {
         DrawTextW(hdc, meta.c_str(), -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
@@ -529,42 +537,46 @@ void OverviewView::PaintBottomHeaders(HDC hdc, Gdiplus::Graphics& g) {
     int hdrH = res.S(48);
     SetBkMode(hdc, TRANSPARENT);
 
-    // 1. 左侧应用流量排行卡片头
+    // 1. 左侧应用流量排行卡片头（严格锚定 Layout 产出的 rcBtnViewAllProc_.left）
     DrawElevatedCard(g, rcProcCard_, res.Sf(6.0f));
+    int procMaxR = (rcBtnViewAllProc_.left > rcProcCard_.left + pad + res.S(24))
+        ? (rcBtnViewAllProc_.left - res.S(8))
+        : (rcProcCard_.right - pad);
     HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
     SetTextColor(hdc, pal.textPrimary);
     std::wstring procTitle = Localization::TW("Overview.TopProcesses");
     SIZE ptsz{};
     GetTextExtentPoint32W(hdc, procTitle.c_str(), static_cast<int>(procTitle.size()), &ptsz);
-    RECT pr = { rcProcCard_.left + pad, rcProcCard_.top, rcProcCard_.left + pad + ptsz.cx + res.S(6), rcProcCard_.top + hdrH };
-    DrawTextW(hdc, procTitle.c_str(), -1, &pr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT pr = { rcProcCard_.left + pad, rcProcCard_.top, std::min<int>(procMaxR, rcProcCard_.left + pad + ptsz.cx + res.S(6)), rcProcCard_.top + hdrH };
+    DrawTextW(hdc, procTitle.c_str(), -1, &pr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-    if (!topProcs_.empty()) {
+    if (!topProcs_.empty() && procMaxR > pr.right + res.S(36)) {
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, pal.textMuted);
         std::wstring cnt = Localization::F1W("Overview.ResultCount", std::to_wstring(topProcs_.size()));
-        RECT pcr = { pr.right + res.S(6), rcProcCard_.top, rcProcCard_.right - res.S(120), rcProcCard_.top + hdrH };
-        if (pcr.right > pcr.left + res.S(30)) {
-            DrawTextW(hdc, cnt.c_str(), -1, &pcr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        }
+        RECT pcr = { pr.right + res.S(6), rcProcCard_.top, procMaxR, rcProcCard_.top + hdrH };
+        DrawTextW(hdc, cnt.c_str(), -1, &pcr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    // 2. 右侧实时活跃连接卡片头（全高铺满）
+    // 2. 右侧实时活跃连接卡片头（严格锚定 Layout 产出的 rcBtnViewAllLive_.left）
     DrawElevatedCard(g, rcLiveListCard_, res.Sf(6.0f));
+    int liveMaxR = (rcBtnViewAllLive_.left > rcLiveListCard_.left + pad + res.S(24))
+        ? (rcBtnViewAllLive_.left - res.S(8))
+        : (rcLiveListCard_.right - pad);
     SelectObject(hdc, res.fontSection);
     SetTextColor(hdc, pal.textPrimary);
     std::wstring liveTitle = Localization::TW("Overview.LiveConnections");
     SIZE ltsz{};
     GetTextExtentPoint32W(hdc, liveTitle.c_str(), static_cast<int>(liveTitle.size()), &ltsz);
-    RECT lr = { rcLiveListCard_.left + pad, rcLiveListCard_.top, rcLiveListCard_.left + pad + ltsz.cx + res.S(6), rcLiveListCard_.top + hdrH };
-    DrawTextW(hdc, liveTitle.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT lr = { rcLiveListCard_.left + pad, rcLiveListCard_.top, std::min<int>(liveMaxR, rcLiveListCard_.left + pad + ltsz.cx + res.S(6)), rcLiveListCard_.top + hdrH };
+    DrawTextW(hdc, liveTitle.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
-    SelectObject(hdc, res.fontSmall);
-    SetTextColor(hdc, liveConns_.empty() ? pal.textMuted : acc.base);
-    std::wstring liveCnt = std::to_wstring(liveSummary_.activeConnections);
-    RECT lcr = { lr.right + res.S(6), rcLiveListCard_.top, rcLiveListCard_.right - res.S(120), rcLiveListCard_.top + hdrH };
-    if (lcr.right > lcr.left + res.S(20)) {
-        DrawTextW(hdc, liveCnt.c_str(), -1, &lcr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (liveMaxR > lr.right + res.S(24)) {
+        SelectObject(hdc, res.fontSmall);
+        SetTextColor(hdc, liveConns_.empty() ? pal.textMuted : acc.base);
+        std::wstring liveCnt = std::to_wstring(liveSummary_.activeConnections);
+        RECT lcr = { lr.right + res.S(6), rcLiveListCard_.top, liveMaxR, rcLiveListCard_.top + hdrH };
+        DrawTextW(hdc, liveCnt.c_str(), -1, &lcr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     SelectObject(hdc, oldF);
@@ -704,6 +716,9 @@ bool OverviewView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
                 t.host = c.host;
                 t.destIp = c.destIp;
                 t.destPort = c.destPort;
+                t.sourceIp = c.sourceIp;
+                t.inboundPort = c.inboundPort;
+                t.inboundType = c.inboundType;
                 t.protocol = c.protocol;
                 t.rule = c.rule;
                 t.outbound = c.outbound;
@@ -882,7 +897,15 @@ bool OverviewView::HandleLButtonDown(POINT pt) {
     if (hitBar >= 0 && hitBar < static_cast<int>(trendPoints_.size())) {
         const auto& p = trendPoints_[hitBar];
         int64_t startEp = p.bucketEpoch;
-        int64_t endEp = trendHourly_ ? p.bucketEpoch : (p.bucketEpoch + 23LL * 3600LL);
+        int64_t endEp = p.bucketEpoch;
+        if (!trendHourly_) {
+            SYSTEMTIME daySt = UtcEpochToLocalSystemTime(p.bucketEpoch);
+            daySt.wHour = 23;
+            daySt.wMinute = 0;
+            daySt.wSecond = 0;
+            daySt.wMilliseconds = 0;
+            endEp = std::max<int64_t>(startEp, FloorToHourEpoch(LocalSystemTimeToUtcEpoch(daySt)));
+        }
         std::wstring label = Utf8ToWide(trendHourly_ ? LocalHourBucketFromEpoch(p.bucketEpoch) : p.label);
         host_.onZoomTimeInterval(startEp, endEp, label);
         return true;

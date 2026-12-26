@@ -85,6 +85,7 @@ private:
     RECT rcCardDisplay_{};
     RECT rcCardBehavior_{};
     RECT rcCardPrivilege_{};
+    RECT rcBtnElevate_{};
     RECT rcLangBtns_[2]{};
     RECT rcThemeBtns_[3]{};
     RECT rcTglMinTray_{};
@@ -92,17 +93,20 @@ private:
     RECT rcTglAuto_{};
     RECT rcTglElevAuto_{};
 
-    // Cat 1 交互矩形
+    // Cat 1 交互矩形（由 Layout 单一真相源计算，Paint 直接复用）
     RECT rcProbeBtns_[3]{};
     RECT rcEndpointBtns_[2]{};
     RECT rcHostBox_{};
     RECT rcPortBox_{};
     RECT rcSecretBox_{};
     RECT rcSecretEye_{};
+    RECT rcBtnTestConn_{};
     RECT rcTglWs_{};
     RECT rcTglDedup_{};
     RECT rcTglIgnoreLan_{};
     RECT rcPollBtns_[3]{};
+    RECT rcBtnSaveProbes_{};
+    RECT rcBtnReconnect_{};
 
     // Cat 2 交互矩形
     RECT rcDbStatsBox_{};

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
+#include <chrono>
 #include <functional>
 #include <string>
 
@@ -31,17 +33,27 @@ public:
 private:
     static constexpr UINT WM_TRAYICON = WM_APP + 101;
     static constexpr UINT WM_DEFERRED_CLEANUP = WM_APP + 102;
+    static constexpr UINT WM_SHOW_NOTIFY = WM_APP + 103;
     static constexpr UINT IDM_TRAY_OPEN = 40001;
     static constexpr UINT IDM_TRAY_SETTINGS = 40002;
     static constexpr UINT IDM_TRAY_EXIT = 40003;
 
+    struct NotifyPayload {
+        std::wstring title;
+        std::wstring body;
+        bool isWarning = false;
+    };
+
     HINSTANCE hInst_ = nullptr;
     HWND msgHwnd_ = nullptr;
+    std::atomic<HWND> atomicHwnd_{ nullptr };
     HICON hIcon_ = nullptr;
+    bool ownsIcon_ = false;
     UINT taskbarCreatedMsg_ = 0;
     UINT showExistingMsg_ = 0;
     bool iconAdded_ = false;
     std::wstring currentTip_ = L"TrafficLens";
+    std::chrono::steady_clock::time_point lastResumeTime_{};
 
     std::function<void()> onOpen_;
     std::function<void()> onExit_;
@@ -51,6 +63,7 @@ private:
     std::function<void()> onDeferredMainWindowCleanup_;
 
     void AddTrayIcon();
+    void ShowNotificationOnUiThread(const std::wstring& title, const std::wstring& body, bool isWarning);
     void ShowContextMenu();
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 };

@@ -135,6 +135,10 @@ std::wstring StripExtendedPrefixW(std::wstring s) {
     return s;
 }
 
+bool IsUncPathW(std::wstring_view p) noexcept {
+    return p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\';
+}
+
 std::wstring NormalizeRawPathW(std::wstring_view input) {
     size_t b = 0;
     while (b < input.size() && (input[b] == L' ' || input[b] == L'\t' || input[b] == L'\r' || input[b] == L'\n')) ++b;
@@ -152,7 +156,7 @@ std::wstring NormalizeRawPathW(std::wstring_view input) {
     s = StripExtendedPrefixW(std::move(s));
 
     // 折叠内部重复反斜杠（保留 UNC 路径前导双反斜杠）
-    bool isUnc = (s.size() >= 2 && s[0] == L'\\' && s[1] == L'\\');
+    bool isUnc = IsUncPathW(s);
     std::wstring collapsed;
     collapsed.reserve(s.size());
     for (size_t i = 0; i < s.size(); ++i) {
@@ -163,8 +167,8 @@ std::wstring NormalizeRawPathW(std::wstring_view input) {
         collapsed.push_back(s[i]);
     }
 
-    // 展开 8.3 短路径（若路径当前存在于文件系统）
-    if (!collapsed.empty()) {
+    // 展开 8.3 短路径（跳过 UNC 网络路径，防止数据包拦截线程因 SMB I/O 卡顿）
+    if (!collapsed.empty() && !isUnc) {
         wchar_t longBuf[1024]{};
         DWORD len = GetLongPathNameW(collapsed.c_str(), longBuf, static_cast<DWORD>(std::size(longBuf)));
         if (len > 0 && len < std::size(longBuf)) {
@@ -175,7 +179,7 @@ std::wstring NormalizeRawPathW(std::wstring_view input) {
 }
 
 std::wstring ResolveFinalPathViaHandleW(const std::wstring& path) {
-    if (path.empty()) return {};
+    if (path.empty() || IsUncPathW(path)) return {};
     // 0 访问掩码配合 FILE_FLAG_BACKUP_SEMANTICS 可无权限阻挡打开目录及运行中的可执行文件
     HANDLE h = CreateFileW(
         path.c_str(),
@@ -195,7 +199,15 @@ std::wstring ResolveFinalPathViaHandleW(const std::wstring& path) {
 }
 
 std::wstring TrimDirTrailingW(std::wstring s) {
-    while (!s.empty() && (s.back() == L'*' || s.back() == L'\\')) {
+    while (!s.empty() && s.back() == L'*') {
+        s.pop_back();
+    }
+    while (s.size() > 3 && s.back() == L'\\') {
+        s.pop_back();
+    }
+    if (s.size() == 2 && s[1] == L':') {
+        s.push_back(L'\\');
+    } else if (s.size() > 1 && s.back() == L'\\' && !(s.size() == 3 && s[1] == L':')) {
         s.pop_back();
     }
     return s;
@@ -204,6 +216,9 @@ std::wstring TrimDirTrailingW(std::wstring s) {
 bool MatchesDirectoryPrefixW(const std::wstring& fullPath, const std::wstring& dirPrefix) noexcept {
     if (fullPath.empty() || dirPrefix.empty()) return false;
     if (fullPath.size() <= dirPrefix.size()) return false;
+    if (dirPrefix.back() == L'\\') {
+        return StartsWithOrdinalIgnoreCaseW(fullPath, dirPrefix);
+    }
     if (fullPath[dirPrefix.size()] != L'\\') return false;
     return StartsWithOrdinalIgnoreCaseW(fullPath, dirPrefix);
 }
@@ -266,9 +281,71 @@ bool IsPrivateOrLanIpBytes(const std::array<uint8_t, 16>& ip, bool isIpv6) noexc
     return false;
 }
 
+std::string StripIpv6Brackets(std::string_view host) {
+    std::string h = TrimAscii(host);
+    if (h.size() >= 2 && h.front() == '[' && h.back() == ']') {
+        return h.substr(1, h.size() - 2);
+    }
+    return h;
+}
+
 bool IsLoopbackHostString(std::string_view host) {
-    std::string h = ToLowerAscii(TrimAscii(host));
-    return h.empty() || h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]" || h == "0.0.0.0" || h == "*" || h == "::";
+    std::string h = ToLowerAscii(StripIpv6Brackets(host));
+    return h.empty() || h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "0.0.0.0" || h == "*" || h == "::";
+}
+
+bool IsLocalMachineHost(std::string_view host) {
+    if (IsLoopbackHostString(host)) return true;
+    std::string h = StripIpv6Brackets(host);
+    in_addr v4{};
+    in6_addr v6{};
+    bool isV4 = (inet_pton(AF_INET, h.c_str(), &v4) == 1);
+    bool isV6 = !isV4 && (inet_pton(AF_INET6, h.c_str(), &v6) == 1);
+    if (!isV4 && !isV6) return false;
+
+    ULONG bufLen = 32768;
+    std::vector<uint8_t> buf(bufLen);
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG ret = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &bufLen);
+    if (ret == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(bufLen);
+        ret = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &bufLen);
+    }
+    if (ret != NO_ERROR) return false;
+    for (auto* aa = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()); aa != nullptr; aa = aa->Next) {
+        for (auto* ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+            if (!ua->Address.lpSockaddr) continue;
+            if (isV4 && ua->Address.lpSockaddr->sa_family == AF_INET) {
+                auto* sin = reinterpret_cast<const sockaddr_in*>(ua->Address.lpSockaddr);
+                if (sin->sin_addr.S_un.S_addr == v4.S_un.S_addr) return true;
+            } else if (isV6 && ua->Address.lpSockaddr->sa_family == AF_INET6) {
+                auto* sin6 = reinterpret_cast<const sockaddr_in6*>(ua->Address.lpSockaddr);
+                if (std::memcmp(&sin6->sin6_addr, &v6, 16) == 0) return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool IsSameSockaddrEndpoint(const sockaddr_storage& a, const sockaddr_storage& b) noexcept {
+    if (a.ss_family == AF_INET && b.ss_family == AF_INET) {
+        const auto* sa = reinterpret_cast<const sockaddr_in*>(&a);
+        const auto* sb = reinterpret_cast<const sockaddr_in*>(&b);
+        return sa->sin_port == sb->sin_port && sa->sin_addr.S_un.S_addr == sb->sin_addr.S_un.S_addr;
+    }
+    if (a.ss_family == AF_INET6 && b.ss_family == AF_INET6) {
+        const auto* sa = reinterpret_cast<const sockaddr_in6*>(&a);
+        const auto* sb = reinterpret_cast<const sockaddr_in6*>(&b);
+        return sa->sin6_port == sb->sin6_port && std::memcmp(&sa->sin6_addr, &sb->sin6_addr, 16) == 0;
+    }
+    return false;
+}
+
+bool IsIpv4MappedV6Bytes(const std::array<uint8_t, 16>& ip) noexcept {
+    for (int i = 0; i < 10; ++i) {
+        if (ip[i] != 0) return false;
+    }
+    return ip[10] == 0xFF && ip[11] == 0xFF;
 }
 
 bool IsWildcardBindAddress(std::string_view host) {
@@ -457,7 +534,14 @@ bool ParseIpv6Transport(
     size_t payloadLen,
     uint8_t& outProto,
     uint8_t*& outL4,
-    size_t& outL4Len) noexcept {
+    size_t& outL4Len,
+    bool* outIsFragmented = nullptr,
+    uint16_t* outFragOffset = nullptr,
+    uint32_t* outFragId = nullptr) noexcept {
+    if (outIsFragmented) *outIsFragmented = false;
+    if (outFragOffset) *outFragOffset = 0;
+    if (outFragId) *outFragId = 0;
+
     uint8_t nextHdr = ip6->nextHdr;
     size_t offset = 0;
 
@@ -486,8 +570,16 @@ bool ParseIpv6Transport(
             if (offset + 8 > payloadLen) return false;
             uint8_t nxt = payloadStart[offset];
             uint16_t fragField = static_cast<uint16_t>((static_cast<uint16_t>(payloadStart[offset + 2]) << 8) | payloadStart[offset + 3]);
-            // 非首片或分片序列直接放行，仅处理原子分片（offset==0 && M==0）
-            if ((fragField & 0xFFF9u) != 0) return false;
+            uint16_t fragOff = static_cast<uint16_t>((fragField >> 3) & 0x1FFFu);
+            bool moreFrags = (fragField & 0x0001u) != 0;
+            uint32_t fragId = 0;
+            std::memcpy(&fragId, payloadStart + offset + 4, 4);
+            if (fragOff != 0 || moreFrags) {
+                if (outIsFragmented) *outIsFragmented = true;
+                if (outFragOffset) *outFragOffset = fragOff;
+                if (outFragId) *outFragId = fragId;
+                if (fragOff != 0) return false;
+            }
             offset += 8;
             nextHdr = nxt;
         } else {
@@ -620,12 +712,30 @@ ProcessProxyEngine::ProcessProxyEngine(DualDeduplicator& deduplicator)
 }
 
 ProcessProxyEngine::~ProcessProxyEngine() {
-    destroying_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(supervisorMutex_);
+        destroying_.store(true, std::memory_order_release);
+    }
     supervisorCv_.notify_all();
     if (supervisorThread_.joinable()) {
         supervisorThread_.join();
     }
     Stop();
+}
+
+void ProcessProxyEngine::WakeSupervisor() {
+    {
+        std::lock_guard<std::mutex> lock(supervisorMutex_);
+    }
+    supervisorCv_.notify_all();
+}
+
+void ProcessProxyEngine::RefreshCachedDriverStatus() {
+    auto drv = QueryDriverStatus();
+    std::lock_guard<std::mutex> lock(driverCacheMutex_);
+    cachedDriverStatus_ = std::move(drv);
+    cachedDriverStatusValid_ = true;
+    lastDriverStatusRefresh_ = std::chrono::steady_clock::now();
 }
 
 ProcessProxyDriverStatus ProcessProxyEngine::QueryDriverStatus() {
@@ -721,21 +831,22 @@ std::pair<std::string, int> ProcessProxyEngine::ResolveEffectiveGatewayLocked(bo
     outAutoDetected = false;
     if (outError) outError->clear();
 
-    std::string manualHost = TrimAscii(config_.socksHost);
+    std::string manualHost = StripIpv6Brackets(config_.socksHost);
     if (manualHost.empty()) manualHost = "127.0.0.1";
     int manualPort = std::clamp(config_.socksPort, 1, 65535);
 
     if (config_.autoDetectGateway) {
         if (clashCoreInfo_.apiConnected) {
             int detected = clashCoreInfo_.EffectiveSocksPort();
+            std::string host = IsWildcardBindAddress(clashCoreInfo_.bindAddress)
+                ? std::string("127.0.0.1")
+                : StripIpv6Brackets(clashCoreInfo_.bindAddress);
             if (detected <= 0) {
                 if (outError) {
                     *outError = "Proxy core connected but no SOCKS5/mixed port is enabled";
                 }
-                std::string host = IsWildcardBindAddress(clashCoreInfo_.bindAddress) ? std::string("127.0.0.1") : TrimAscii(clashCoreInfo_.bindAddress);
                 return { host, 0 };
             }
-            std::string host = IsWildcardBindAddress(clashCoreInfo_.bindAddress) ? std::string("127.0.0.1") : TrimAscii(clashCoreInfo_.bindAddress);
             outAutoDetected = true;
             return { host, detected };
         }
@@ -790,6 +901,7 @@ void ProcessProxyEngine::ApplyConfig(const ProcessProxyConfig& cfg, const std::v
             if (!k.empty()) excludedCoreNames_.insert(std::move(k));
         }
         CompileRulesLocked();
+        configGeneration_.fetch_add(1, std::memory_order_release);
 
         bool newAuto = false;
         auto newGw = ResolveEffectiveGatewayLocked(newAuto);
@@ -818,16 +930,31 @@ void ProcessProxyEngine::ApplyConfig(const ProcessProxyConfig& cfg, const std::v
     }
 
     if (wasRunning && !gatewayChanged && ndis_.IsOpen()) {
+        bool needFilterPush = (bypassLanChanged || customCidrsChanged || prevHasRules != nowHasRules);
+        if (failPolicyChanged) {
+            bool healthy = gatewayHealthy_.load(std::memory_order_acquire);
+            bool wantFailOpen = (!healthy && cfg.failPolicy == ProcessProxyFailPolicy::FailOpen);
+            bool prevFailOpen = failOpenActive_.exchange(wantFailOpen, std::memory_order_acq_rel);
+            if (prevFailOpen != wantFailOpen) {
+                needFilterPush = true;
+            }
+            if (!healthy) {
+                if (wantFailOpen) {
+                    SetState(ProcessProxyState::Degraded, "Redirect.State.Degraded");
+                } else {
+                    SetState(ProcessProxyState::GatewayUnavailable, "Redirect.State.GatewayUnavailable");
+                }
+            }
+        }
         RefreshGatewayCorePids();
         healthProbeRequested_.store(true, std::memory_order_release);
-        supervisorCv_.notify_all();
-        if (bypassLanChanged || customCidrsChanged || prevHasRules != nowHasRules) {
+        WakeSupervisor();
+        if (needFilterPush) {
             PushStaticFilterTableNow();
             Logger::Info("ProcessProxy", nowHasRules
                 ? "Updated NDISRD kernel STATIC_FILTER_TABLE live (active filtering)."
                 : "Updated NDISRD kernel STATIC_FILTER_TABLE live (zero active proxy rules -> Ring-0 pass-through).");
         }
-        (void)failPolicyChanged;
         return;
     }
 
@@ -864,6 +991,7 @@ void ProcessProxyEngine::UpdateClashCoreInfo(const ClashCoreInfo& info) {
         auto prevGw = ResolveEffectiveGatewayLocked(prevAuto);
         clashCoreInfo_ = info;
         runtimeInfo_ = info.ToRuntimeInfo();
+        configGeneration_.fetch_add(1, std::memory_order_release);
         wantRun = config_.enabled;
         bool newAuto = false;
         auto newGw = ResolveEffectiveGatewayLocked(newAuto);
@@ -887,7 +1015,7 @@ void ProcessProxyEngine::UpdateClashCoreInfo(const ClashCoreInfo& info) {
     } else {
         RefreshGatewayCorePids();
         healthProbeRequested_.store(true, std::memory_order_release);
-        supervisorCv_.notify_all();
+        WakeSupervisor();
     }
 }
 
@@ -905,20 +1033,26 @@ void ProcessProxyEngine::Stop() {
     SetState(ProcessProxyState::Stopped, "Redirect.State.Stopped");
 }
 
-void ProcessProxyEngine::EmergencyStop() {
+void ProcessProxyEngine::EmergencyResetNdisOnly() noexcept {
     stopRequested_.store(true, std::memory_order_release);
     waitingForAdapter_.store(false, std::memory_order_release);
     rebindRequested_.store(false, std::memory_order_release);
     healthProbeRequested_.store(false, std::memory_order_release);
-    if (ndis_.IsOpen()) {
-        ndis_.ResetPacketFilterTable();
-        for (const auto& adp : boundAdapters_) {
-            if (adp && adp->handle) {
-                ndis_.SetAdapterMode(adp->handle, 0);
-                ndis_.FlushAdapterPacketQueue(adp->handle);
-            }
-        }
-        ndis_.Close();
+    size_t count = std::min<size_t>(
+        boundAdapterHandleCount_.load(std::memory_order_acquire),
+        ndisrd::kAdapterListSize);
+    HANDLE handles[ndisrd::kAdapterListSize]{};
+    for (size_t i = 0; i < count; ++i) {
+        handles[i] = boundAdapterHandles_[i].load(std::memory_order_acquire);
+    }
+    ndis_.EmergencyResetNoLock(handles, count);
+}
+
+void ProcessProxyEngine::EmergencyStop() {
+    EmergencyResetNdisOnly();
+    std::unique_lock<std::mutex> lifeLock(lifecycleMutex_, std::try_to_lock);
+    if (lifeLock.owns_lock()) {
+        StopLocked();
     }
     try {
         RemoveScopedFirewallRule(true);
@@ -928,7 +1062,13 @@ void ProcessProxyEngine::EmergencyStop() {
 
 ProcessProxyStats ProcessProxyEngine::GetStats() const {
     ProcessProxyStats s;
-    auto drv = QueryDriverStatus();
+    ProcessProxyDriverStatus drv{};
+    {
+        std::lock_guard<std::mutex> dl(driverCacheMutex_);
+        if (cachedDriverStatusValid_) {
+            drv = cachedDriverStatus_;
+        }
+    }
     s.driverInstalled = drv.installed;
     s.driverRunning = drv.running;
     s.driverPresent = drv.installed && drv.running;
@@ -1194,6 +1334,15 @@ void ProcessProxyEngine::OnProcessCreated(uint32_t pid, uint32_t parentPid, uint
                 if (!it->second.alive && it->second.exitedAt < cutoff) it = processTree_.erase(it);
                 else ++it;
             }
+            if (processTree_.size() > 8192) {
+                for (auto it = processTree_.begin(); it != processTree_.end() && processTree_.size() > 6144;) {
+                    if (!it->second.alive) it = processTree_.erase(it);
+                    else ++it;
+                }
+            }
+            if (processTree_.size() > 8192) {
+                processTree_.clear();
+            }
         }
         ProcessTreeEntry entry;
         entry.pid = pid;
@@ -1265,7 +1414,7 @@ void ProcessProxyEngine::OnSocketClosed(bool isUdp, bool isIpv6, uint16_t localP
             }
         }
         for (auto& sp : toClose) {
-            CloseUdpSessionSockets(sp);
+            RequestCloseUdpSession(sp);
         }
     } else {
         std::unique_lock<std::shared_mutex> lock(tcpNatMutex_);
@@ -1396,10 +1545,10 @@ void ProcessProxyEngine::RefreshGatewayCorePids() {
         std::lock_guard<std::mutex> lock(configMutex_);
         bool autoDet = false;
         auto gw = ResolveEffectiveGatewayLocked(autoDet);
-        if (gw.second >= 1 && gw.second <= 65535 && IsLoopbackHostString(gw.first)) {
+        if (gw.second >= 1 && gw.second <= 65535 && IsLocalMachineHost(gw.first)) {
             localPorts.insert(static_cast<uint16_t>(gw.second));
         }
-        if (config_.socksPort >= 1 && config_.socksPort <= 65535 && IsLoopbackHostString(config_.socksHost)) {
+        if (config_.socksPort >= 1 && config_.socksPort <= 65535 && IsLocalMachineHost(config_.socksHost)) {
             localPorts.insert(static_cast<uint16_t>(config_.socksPort));
         }
         for (const auto& g : config_.groups) {
@@ -1424,10 +1573,19 @@ void ProcessProxyEngine::RefreshGatewayCorePids() {
     if (!localPorts.empty()) {
         for (ULONG af : { static_cast<ULONG>(AF_INET), static_cast<ULONG>(AF_INET6) }) {
             DWORD sz = 0;
-            GetExtendedTcpTable(nullptr, &sz, FALSE, af, TCP_TABLE_OWNER_PID_LISTENER, 0);
-            if (sz == 0) continue;
-            std::vector<uint8_t> buf(sz);
-            if (GetExtendedTcpTable(buf.data(), &sz, FALSE, af, TCP_TABLE_OWNER_PID_LISTENER, 0) != NO_ERROR) continue;
+            std::vector<uint8_t> buf;
+            DWORD rc = ERROR_INSUFFICIENT_BUFFER;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                rc = GetExtendedTcpTable(buf.empty() ? nullptr : buf.data(), &sz, FALSE, af, TCP_TABLE_OWNER_PID_LISTENER, 0);
+                if (rc == ERROR_INSUFFICIENT_BUFFER) {
+                    if (sz == 0) break;
+                    buf.resize(static_cast<size_t>(sz) + 4096);
+                    sz = static_cast<DWORD>(buf.size());
+                    continue;
+                }
+                break;
+            }
+            if (rc != NO_ERROR || buf.empty()) continue;
 
             if (af == AF_INET) {
                 auto* tbl = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
@@ -1633,7 +1791,7 @@ std::vector<ndisrd::StaticFilter> ProcessProxyEngine::BuildStaticFilterTable(
         addPassSubnetV4(0xE0000000u, 0xE0000000u); // 224.0.0.0/3
 
         addPassSubnetV6Prefix16(0xFC, 0x00, 0xFE, 0x00); // fc00::/7 ULA
-        addPassSubnetV6Prefix16(0xFE, 0x80, 0xFE, 0xC0); // fe80::/10 Link-local
+        addPassSubnetV6Prefix16(0xFE, 0x80, 0xFF, 0xC0); // fe80::/10 Link-local
         addPassSubnetV6Prefix16(0xFF, 0x00, 0xFF, 0x00); // ff00::/8 Multicast
         std::array<uint8_t, 16> allOnes{};
         allOnes.fill(0xFF);
@@ -1682,8 +1840,20 @@ void ProcessProxyEngine::InstallScopedFirewallRule(uint16_t portV4, uint16_t por
     }
     if (ports.empty()) return;
 
-    wchar_t exePath[MAX_PATH]{};
-    if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) return;
+    std::wstring exePath;
+    DWORD cap = 512;
+    while (cap <= 32768) {
+        std::wstring buf(cap, L'\0');
+        DWORD len = GetModuleFileNameW(nullptr, buf.data(), cap);
+        if (len == 0) return;
+        if (len < cap - 1) {
+            buf.resize(len);
+            exePath = std::move(buf);
+            break;
+        }
+        cap *= 2;
+    }
+    if (exePath.empty()) return;
 
     HRESULT hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool needUninit = SUCCEEDED(hrInit);
@@ -1697,16 +1867,15 @@ void ProcessProxyEngine::InstallScopedFirewallRule(uint16_t portV4, uint16_t por
 
             INetFwRule* rule = nullptr;
             if (SUCCEEDED(CoCreateInstance(__uuidof(NetFwRule), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwRule), reinterpret_cast<void**>(&rule))) && rule) {
-                BSTR bApp = SysAllocString(exePath);
+                BSTR bApp = SysAllocString(exePath.c_str());
                 BSTR bPorts = SysAllocString(ports.c_str());
-                BSTR bDesc = SysAllocString(L"Scoped local TCP relay rule for TrafficLens transparent process proxy.");
                 rule->put_Name(bName);
-                rule->put_Description(bDesc);
                 rule->put_ApplicationName(bApp);
                 rule->put_Protocol(NET_FW_IP_PROTOCOL_TCP);
                 rule->put_LocalPorts(bPorts);
                 rule->put_Direction(NET_FW_RULE_DIR_IN);
                 rule->put_Action(NET_FW_ACTION_ALLOW);
+                rule->put_EdgeTraversal(VARIANT_FALSE);
                 rule->put_Profiles(NET_FW_PROFILE2_ALL);
                 rule->put_Enabled(VARIANT_TRUE);
 
@@ -1715,7 +1884,6 @@ void ProcessProxyEngine::InstallScopedFirewallRule(uint16_t portV4, uint16_t por
                 }
                 SysFreeString(bApp);
                 SysFreeString(bPorts);
-                SysFreeString(bDesc);
                 rule->Release();
             }
             SysFreeString(bName);
@@ -1763,7 +1931,7 @@ void ProcessProxyEngine::OnUpstreamSuccess() {
     consecutiveGlobalFailures_.store(0, std::memory_order_relaxed);
     if (!gatewayHealthy_.load(std::memory_order_relaxed)) {
         healthProbeRequested_.store(true, std::memory_order_release);
-        supervisorCv_.notify_all();
+        WakeSupervisor();
     }
 }
 
@@ -1795,7 +1963,7 @@ void ProcessProxyEngine::OnUpstreamFailure(uint16_t port, const std::string& rul
         }
         if (newlyMarked) {
             healthProbeRequested_.store(true, std::memory_order_release);
-            supervisorCv_.notify_all();
+            WakeSupervisor();
         }
         return;
     }
@@ -1818,7 +1986,7 @@ void ProcessProxyEngine::OnUpstreamFailure(uint16_t port, const std::string& rul
             }
         }
         healthProbeRequested_.store(true, std::memory_order_release);
-        supervisorCv_.notify_all();
+        WakeSupervisor();
     }
 }
 
@@ -1830,9 +1998,11 @@ void ProcessProxyEngine::RunHealthProbeAsyncSafe() {
     int gwPort = 0;
     ProcessProxyFailPolicy policy = ProcessProxyFailPolicy::FailClosed;
     std::vector<std::pair<std::string, int>> groupCustomPorts;
+    uint64_t startConfigGen = 0;
     {
         std::lock_guard<std::mutex> lock(configMutex_);
         if (!config_.enabled) return;
+        startConfigGen = configGeneration_.load(std::memory_order_acquire);
         bool autoDet = false;
         auto gw = ResolveEffectiveGatewayLocked(autoDet, &gwErr);
         gwHost = gw.first;
@@ -1874,9 +2044,10 @@ void ProcessProxyEngine::RunHealthProbeAsyncSafe() {
         }
     }
 
-    // 2. 获取生命周期锁回写健康态与必要时的内核静态过滤表切换
+    // 2. 获取生命周期锁回写健康态与必要时的内核静态过滤表切换（校验配置代际，防止陈旧探活覆盖新策略）
     std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
     if (!running_.load(std::memory_order_relaxed) || destroying_.load(std::memory_order_acquire)) return;
+    if (configGeneration_.load(std::memory_order_acquire) != startConfigGen) return;
 
     bool prevFailOpen = failOpenActive_.load(std::memory_order_acquire);
     bool nextFailOpen = false;
@@ -1939,6 +2110,12 @@ bool ProcessProxyEngine::StartLocked() {
     }
 
     auto drv = QueryDriverStatus();
+    {
+        std::lock_guard<std::mutex> dl(driverCacheMutex_);
+        cachedDriverStatus_ = drv;
+        cachedDriverStatusValid_ = true;
+        lastDriverStatusRefresh_ = std::chrono::steady_clock::now();
+    }
     if (!drv.installed) {
         waitingForAdapter_.store(false, std::memory_order_release);
         SetState(ProcessProxyState::DriverMissing, "Redirect.State.DriverMissing", drv.detail);
@@ -1954,6 +2131,12 @@ bool ProcessProxyEngine::StartLocked() {
             return false;
         }
         drv = QueryDriverStatus();
+        {
+            std::lock_guard<std::mutex> dl(driverCacheMutex_);
+            cachedDriverStatus_ = drv;
+            cachedDriverStatusValid_ = true;
+            lastDriverStatusRefresh_ = std::chrono::steady_clock::now();
+        }
     }
 
     // 启动前先清理可能由异常崩溃/强杀残留的历史同名入站防火墙规则
@@ -1987,12 +2170,12 @@ bool ProcessProxyEngine::StartLocked() {
         return false;
     }
 
-    // 1. 绑定本地 IPv4（必选）与 IPv6（可选）TCP 透明反射中继监听端口
+    // 1. 绑定本地 IPv4（必选）与 IPv6（可选）TCP 透明反射中继监听端口（SO_EXCLUSIVEADDRUSE 防本机端口劫持）
     auto bindListener = [](int af, uint16_t& outPort) -> SOCKET {
         SOCKET s = socket(af, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET) return INVALID_SOCKET;
-        BOOL reuse = TRUE;
-        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        BOOL exclusive = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
         if (af == AF_INET6) {
             DWORD v6only = 1;
             setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
@@ -2053,7 +2236,7 @@ bool ProcessProxyEngine::StartLocked() {
         waitingForAdapter_.store(true, std::memory_order_release);
         SetState(ProcessProxyState::WaitingForAdapter, "Redirect.State.WaitingForAdapter", "No NDISRD-bound adapters yet");
         Logger::Warn("ProcessProxy", "No NDISRD-bound network adapters available; entering WaitingForAdapter backoff recovery.");
-        supervisorCv_.notify_all();
+        WakeSupervisor();
         return false;
     }
 
@@ -2079,25 +2262,31 @@ bool ProcessProxyEngine::StartLocked() {
     for (DWORD i = 0; i < count; ++i) {
         HANDLE hAdp = adpList.adapterHandle[i];
         if (!hAdp) continue;
-        std::string devName(reinterpret_cast<const char*>(adpList.adapterNameList[i]));
+        const char* rawName = reinterpret_cast<const char*>(adpList.adapterNameList[i]);
+        size_t nameLen = strnlen(rawName, ndisrd::kAdapterNameSize);
+        std::string devName(rawName, nameLen);
         std::string guid = ExtractGuidUpper(devName);
         std::string devLow = ToLowerAscii(devName);
         if (devLow.find("ndiswanbh") != std::string::npos) continue;
 
-        if (guid.empty()) continue;
-        auto it = osAdapters.find(guid);
-        if (it == osAdapters.end()) continue;
-        if (!it->second.isUp || it->second.isVirtualTunOrLoopback) continue;
-        if (anyHasGateway) {
-            if (!it->second.hasGateway) continue;
-        } else {
-            if (!it->second.hasUnicast) continue;
+        bool isPppoeWan = (devLow.find("ndiswanip") != std::string::npos);
+        std::string dispName = devName;
+        if (!isPppoeWan) {
+            if (guid.empty()) continue;
+            auto it = osAdapters.find(guid);
+            if (it == osAdapters.end()) continue;
+            if (!it->second.isUp || it->second.isVirtualTunOrLoopback) continue;
+            if (anyHasGateway) {
+                if (!it->second.hasGateway) continue;
+            } else {
+                if (!it->second.hasUnicast) continue;
+            }
+            dispName = it->second.friendlyName.empty() ? devName : it->second.friendlyName;
         }
-        std::string dispName = it->second.friendlyName.empty() ? devName : it->second.friendlyName;
 
         bool macNonZero = false;
         for (int b = 0; b < 6; ++b) if (adpList.currentAddress[i][b] != 0) { macNonZero = true; break; }
-        if (!macNonZero) continue;
+        if (!macNonZero && !isPppoeWan) continue;
 
         auto bound = std::make_unique<BoundAdapter>();
         bound->handle = hAdp;
@@ -2120,7 +2309,12 @@ bool ProcessProxyEngine::StartLocked() {
 
         if (!boundNamesSummary.empty()) boundNamesSummary += ", ";
         boundNamesSummary += dispName + "(MTU=" + std::to_string(bound->mtu) + ")";
+        size_t slot = boundAdapters_.size();
+        if (slot < ndisrd::kAdapterListSize) {
+            boundAdapterHandles_[slot].store(hAdp, std::memory_order_release);
+        }
         boundAdapters_.push_back(std::move(bound));
+        boundAdapterHandleCount_.store(std::min<size_t>(boundAdapters_.size(), ndisrd::kAdapterListSize), std::memory_order_release);
     }
 
     if (boundAdapters_.empty()) {
@@ -2128,7 +2322,7 @@ bool ProcessProxyEngine::StartLocked() {
         waitingForAdapter_.store(true, std::memory_order_release);
         SetState(ProcessProxyState::WaitingForAdapter, "Redirect.State.WaitingForAdapter", "Waiting for active physical adapter");
         Logger::Warn("ProcessProxy", "No active physical adapters bound; entering WaitingForAdapter backoff recovery.");
-        supervisorCv_.notify_all();
+        WakeSupervisor();
         return false;
     }
 
@@ -2181,7 +2375,7 @@ bool ProcessProxyEngine::StartLocked() {
 
     // 异步通知常驻监管线程立即执行首轮全端口 SOCKS5 探活（避免阻塞 UI 启停路径）
     healthProbeRequested_.store(true, std::memory_order_release);
-    supervisorCv_.notify_all();
+    WakeSupervisor();
 
     Logger::Info("ProcessProxy", "ProcessProxyEngine started (NDISRD " + (drvVerStr.empty() ? "unknown" : drvVerStr) +
         "). Adapters=" + std::to_string(boundAdapters_.size()) + " [" + boundNamesSummary +
@@ -2193,11 +2387,23 @@ bool ProcessProxyEngine::StartLocked() {
 void ProcessProxyEngine::StopLocked() {
     stopRequested_.store(true, std::memory_order_release);
     if (stopEvent_) SetEvent(stopEvent_);
+    {
+        std::lock_guard<std::mutex> lock(tcpHandshakeMutex_);
+    }
     tcpHandshakeCv_.notify_all();
     for (auto& shard : tcpPumpShards_) {
+        {
+            std::lock_guard<std::mutex> lock(shard.mutex);
+        }
         shard.cv.notify_all();
     }
+    {
+        std::lock_guard<std::mutex> lock(udpMutex_);
+    }
     udpSetupCv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(gcSleepMutex_);
+    }
     gcSleepCv_.notify_all();
 
     // 第一时间解除所有网卡的驱动隧道拦截与静态表，1ms 内恢复宿主原生网络直通
@@ -2251,6 +2457,8 @@ void ProcessProxyEngine::StopLocked() {
         }
     }
     boundAdapters_.clear();
+    boundAdapterHandleCount_.store(0, std::memory_order_release);
+    for (auto& h : boundAdapterHandles_) h.store(nullptr, std::memory_order_relaxed);
 
     if (adapterWatchThread_.joinable()) adapterWatchThread_.join();
     if (acceptThreadV4_.joinable()) acceptThreadV4_.join();
@@ -2290,15 +2498,17 @@ void ProcessProxyEngine::StopLocked() {
     if (udpIoThread_.joinable()) udpIoThread_.join();
     if (gcThread_.joinable()) gcThread_.join();
 
-    // 所有工作线程（含 AdapterDivertLoop、UdpSetupWorkerLoop、UdpIoLoop、MaintenanceGcLoop）已汇合后，统一释放存量 UDP 会话套接字
+    // 所有工作线程（含 AdapterDivertLoop、UdpSetupWorkerLoop、UdpIoLoop、MaintenanceGcLoop）已汇合后，统一释放存量与退役 UDP 会话套接字
     {
         std::vector<std::shared_ptr<UdpSession>> sessions;
         {
             std::lock_guard<std::mutex> lock(udpMutex_);
-            sessions.reserve(udpSessions_.size());
+            sessions.reserve(udpSessions_.size() + udpRetiredSessions_.size());
             for (auto& [_, sp] : udpSessions_) sessions.push_back(sp);
+            for (auto& sp : udpRetiredSessions_) sessions.push_back(std::move(sp));
             udpSessions_.clear();
             udpSetupQueue_.clear();
+            udpRetiredSessions_.clear();
         }
         for (auto& sp : sessions) CloseUdpSessionSockets(sp);
     }
@@ -2360,6 +2570,8 @@ void ProcessProxyEngine::SupervisorLoop() {
     static constexpr int kBackoffStepsSec[4] = { 1, 2, 5, 10 };
     int backoffIdx = 0;
     auto lastHealthCheck = std::chrono::steady_clock::now();
+    RefreshCachedDriverStatus();
+    auto lastDriverRefresh = std::chrono::steady_clock::now();
 
     while (!destroying_.load(std::memory_order_acquire)) {
         int waitSec = 5;
@@ -2367,9 +2579,9 @@ void ProcessProxyEngine::SupervisorLoop() {
             waitSec = kBackoffStepsSec[std::clamp(backoffIdx, 0, 3)];
         } else if (running_.load(std::memory_order_acquire)) {
             bool unhealthy = !gatewayHealthy_.load(std::memory_order_acquire);
-            waitSec = unhealthy ? 5 : 15;
+            waitSec = unhealthy ? 5 : 5;
         } else {
-            waitSec = 10;
+            waitSec = 5;
         }
 
         {
@@ -2381,6 +2593,12 @@ void ProcessProxyEngine::SupervisorLoop() {
             });
         }
         if (destroying_.load(std::memory_order_acquire)) break;
+
+        auto loopNow = std::chrono::steady_clock::now();
+        if ((loopNow - lastDriverRefresh) >= std::chrono::seconds(5)) {
+            RefreshCachedDriverStatus();
+            lastDriverRefresh = loopNow;
+        }
 
         if (rebindRequested_.exchange(false, std::memory_order_acq_rel)) {
             std::lock_guard<std::mutex> lifeLock(lifecycleMutex_);
@@ -2444,7 +2662,7 @@ void ProcessProxyEngine::AdapterWatchLoop() {
         if (wr == WAIT_OBJECT_0 + 1) {
             if (WaitForSingleObject(stopEvent_, 1200) == WAIT_OBJECT_0) break;
             rebindRequested_.store(true, std::memory_order_release);
-            supervisorCv_.notify_all();
+            WakeSupervisor();
         }
     }
 }
@@ -2582,19 +2800,26 @@ bool ProcessProxyEngine::QueryProcessInfoHandleFree(
     outCreateTime = 0;
     if (pid <= 4) return false;
 
-    // 1. 优先查 ETW 内存进程树（对已退出但仍保留宽限期的短命启动器同样有效）
-    bool foundAliveTree = false;
+    // 1. 查 ETW 内存进程树：仅当标记 alive 时直接复用；若已标记退出则仅作实时 OS 查询失败后的兜底，防止 PID 复用劫持
+    bool hasExitedFallback = false;
+    std::string fbName, fbPath;
+    uint32_t fbParentPid = 0;
+    uint64_t fbCreateTime = 0;
     {
         std::shared_lock<std::shared_mutex> lock(processTreeMutex_);
         auto it = processTree_.find(pid);
         if (it != processTree_.end()) {
-            outParentPid = it->second.parentPid;
-            outCreateTime = it->second.createTime;
-            outName = it->second.name;
-            outPath = it->second.path;
-            foundAliveTree = it->second.alive;
-            if (!outPath.empty() && !outName.empty() && outCreateTime > 0 && !it->second.alive) {
-                return true;
+            if (it->second.alive) {
+                outParentPid = it->second.parentPid;
+                outCreateTime = it->second.createTime;
+                outName = it->second.name;
+                outPath = it->second.path;
+            } else {
+                hasExitedFallback = true;
+                fbParentPid = it->second.parentPid;
+                fbCreateTime = it->second.createTime;
+                fbName = it->second.name;
+                fbPath = it->second.path;
             }
         }
     }
@@ -2673,7 +2898,12 @@ bool ProcessProxyEngine::QueryProcessInfoHandleFree(
     if (outName.empty() && !outPath.empty()) {
         outName = WideToUtf8(ExtractBaseNameW(Utf8ToWide(outPath)));
     }
-    (void)foundAliveTree;
+    if (outName.empty() && outPath.empty() && hasExitedFallback) {
+        outName = std::move(fbName);
+        outPath = std::move(fbPath);
+        outParentPid = fbParentPid;
+        outCreateTime = fbCreateTime;
+    }
     return !outName.empty();
 }
 
@@ -2693,11 +2923,15 @@ void ProcessProxyEngine::RefreshIpHelperCacheLocked(bool isUdp, bool isIpv6) {
 
     if (!isUdp) {
         // 使用 CONNECTIONS 优先避免 LISTEN/TIME_WAIT 行覆盖真实活跃出站端口
-        DWORD rc = GetExtendedTcpTable(ipHelperScratchBuf_.data(), &sz, FALSE, af, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
-        if (rc == ERROR_INSUFFICIENT_BUFFER && sz > 0) {
-            ipHelperScratchBuf_.resize(sz + 4096);
-            sz = static_cast<DWORD>(ipHelperScratchBuf_.size());
+        DWORD rc = ERROR_INSUFFICIENT_BUFFER;
+        for (int attempt = 0; attempt < 3; ++attempt) {
             rc = GetExtendedTcpTable(ipHelperScratchBuf_.data(), &sz, FALSE, af, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+            if (rc == ERROR_INSUFFICIENT_BUFFER && sz > 0) {
+                ipHelperScratchBuf_.resize(static_cast<size_t>(sz) + 4096);
+                sz = static_cast<DWORD>(ipHelperScratchBuf_.size());
+                continue;
+            }
+            break;
         }
         if (rc == NO_ERROR) {
             if (!isIpv6) {
@@ -2717,11 +2951,15 @@ void ProcessProxyEngine::RefreshIpHelperCacheLocked(bool isUdp, bool isIpv6) {
             }
         }
     } else {
-        DWORD rc = GetExtendedUdpTable(ipHelperScratchBuf_.data(), &sz, FALSE, af, UDP_TABLE_OWNER_PID, 0);
-        if (rc == ERROR_INSUFFICIENT_BUFFER && sz > 0) {
-            ipHelperScratchBuf_.resize(sz + 4096);
-            sz = static_cast<DWORD>(ipHelperScratchBuf_.size());
+        DWORD rc = ERROR_INSUFFICIENT_BUFFER;
+        for (int attempt = 0; attempt < 3; ++attempt) {
             rc = GetExtendedUdpTable(ipHelperScratchBuf_.data(), &sz, FALSE, af, UDP_TABLE_OWNER_PID, 0);
+            if (rc == ERROR_INSUFFICIENT_BUFFER && sz > 0) {
+                ipHelperScratchBuf_.resize(static_cast<size_t>(sz) + 4096);
+                sz = static_cast<DWORD>(ipHelperScratchBuf_.size());
+                continue;
+            }
+            break;
         }
         if (rc == NO_ERROR) {
             if (!isIpv6) {
@@ -2745,21 +2983,29 @@ void ProcessProxyEngine::RefreshIpHelperCacheLocked(bool isUdp, bool isIpv6) {
 uint32_t ProcessProxyEngine::LookupSocketPid(bool isUdp, bool isIpv6, uint16_t localPortHostOrder) {
     if (localPortHostOrder == 0) return 0;
     std::lock_guard<std::mutex> lock(portCacheMutex_);
-    auto& cache = isUdp ? (isIpv6 ? udp6PortPidCache_ : udp4PortPidCache_)
-                        : (isIpv6 ? tcp6PortPidCache_ : tcp4PortPidCache_);
-    auto& lastRef = isUdp ? (isIpv6 ? lastUdp6Refresh_ : lastUdp4Refresh_)
-                          : (isIpv6 ? lastTcp6Refresh_ : lastTcp4Refresh_);
     auto now = std::chrono::steady_clock::now();
-
     auto ttl = isUdp ? std::chrono::milliseconds(500) : std::chrono::milliseconds(100);
-    auto it = cache.find(localPortHostOrder);
-    if (it != cache.end() && (now - lastRef) < ttl) {
-        return it->second;
-    }
 
-    RefreshIpHelperCacheLocked(isUdp, isIpv6);
-    auto it2 = cache.find(localPortHostOrder);
-    return it2 != cache.end() ? it2->second : 0;
+    auto queryOne = [&](bool v6) -> uint32_t {
+        auto& cache = isUdp ? (v6 ? udp6PortPidCache_ : udp4PortPidCache_)
+                            : (v6 ? tcp6PortPidCache_ : tcp4PortPidCache_);
+        auto& lastRef = isUdp ? (v6 ? lastUdp6Refresh_ : lastUdp4Refresh_)
+                              : (v6 ? lastTcp6Refresh_ : lastTcp4Refresh_);
+        auto it = cache.find(localPortHostOrder);
+        if (it != cache.end() && (now - lastRef) < ttl) {
+            return it->second;
+        }
+        RefreshIpHelperCacheLocked(isUdp, v6);
+        auto it2 = cache.find(localPortHostOrder);
+        return it2 != cache.end() ? it2->second : 0;
+    };
+
+    uint32_t pid = queryOne(isIpv6);
+    if (pid == 0 && !isIpv6) {
+        // 双栈 AF_INET6 套接字发出的 IPv4 数据报在 Windows 仅登记于 IPv6 表
+        pid = queryOne(true);
+    }
+    return pid;
 }
 
 ProcessProxyEngine::RuleMatchOutcome ProcessProxyEngine::MatchRulesForProcess(
@@ -3125,7 +3371,47 @@ ProcessProxyEngine::FrameAction ProcessProxyEngine::ProcessOutboundFrame(BoundAd
         uint16_t totalLen = ntohs(ip4->totalLength);
         if (ihl < 20 || totalLen < ihl || l3Off + totalLen > ibuf.length) return FrameAction::ToAdapter;
         uint16_t fragField = ntohs(ip4->fragOff);
-        if ((fragField & 0x3FFFu) != 0) return FrameAction::ToAdapter;
+        if ((fragField & 0x3FFFu) != 0) {
+            auto now = std::chrono::steady_clock::now();
+            FragDropKeyV4 fkey{ ip4->srcAddr, ip4->dstAddr, ip4->id, ip4->protocol };
+            uint16_t fragOff = fragField & 0x1FFFu;
+            if (fragOff > 0) {
+                auto fit = adapter->droppedFragV4.find(fkey);
+                if (fit != adapter->droppedFragV4.end() && fit->second > now) {
+                    return FrameAction::Consumed;
+                }
+                return FrameAction::ToAdapter;
+            }
+            // 首片（offset == 0, MF == 1）：含 L4 端口头，校验归属进程以防分片 UDP/TCP 直连泄漏
+            uint8_t* l4 = raw + l3Off + ihl;
+            size_t l4Len = static_cast<size_t>(totalLen) - ihl;
+            if ((ip4->protocol == IPPROTO_UDP && l4Len >= sizeof(ndisrd::UdpHdr)) ||
+                (ip4->protocol == IPPROTO_TCP && l4Len >= sizeof(ndisrd::TcpHdr))) {
+                bool isUdp = (ip4->protocol == IPPROTO_UDP);
+                uint16_t sPort = isUdp ? ntohs(reinterpret_cast<ndisrd::UdpHdr*>(l4)->srcPort)
+                                       : ntohs(reinterpret_cast<ndisrd::TcpHdr*>(l4)->srcPort);
+                uint16_t dPort = isUdp ? ntohs(reinterpret_cast<ndisrd::UdpHdr*>(l4)->dstPort)
+                                       : ntohs(reinterpret_cast<ndisrd::TcpHdr*>(l4)->dstPort);
+                uint32_t pid = LookupSocketPid(isUdp, false, sPort);
+                PidQuickResult dec = EvaluatePidQuick(pid);
+                bool allow = !dec.isProxyCore && dec.matched &&
+                             (isUdp ? ((dPort == 53) ? dec.proxyDns : dec.proxyUdp)
+                                    : ((dPort == 53) ? dec.proxyDns : dec.proxyTcp));
+                if (allow && !failOpenActive_.load(std::memory_order_acquire)) {
+                    ProcessProxyFailPolicy policy = ProcessProxyFailPolicy::FailClosed;
+                    {
+                        std::lock_guard<std::mutex> cl(configMutex_);
+                        policy = config_.failPolicy;
+                    }
+                    if (policy == ProcessProxyFailPolicy::FailClosed) {
+                        if (adapter->droppedFragV4.size() > 128) adapter->droppedFragV4.clear();
+                        adapter->droppedFragV4[fkey] = now + std::chrono::seconds(5);
+                        return FrameAction::Consumed;
+                    }
+                }
+            }
+            return FrameAction::ToAdapter;
+        }
 
         uint8_t* l4 = raw + l3Off + ihl;
         size_t l4Len = static_cast<size_t>(totalLen) - ihl;
@@ -3152,7 +3438,51 @@ ProcessProxyEngine::FrameAction ProcessProxyEngine::ProcessOutboundFrame(BoundAd
         uint8_t proto = 0;
         uint8_t* l4 = nullptr;
         size_t l4Len = 0;
-        if (!ParseIpv6Transport(ip6, raw + l3Off + sizeof(ndisrd::Ipv6Hdr), payloadLen, proto, l4, l4Len)) {
+        bool isFrag = false;
+        uint16_t fragOff = 0;
+        uint32_t fragId = 0;
+        bool parsed = ParseIpv6Transport(ip6, raw + l3Off + sizeof(ndisrd::Ipv6Hdr), payloadLen, proto, l4, l4Len, &isFrag, &fragOff, &fragId);
+        if (isFrag) {
+            auto now = std::chrono::steady_clock::now();
+            FragDropKeyV6 fkey{};
+            std::memcpy(fkey.srcIp.data(), ip6->srcAddr, 16);
+            std::memcpy(fkey.dstIp.data(), ip6->dstAddr, 16);
+            fkey.fragId = fragId;
+            if (fragOff > 0 || !parsed) {
+                auto fit = adapter->droppedFragV6.find(fkey);
+                if (fit != adapter->droppedFragV6.end() && fit->second > now) {
+                    return FrameAction::Consumed;
+                }
+                return FrameAction::ToAdapter;
+            }
+            if ((proto == IPPROTO_UDP && l4Len >= sizeof(ndisrd::UdpHdr)) ||
+                (proto == IPPROTO_TCP && l4Len >= sizeof(ndisrd::TcpHdr))) {
+                bool isUdp = (proto == IPPROTO_UDP);
+                uint16_t sPort = isUdp ? ntohs(reinterpret_cast<ndisrd::UdpHdr*>(l4)->srcPort)
+                                       : ntohs(reinterpret_cast<ndisrd::TcpHdr*>(l4)->srcPort);
+                uint16_t dPort = isUdp ? ntohs(reinterpret_cast<ndisrd::UdpHdr*>(l4)->dstPort)
+                                       : ntohs(reinterpret_cast<ndisrd::TcpHdr*>(l4)->dstPort);
+                uint32_t pid = LookupSocketPid(isUdp, true, sPort);
+                PidQuickResult dec = EvaluatePidQuick(pid);
+                bool allow = !dec.isProxyCore && dec.matched &&
+                             (isUdp ? ((dPort == 53) ? dec.proxyDns : dec.proxyUdp)
+                                    : ((dPort == 53) ? dec.proxyDns : dec.proxyTcp));
+                if (allow && !failOpenActive_.load(std::memory_order_acquire)) {
+                    ProcessProxyFailPolicy policy = ProcessProxyFailPolicy::FailClosed;
+                    {
+                        std::lock_guard<std::mutex> cl(configMutex_);
+                        policy = config_.failPolicy;
+                    }
+                    if (policy == ProcessProxyFailPolicy::FailClosed) {
+                        if (adapter->droppedFragV6.size() > 128) adapter->droppedFragV6.clear();
+                        adapter->droppedFragV6[fkey] = now + std::chrono::seconds(5);
+                        return FrameAction::Consumed;
+                    }
+                }
+            }
+            return FrameAction::ToAdapter;
+        }
+        if (!parsed) {
             return FrameAction::ToAdapter;
         }
         if (proto == IPPROTO_TCP && l4Len >= sizeof(ndisrd::TcpHdr)) {
@@ -3240,15 +3570,24 @@ ProcessProxyEngine::FrameAction ProcessProxyEngine::ProcessOutboundTcpFrame(
     LocalEndpointKey natKey{ isIpv6, curSrcIp, srcPort };
 
     bool alreadyRedirected = false;
+    bool hitClosingNat = false;
     if (!tcp->syn || tcp->ack) {
         std::shared_lock<std::shared_mutex> lock(tcpNatMutex_);
         auto it = tcpNatMap_.find(natKey);
         if (it != tcpNatMap_.end() &&
-            !it->second.closing &&
             it->second.origDstPort == dstPort &&
             IsSameIp(it->second.origDstIp, curDstIp, isIpv6)) {
-            alreadyRedirected = true;
+            if (!it->second.closing) {
+                alreadyRedirected = true;
+            } else {
+                hitClosingNat = true;
+            }
         }
+    }
+
+    if (hitClosingNat) {
+        // 已关闭代理连接的尾部 ACK/FIN/RST 不得直通物理网卡泄漏真实 IP
+        return FrameAction::Consumed;
     }
 
     if (alreadyRedirected && relayPort > 0) {
@@ -3280,12 +3619,19 @@ ProcessProxyEngine::FrameAction ProcessProxyEngine::ProcessOutboundTcpFrame(
         }
         bool allow = dec.matched && ((dstPort == 53) ? dec.proxyDns : dec.proxyTcp);
         if (!allow) {
-            // 若该端口曾有旧 closing NAT 记录，确保不误拦截新直连连接
+            // 若该端口曾有旧 closing NAT 记录，确保不误拦截新直连连接并同步清除端口位图
             if ((redirectedTcpPorts_[srcPort].load(std::memory_order_relaxed) & portBit) != 0) {
                 std::unique_lock<std::shared_mutex> lock(tcpNatMutex_);
                 auto it = tcpNatMap_.find(natKey);
                 if (it != tcpNatMap_.end() && it->second.closing) {
                     tcpNatMap_.erase(it);
+                    bool anyLeft = false;
+                    for (const auto& [k, _] : tcpNatMap_) {
+                        if (k.isIpv6 == isIpv6 && k.localPort == srcPort) { anyLeft = true; break; }
+                    }
+                    if (!anyLeft) {
+                        redirectedTcpPorts_[srcPort].fetch_and(static_cast<uint8_t>(~portBit), std::memory_order_release);
+                    }
                 }
             }
             return FrameAction::ToAdapter;
@@ -3333,6 +3679,7 @@ ProcessProxyEngine::FrameAction ProcessProxyEngine::ProcessOutboundTcpFrame(
             RecordRuleHit(dec.ruleId, dec.groupId, procName);
 
             TcpNatEntry entry;
+            entry.flowId = nextTcpFlowId_.fetch_add(1, std::memory_order_relaxed);
             entry.isIpv6 = isIpv6;
             entry.origSrcIp = curSrcIp;
             entry.origDstIp = curDstIp;
@@ -3446,11 +3793,13 @@ ProcessProxyEngine::FrameAction ProcessProxyEngine::ProcessOutboundUdpFrame(
         }
         if (!invalidateSess && sess->ruleGen != curGenNow) {
             PidQuickResult reDec = EvaluatePidQuick(sess->pid);
-            bool stillAllow = reDec.matched && ((dstPort == 53) ? reDec.proxyDns : reDec.proxyUdp);
+            bool stillAllow = reDec.matched && (reDec.proxyUdp || reDec.proxyDns);
             if (!stillAllow || reDec.targetSocksPort != sess->socksPortOverride) {
                 invalidateSess = true;
             } else {
                 sess->ruleGen = curGenNow;
+                sess->proxyUdp = reDec.proxyUdp;
+                sess->proxyDns = reDec.proxyDns;
             }
         }
         if (invalidateSess) {
@@ -3469,8 +3818,10 @@ ProcessProxyEngine::FrameAction ProcessProxyEngine::ProcessOutboundUdpFrame(
                     activeUdpSessions_.store(static_cast<int>(udpSessions_.size()), std::memory_order_relaxed);
                 }
             }
-            CloseUdpSessionSockets(sess);
+            RequestCloseUdpSession(sess);
             sess.reset();
+        } else if (!((dstPort == 53) ? sess->proxyDns : sess->proxyUdp)) {
+            return FrameAction::ToAdapter;
         }
     }
 
@@ -3515,6 +3866,8 @@ ProcessProxyEngine::FrameAction ProcessProxyEngine::ProcessOutboundUdpFrame(
         sess->clientPort = srcPort;
         sess->socksPortOverride = dec.targetSocksPort;
         sess->ruleGen = curGenNow;
+        sess->proxyUdp = dec.proxyUdp;
+        sess->proxyDns = dec.proxyDns;
         sess->pid = pid;
         sess->createTime = dec.createTime;
         sess->ruleId = dec.ruleId;
@@ -3525,8 +3878,34 @@ ProcessProxyEngine::FrameAction ProcessProxyEngine::ProcessOutboundUdpFrame(
         sess->lastPidVerify = now;
 
         bool insertedNew = false;
+        std::shared_ptr<UdpSession> evictedSess;
         {
             std::lock_guard<std::mutex> lock(udpMutex_);
+            if (udpSessions_.size() >= kMaxActiveUdpSessions && udpSessions_.find(sessKey) == udpSessions_.end()) {
+                auto oldestIt = udpSessions_.end();
+                std::chrono::steady_clock::time_point oldestTime = std::chrono::steady_clock::time_point::max();
+                for (auto it = udpSessions_.begin(); it != udpSessions_.end(); ++it) {
+                    std::lock_guard<std::mutex> ioLock(it->second->ioMutex);
+                    if (it->second->lastActivity < oldestTime) {
+                        oldestTime = it->second->lastActivity;
+                        oldestIt = it;
+                    }
+                }
+                if (oldestIt != udpSessions_.end()) {
+                    uint16_t evPort = oldestIt->second->clientPort;
+                    bool evV6 = oldestIt->second->isIpv6;
+                    evictedSess = oldestIt->second;
+                    udpSessions_.erase(oldestIt);
+                    bool anyLeft = false;
+                    for (const auto& [k, _] : udpSessions_) {
+                        if (k.isIpv6 == evV6 && k.localPort == evPort) { anyLeft = true; break; }
+                    }
+                    if (!anyLeft) {
+                        uint8_t evBit = evV6 ? 2u : 1u;
+                        redirectedUdpPorts_[evPort].fetch_and(static_cast<uint8_t>(~evBit), std::memory_order_release);
+                    }
+                }
+            }
             auto [it, inserted] = udpSessions_.emplace(sessKey, sess);
             if (!inserted) {
                 sess = it->second;
@@ -3541,6 +3920,9 @@ ProcessProxyEngine::FrameAction ProcessProxyEngine::ProcessOutboundUdpFrame(
                 activeUdpSessions_.store(static_cast<int>(udpSessions_.size()), std::memory_order_relaxed);
                 totalRedirectedUdp_.fetch_add(1, std::memory_order_relaxed);
             }
+        }
+        if (evictedSess) {
+            RequestCloseUdpSession(evictedSess);
         }
         if (insertedNew) {
             udpSetupCv_.notify_one();
@@ -3578,11 +3960,22 @@ ProcessProxyEngine::FrameAction ProcessProxyEngine::ProcessOutboundUdpFrame(
         std::memcpy(sess->gatewayMac.data(), eth->dstMac, 6);
 
         if (didDnsRewrite) {
-            sess->hasDnsRewrite = true;
-            sess->dnsRewriteIpv6 = sendTargetIpv6;
-            sess->dnsOrigIp = curDstIp;
-            sess->dnsRewrittenIp = sendDstIp;
-            sess->dnsRewrittenPort = sendDstPort;
+            bool updated = false;
+            for (auto& rec : sess->dnsRewrites) {
+                if (rec.rewrittenIpv6 == sendTargetIpv6 &&
+                    rec.rewrittenPort == sendDstPort &&
+                    IsSameIp(rec.rewrittenIp, sendDstIp, sendTargetIpv6)) {
+                    rec.origIp = curDstIp;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                if (sess->dnsRewrites.size() >= 16) {
+                    sess->dnsRewrites.erase(sess->dnsRewrites.begin());
+                }
+                sess->dnsRewrites.push_back({ sendTargetIpv6, sendDstIp, sendDstPort, curDstIp });
+            }
         }
         if (!knownDom.empty() && sess->domainToOrigIp.size() < 64) {
             sess->domainToOrigIp[knownDom] = curDstIp;
@@ -3618,7 +4011,15 @@ ProcessProxyEngine::FrameAction ProcessProxyEngine::ProcessOutboundUdpFrame(
                 activeUdpSessions_.store(static_cast<int>(udpSessions_.size()), std::memory_order_relaxed);
             }
         }
-        CloseUdpSessionSockets(sess);
+        RequestCloseUdpSession(sess);
+        ProcessProxyFailPolicy policy = ProcessProxyFailPolicy::FailClosed;
+        {
+            std::lock_guard<std::mutex> cl(configMutex_);
+            policy = config_.failPolicy;
+        }
+        if (policy == ProcessProxyFailPolicy::FailOpen || failOpenActive_.load(std::memory_order_acquire)) {
+            return FrameAction::ToAdapter;
+        }
         return FrameAction::Consumed;
     }
 
@@ -3672,16 +4073,20 @@ void ProcessProxyEngine::AcceptLoop(bool isIpv6) {
             continue;
         }
 
-        // 严格校验：对端 IP 必须精确匹配 nat.origDstIp，防局域网/公网探测端口碰撞伪造接入
+        // 严格校验并原子认领 NAT 条目（防端口碰撞伪造接入与重复 accept 竞态）
         LocalEndpointKey natKey{ isIpv6, localIp, clientPort };
         bool valid = false;
+        uint64_t claimedFlowId = 0;
         {
-            std::shared_lock<std::shared_mutex> lock(tcpNatMutex_);
+            std::unique_lock<std::shared_mutex> lock(tcpNatMutex_);
             auto it = tcpNatMap_.find(natKey);
             if (it != tcpNatMap_.end() &&
                 !it->second.accepted &&
                 !it->second.closing &&
                 IsSameIp(peerIp, it->second.origDstIp, isIpv6)) {
+                it->second.accepted = true;
+                it->second.lastActivity = std::chrono::steady_clock::now();
+                claimedFlowId = it->second.flowId;
                 valid = true;
             }
         }
@@ -3694,11 +4099,19 @@ void ProcessProxyEngine::AcceptLoop(bool isIpv6) {
         {
             std::lock_guard<std::mutex> lock(tcpHandshakeMutex_);
             if (tcpHandshakeQueue_.size() < kMaxPendingHandshakes) {
-                tcpHandshakeQueue_.push_back({ clientSock, isIpv6, localIp, peerIp, clientPort });
+                tcpHandshakeQueue_.push_back({ clientSock, claimedFlowId, isIpv6, localIp, peerIp, clientPort });
                 queued = true;
             }
         }
         if (!queued) {
+            {
+                std::unique_lock<std::shared_mutex> lock(tcpNatMutex_);
+                auto it = tcpNatMap_.find(natKey);
+                if (it != tcpNatMap_.end() && it->second.flowId == claimedFlowId) {
+                    it->second.closing = true;
+                    it->second.lastActivity = std::chrono::steady_clock::now();
+                }
+            }
             closesocket(clientSock);
             continue;
         }
@@ -3732,12 +4145,14 @@ void ProcessProxyEngine::HandleTcpRelayHandshake(const TcpHandshakeTask& task) {
     {
         std::unique_lock<std::shared_mutex> lock(tcpNatMutex_);
         auto it = tcpNatMap_.find(natKey);
-        if (it == tcpNatMap_.end() || !IsSameIp(task.peerIp, it->second.origDstIp, task.isIpv6)) {
+        if (it == tcpNatMap_.end() ||
+            it->second.flowId != task.flowId ||
+            it->second.closing ||
+            !IsSameIp(task.peerIp, it->second.origDstIp, task.isIpv6)) {
             UntrackRelaySocket(clientSock);
             closesocket(clientSock);
             return;
         }
-        it->second.accepted = true;
         it->second.lastActivity = std::chrono::steady_clock::now();
         nat = it->second;
     }
@@ -3745,7 +4160,7 @@ void ProcessProxyEngine::HandleTcpRelayHandshake(const TcpHandshakeTask& task) {
     auto markNatClosing = [&]() {
         std::unique_lock<std::shared_mutex> lock(tcpNatMutex_);
         auto it = tcpNatMap_.find(natKey);
-        if (it != tcpNatMap_.end()) {
+        if (it != tcpNatMap_.end() && it->second.flowId == task.flowId) {
             it->second.closing = true;
             it->second.lastActivity = std::chrono::steady_clock::now();
         }
@@ -3780,27 +4195,58 @@ void ProcessProxyEngine::HandleTcpRelayHandshake(const TcpHandshakeTask& task) {
         enableLocalSniff = config_.enableLocalSniff;
     }
 
-    // 1. 首包短超时非破坏性预读与本地 SNI / HTTP Host 嗅探（避免阻塞服务端先发协议）
+    // 1. 首包短超时非破坏性预读与本地 SNI / HTTP Host 嗅探（支持 TLS 1.3 跨分片 ClientHello 续读）
     std::vector<uint8_t> prefetched;
     std::string connectDomain;
     if (enableLocalSniff && nat.origDstPort != 53) {
         WSAPOLLFD pfd{ clientSock, POLLRDNORM, 0 };
         int pr = WSAPoll(&pfd, 1, 150);
+        if (pr > 0 && (pfd.revents & (POLLERR | POLLNVAL))) {
+            UntrackRelaySocket(clientSock);
+            closesocket(clientSock);
+            markNatClosing();
+            return;
+        }
         if (pr > 0 && (pfd.revents & (POLLRDNORM | POLLHUP))) {
             uint8_t sniffBuf[4096];
             int r = recv(clientSock, reinterpret_cast<char*>(sniffBuf), sizeof(sniffBuf), 0);
-            if (r == 0) {
+            if (r <= 0) {
                 UntrackRelaySocket(clientSock);
                 closesocket(clientSock);
                 markNatClosing();
                 return;
             }
-            if (r > 0) {
-                prefetched.assign(sniffBuf, sniffBuf + r);
-                connectDomain = ExtractTlsSni(prefetched.data(), prefetched.size());
-                if (connectDomain.empty()) {
-                    connectDomain = ExtractHttpHost(prefetched.data(), prefetched.size());
+            prefetched.assign(sniffBuf, sniffBuf + r);
+            connectDomain = ExtractTlsSni(prefetched.data(), prefetched.size());
+            // 若为大尺寸 TLS ClientHello（如后量子密钥共享扩展）且首包未齐，短窗续读至完整记录或 4KB
+            if (connectDomain.empty() && prefetched.size() >= 5 &&
+                prefetched[0] == 0x16 && prefetched[1] == 0x03 && prefetched[2] <= 0x04) {
+                size_t recLen = static_cast<size_t>((static_cast<uint16_t>(prefetched[3]) << 8) | prefetched[4]);
+                size_t wantLen = std::min<size_t>(5 + recLen, 4096);
+                auto sniffDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
+                while (connectDomain.empty() && prefetched.size() < wantLen && !stopRequested_.load(std::memory_order_relaxed)) {
+                    auto nowT = std::chrono::steady_clock::now();
+                    if (nowT >= sniffDeadline) break;
+                    int remMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(sniffDeadline - nowT).count());
+                    WSAPOLLFD pfd2{ clientSock, POLLRDNORM, 0 };
+                    int pr2 = WSAPoll(&pfd2, 1, std::min(30, std::max(1, remMs)));
+                    if (pr2 <= 0) break;
+                    if (pfd2.revents & (POLLERR | POLLNVAL)) {
+                        UntrackRelaySocket(clientSock);
+                        closesocket(clientSock);
+                        markNatClosing();
+                        return;
+                    }
+                    if (!(pfd2.revents & (POLLRDNORM | POLLHUP))) break;
+                    size_t room = wantLen - prefetched.size();
+                    int r2 = recv(clientSock, reinterpret_cast<char*>(sniffBuf), static_cast<int>(std::min<size_t>(room, sizeof(sniffBuf))), 0);
+                    if (r2 <= 0) break;
+                    prefetched.insert(prefetched.end(), sniffBuf, sniffBuf + r2);
+                    connectDomain = ExtractTlsSni(prefetched.data(), prefetched.size());
                 }
+            }
+            if (connectDomain.empty()) {
+                connectDomain = ExtractHttpHost(prefetched.data(), prefetched.size());
             }
         }
     }
@@ -3816,11 +4262,13 @@ void ProcessProxyEngine::HandleTcpRelayHandshake(const TcpHandshakeTask& task) {
         ? ConnectTcpWithTimeout(socksHost, socksPort, 4000, stopRequested_, &connErr)
         : INVALID_SOCKET;
     if (proxySock == INVALID_SOCKET) {
-        if (connErr.empty()) connErr = "TCP connect failed (" + socksHost + ":" + std::to_string(socksPort) + ")";
-        OnUpstreamFailure(static_cast<uint16_t>(std::clamp(socksPort, 0, 65535)), nat.ruleId, nat.groupId, connErr);
-        char ipStr[INET6_ADDRSTRLEN]{};
-        std::string destIpTxt = inet_ntop(nat.isIpv6 ? AF_INET6 : AF_INET, nat.origDstIp.data(), ipStr, sizeof(ipStr)) ? ipStr : "";
-        EmitRelayFailureEvent("TCP", nat.processName, connectDomain, destIpTxt, static_cast<int>(nat.origDstPort), socksPort, connErr);
+        if (!stopRequested_.load(std::memory_order_relaxed)) {
+            if (connErr.empty()) connErr = "TCP connect failed (" + socksHost + ":" + std::to_string(socksPort) + ")";
+            OnUpstreamFailure(static_cast<uint16_t>(std::clamp(socksPort, 0, 65535)), nat.ruleId, nat.groupId, connErr);
+            char ipStr[INET6_ADDRSTRLEN]{};
+            std::string destIpTxt = inet_ntop(nat.isIpv6 ? AF_INET6 : AF_INET, nat.origDstIp.data(), ipStr, sizeof(ipStr)) ? ipStr : "";
+            EmitRelayFailureEvent("TCP", nat.processName, connectDomain, destIpTxt, static_cast<int>(nat.origDstPort), socksPort, connErr);
+        }
         UntrackRelaySocket(clientSock);
         closesocket(clientSock);
         markNatClosing();
@@ -3844,6 +4292,7 @@ void ProcessProxyEngine::HandleTcpRelayHandshake(const TcpHandshakeTask& task) {
     RegisterAttribution(false, relayLocalPort, nat.processName, nat.processPath);
 
     std::string hsErr;
+    bool isTargetRejected = false;
     bool ok = PerformSocks5Handshake(proxySock, socksUser, socksPass, stopRequested_, hsErr);
     if (ok) {
         std::vector<uint8_t> req;
@@ -3885,7 +4334,9 @@ void ProcessProxyEngine::HandleTcpRelayHandshake(const TcpHandshakeTask& task) {
                 ok = false;
                 hsErr = "SOCKS5 CONNECT reply timeout/invalid";
             } else if (repHdr[1] != 0x00) {
+                // 网关本身正常返回 RFC 1928 拒绝码（如 Clash REJECT 规则或远端目标拒绝），不计入网关熔断
                 ok = false;
+                isTargetRejected = true;
                 hsErr = "SOCKS5 CONNECT rejected (rep=" + std::to_string(repHdr[1]) + ")";
             } else {
                 size_t skipLen = 0;
@@ -3909,11 +4360,17 @@ void ProcessProxyEngine::HandleTcpRelayHandshake(const TcpHandshakeTask& task) {
     }
 
     if (!ok) {
-        const std::string failReason = hsErr.empty() ? "SOCKS5 CONNECT failed" : hsErr;
-        OnUpstreamFailure(static_cast<uint16_t>(std::clamp(socksPort, 0, 65535)), nat.ruleId, nat.groupId, failReason);
-        char ipStr[INET6_ADDRSTRLEN]{};
-        std::string destIpTxt = inet_ntop(nat.isIpv6 ? AF_INET6 : AF_INET, nat.origDstIp.data(), ipStr, sizeof(ipStr)) ? ipStr : "";
-        EmitRelayFailureEvent("TCP", nat.processName, connectDomain, destIpTxt, static_cast<int>(nat.origDstPort), socksPort, failReason);
+        if (!stopRequested_.load(std::memory_order_relaxed)) {
+            const std::string failReason = hsErr.empty() ? "SOCKS5 CONNECT failed" : hsErr;
+            if (isTargetRejected) {
+                RecordRuleFail(nat.ruleId, nat.groupId, failReason);
+            } else {
+                OnUpstreamFailure(static_cast<uint16_t>(std::clamp(socksPort, 0, 65535)), nat.ruleId, nat.groupId, failReason);
+            }
+            char ipStr[INET6_ADDRSTRLEN]{};
+            std::string destIpTxt = inet_ntop(nat.isIpv6 ? AF_INET6 : AF_INET, nat.origDstIp.data(), ipStr, sizeof(ipStr)) ? ipStr : "";
+            EmitRelayFailureEvent("TCP", nat.processName, connectDomain, destIpTxt, static_cast<int>(nat.origDstPort), socksPort, failReason);
+        }
         UnregisterAttribution(false, relayLocalPort);
         UntrackRelaySocket(proxySock);
         UntrackRelaySocket(clientSock);
@@ -3942,6 +4399,7 @@ void ProcessProxyEngine::HandleTcpRelayHandshake(const TcpHandshakeTask& task) {
     conn->clientSock = clientSock;
     conn->proxySock = proxySock;
     conn->natKey = natKey;
+    conn->flowId = nat.flowId;
     conn->relayLocalPort = relayLocalPort;
     conn->ruleId = nat.ruleId;
     conn->groupId = nat.groupId;
@@ -3981,7 +4439,7 @@ void ProcessProxyEngine::FinalizeTcpPumpConn(TcpPumpConn& conn) {
     }
     std::unique_lock<std::shared_mutex> lock(tcpNatMutex_);
     auto it = tcpNatMap_.find(conn.natKey);
-    if (it != tcpNatMap_.end()) {
+    if (it != tcpNatMap_.end() && it->second.flowId == conn.flowId) {
         it->second.closing = true;
         it->second.lastActivity = std::chrono::steady_clock::now();
     }
@@ -4058,6 +4516,7 @@ void ProcessProxyEngine::TcpPumpShardLoop(size_t shardIdx) {
         if (!pollFds.empty()) {
             int pr = WSAPoll(pollFds.data(), static_cast<ULONG>(pollFds.size()), 25);
             if (pr > 0) {
+                bool anyProgress = false;
                 auto actNow = std::chrono::steady_clock::now();
                 for (size_t k = 0; k < pollFds.size(); ++k) {
                     SHORT rev = pollFds[k].revents;
@@ -4067,80 +4526,95 @@ void ProcessProxyEngine::TcpPumpShardLoop(size_t shardIdx) {
                     if (dead[idx]) continue;
                     auto& c = *conns[idx];
 
-                    if (rev & (POLLERR | POLLNVAL)) {
+                    if (rev & POLLNVAL) {
                         dead[idx] = true;
+                        anyProgress = true;
                         continue;
                     }
 
+                    bool sockHasErr = (rev & POLLERR) != 0;
+
                     if (!isProxy) {
-                        if (!c.clientEof && c.c2pLen < c.c2pBuf.size() && (rev & (POLLRDNORM | POLLHUP))) {
+                        if (!c.clientEof && c.c2pLen < c.c2pBuf.size() && (rev & (POLLRDNORM | POLLHUP | POLLERR))) {
                             int r = recv(c.clientSock, reinterpret_cast<char*>(c.c2pBuf.data() + c.c2pLen),
                                 static_cast<int>(c.c2pBuf.size() - c.c2pLen), 0);
                             if (r > 0) {
                                 c.c2pLen += static_cast<size_t>(r);
                                 c.lastActivity = actNow;
+                                anyProgress = true;
                             } else if (r == 0) {
                                 c.clientEof = true;
                                 c.lastActivity = actNow;
+                                anyProgress = true;
                             } else if (WSAGetLastError() != WSAEWOULDBLOCK) {
-                                dead[idx] = true;
-                                continue;
+                                c.clientEof = true;
+                                sockHasErr = true;
+                                anyProgress = true;
                             }
                         }
-                        if (c.p2cOff < c.p2cLen && (rev & POLLWRNORM)) {
+                        if (c.p2cOff < c.p2cLen && (rev & (POLLWRNORM | POLLHUP | POLLERR))) {
                             int w = send(c.clientSock, reinterpret_cast<const char*>(c.p2cBuf.data() + c.p2cOff),
                                 static_cast<int>(c.p2cLen - c.p2cOff), 0);
                             if (w > 0) {
                                 c.p2cOff += static_cast<size_t>(w);
                                 c.lastActivity = actNow;
+                                anyProgress = true;
                                 redirectedDownBytes_.fetch_add(w, std::memory_order_relaxed);
                                 if (c.p2cOff == c.p2cLen) { c.p2cOff = 0; c.p2cLen = 0; }
                             } else if (w < 0 && WSAGetLastError() != WSAEWOULDBLOCK) {
                                 dead[idx] = true;
+                                anyProgress = true;
                                 continue;
                             }
                         }
                     } else {
-                        if (!c.proxyEof && c.p2cLen < c.p2cBuf.size() && (rev & (POLLRDNORM | POLLHUP))) {
+                        if (!c.proxyEof && c.p2cLen < c.p2cBuf.size() && (rev & (POLLRDNORM | POLLHUP | POLLERR))) {
                             int r = recv(c.proxySock, reinterpret_cast<char*>(c.p2cBuf.data() + c.p2cLen),
                                 static_cast<int>(c.p2cBuf.size() - c.p2cLen), 0);
                             if (r > 0) {
                                 c.p2cLen += static_cast<size_t>(r);
                                 c.lastActivity = actNow;
+                                anyProgress = true;
                             } else if (r == 0) {
                                 c.proxyEof = true;
                                 c.lastActivity = actNow;
+                                anyProgress = true;
                             } else if (WSAGetLastError() != WSAEWOULDBLOCK) {
-                                dead[idx] = true;
-                                continue;
+                                c.proxyEof = true;
+                                sockHasErr = true;
+                                anyProgress = true;
                             }
                         }
-                        if (c.c2pOff < c.c2pLen && (rev & POLLWRNORM)) {
+                        if (c.c2pOff < c.c2pLen && (rev & (POLLWRNORM | POLLHUP | POLLERR))) {
                             int w = send(c.proxySock, reinterpret_cast<const char*>(c.c2pBuf.data() + c.c2pOff),
                                 static_cast<int>(c.c2pLen - c.c2pOff), 0);
                             if (w > 0) {
                                 c.c2pOff += static_cast<size_t>(w);
                                 c.lastActivity = actNow;
+                                anyProgress = true;
                                 redirectedUpBytes_.fetch_add(w, std::memory_order_relaxed);
                                 if (c.c2pOff == c.c2pLen) { c.c2pOff = 0; c.c2pLen = 0; }
                             } else if (w < 0 && WSAGetLastError() != WSAEWOULDBLOCK) {
                                 dead[idx] = true;
+                                anyProgress = true;
                                 continue;
                             }
                         }
                     }
 
-                    // 读入数据后立即尝试同轮冲刷，降低一轮 WSAPoll 延迟
+                    // 读入数据后立即尝试同轮冲刷，降低一轮 WSAPoll 延迟并在 POLLERR 关闭前尽量交付尾部数据
                     if (!dead[idx] && c.c2pOff < c.c2pLen) {
                         int w = send(c.proxySock, reinterpret_cast<const char*>(c.c2pBuf.data() + c.c2pOff),
                             static_cast<int>(c.c2pLen - c.c2pOff), 0);
                         if (w > 0) {
                             c.c2pOff += static_cast<size_t>(w);
                             c.lastActivity = actNow;
+                            anyProgress = true;
                             redirectedUpBytes_.fetch_add(w, std::memory_order_relaxed);
                             if (c.c2pOff == c.c2pLen) { c.c2pOff = 0; c.c2pLen = 0; }
                         } else if (w < 0 && WSAGetLastError() != WSAEWOULDBLOCK) {
                             dead[idx] = true;
+                            anyProgress = true;
                         }
                     }
                     if (!dead[idx] && c.p2cOff < c.p2cLen) {
@@ -4149,12 +4623,25 @@ void ProcessProxyEngine::TcpPumpShardLoop(size_t shardIdx) {
                         if (w > 0) {
                             c.p2cOff += static_cast<size_t>(w);
                             c.lastActivity = actNow;
+                            anyProgress = true;
                             redirectedDownBytes_.fetch_add(w, std::memory_order_relaxed);
                             if (c.p2cOff == c.p2cLen) { c.p2cOff = 0; c.p2cLen = 0; }
                         } else if (w < 0 && WSAGetLastError() != WSAEWOULDBLOCK) {
                             dead[idx] = true;
+                            anyProgress = true;
                         }
                     }
+
+                    if (sockHasErr && !dead[idx]) {
+                        // 出错侧已尽力读/冲刷完毕，若对应方向仍有无法发出的残留则结束连接
+                        if ((!isProxy && c.c2pOff == c.c2pLen) || (isProxy && c.p2cOff == c.p2cLen)) {
+                            dead[idx] = true;
+                            anyProgress = true;
+                        }
+                    }
+                }
+                if (!anyProgress) {
+                    Sleep(1);
                 }
             } else if (pr < 0 && !stopRequested_.load(std::memory_order_relaxed)) {
                 // 某套接字异常无效时逐个排查关闭
@@ -4166,6 +4653,7 @@ void ProcessProxyEngine::TcpPumpShardLoop(size_t shardIdx) {
                         dead[i] = true;
                     }
                 }
+                Sleep(10);
             }
         }
 
@@ -4296,51 +4784,109 @@ void ProcessProxyEngine::UdpSetupWorkerLoop() {
                     uint8_t ipPort[6]{};
                     ok = RecvExactBlocking(ctrlSock, ipPort, 6, 4000, stopRequested_);
                     if (ok) {
-                        auto* sin = reinterpret_cast<sockaddr_in*>(&relayAddr);
-                        sin->sin_family = AF_INET;
-                        if (IsZeroIp(ipPort, false)) {
-                            if (ctrlPeer.ss_family == AF_INET) {
-                                sin->sin_addr = reinterpret_cast<const sockaddr_in*>(&ctrlPeer)->sin_addr;
-                            } else if (inet_pton(AF_INET, socksHost.c_str(), &sin->sin_addr) != 1) {
-                                inet_pton(AF_INET, "127.0.0.1", &sin->sin_addr);
-                            }
+                        uint16_t bndPort = static_cast<uint16_t>((static_cast<uint16_t>(ipPort[4]) << 8) | ipPort[5]);
+                        if (bndPort == 0) {
+                            ok = false;
+                            err = "SOCKS5 UDP ASSOCIATE returned zero BND.PORT";
                         } else {
-                            std::memcpy(&sin->sin_addr, ipPort, 4);
+                            auto* sin = reinterpret_cast<sockaddr_in*>(&relayAddr);
+                            sin->sin_family = AF_INET;
+                            if (IsZeroIp(ipPort, false)) {
+                                if (ctrlPeer.ss_family == AF_INET) {
+                                    sin->sin_addr = reinterpret_cast<const sockaddr_in*>(&ctrlPeer)->sin_addr;
+                                } else if (inet_pton(AF_INET, socksHost.c_str(), &sin->sin_addr) != 1) {
+                                    if (IsLoopbackHostString(socksHost)) {
+                                        inet_pton(AF_INET, "127.0.0.1", &sin->sin_addr);
+                                    } else {
+                                        addrinfo hints{};
+                                        hints.ai_family = AF_INET;
+                                        hints.ai_socktype = SOCK_DGRAM;
+                                        addrinfo* res = nullptr;
+                                        if (getaddrinfo(socksHost.c_str(), nullptr, &hints, &res) == 0 && res) {
+                                            sin->sin_addr = reinterpret_cast<const sockaddr_in*>(res->ai_addr)->sin_addr;
+                                            freeaddrinfo(res);
+                                        } else {
+                                            ok = false;
+                                            err = "Cannot resolve IPv4 relay address for zero BND.ADDR";
+                                        }
+                                    }
+                                }
+                            } else {
+                                std::memcpy(&sin->sin_addr, ipPort, 4);
+                            }
+                            sin->sin_port = htons(bndPort);
+                            relayAddrLen = sizeof(sockaddr_in);
                         }
-                        sin->sin_port = htons(static_cast<uint16_t>((static_cast<uint16_t>(ipPort[4]) << 8) | ipPort[5]));
-                        relayAddrLen = sizeof(sockaddr_in);
                     }
                 } else if (rep[3] == 0x04) {
                     uint8_t ipPort[18]{};
                     ok = RecvExactBlocking(ctrlSock, ipPort, 18, 4000, stopRequested_);
                     if (ok) {
-                        auto* sin6 = reinterpret_cast<sockaddr_in6*>(&relayAddr);
-                        sin6->sin6_family = AF_INET6;
-                        if (IsZeroIp(ipPort, true)) {
-                            if (ctrlPeer.ss_family == AF_INET6) {
-                                sin6->sin6_addr = reinterpret_cast<const sockaddr_in6*>(&ctrlPeer)->sin6_addr;
-                            } else if (inet_pton(AF_INET6, socksHost.c_str(), &sin6->sin6_addr) != 1) {
-                                if (IsLoopbackHostString(socksHost)) {
-                                    sin6->sin6_addr = in6addr_loopback;
-                                } else {
-                                    addrinfo hints{};
-                                    hints.ai_family = AF_INET6;
-                                    hints.ai_socktype = SOCK_DGRAM;
-                                    addrinfo* res = nullptr;
-                                    if (getaddrinfo(socksHost.c_str(), nullptr, &hints, &res) == 0 && res) {
-                                        sin6->sin6_addr = reinterpret_cast<const sockaddr_in6*>(res->ai_addr)->sin6_addr;
-                                        freeaddrinfo(res);
+                        uint16_t bndPort = static_cast<uint16_t>((static_cast<uint16_t>(ipPort[16]) << 8) | ipPort[17]);
+                        if (bndPort == 0) {
+                            ok = false;
+                            err = "SOCKS5 UDP ASSOCIATE returned zero BND.PORT";
+                        } else {
+                            auto* sin6 = reinterpret_cast<sockaddr_in6*>(&relayAddr);
+                            sin6->sin6_family = AF_INET6;
+                            if (IsZeroIp(ipPort, true)) {
+                                if (ctrlPeer.ss_family == AF_INET6) {
+                                    sin6->sin6_addr = reinterpret_cast<const sockaddr_in6*>(&ctrlPeer)->sin6_addr;
+                                } else if (inet_pton(AF_INET6, socksHost.c_str(), &sin6->sin6_addr) != 1) {
+                                    if (IsLoopbackHostString(socksHost)) {
+                                        sin6->sin6_addr = in6addr_loopback;
                                     } else {
-                                        ok = false;
-                                        err = "Cannot resolve IPv6 relay address for zero BND.ADDR";
+                                        addrinfo hints{};
+                                        hints.ai_family = AF_INET6;
+                                        hints.ai_socktype = SOCK_DGRAM;
+                                        addrinfo* res = nullptr;
+                                        if (getaddrinfo(socksHost.c_str(), nullptr, &hints, &res) == 0 && res) {
+                                            sin6->sin6_addr = reinterpret_cast<const sockaddr_in6*>(res->ai_addr)->sin6_addr;
+                                            freeaddrinfo(res);
+                                        } else {
+                                            ok = false;
+                                            err = "Cannot resolve IPv6 relay address for zero BND.ADDR";
+                                        }
                                     }
                                 }
+                            } else {
+                                std::memcpy(&sin6->sin6_addr, ipPort, 16);
                             }
-                        } else {
-                            std::memcpy(&sin6->sin6_addr, ipPort, 16);
+                            sin6->sin6_port = htons(bndPort);
+                            relayAddrLen = sizeof(sockaddr_in6);
                         }
-                        sin6->sin6_port = htons(static_cast<uint16_t>((static_cast<uint16_t>(ipPort[16]) << 8) | ipPort[17]));
-                        relayAddrLen = sizeof(sockaddr_in6);
+                    }
+                } else if (rep[3] == 0x03) {
+                    uint8_t dlen = 0;
+                    ok = RecvExactBlocking(ctrlSock, &dlen, 1, 4000, stopRequested_);
+                    if (ok && dlen > 0) {
+                        std::vector<uint8_t> domPort(static_cast<size_t>(dlen) + 2);
+                        ok = RecvExactBlocking(ctrlSock, domPort.data(), domPort.size(), 4000, stopRequested_);
+                        if (ok) {
+                            uint16_t bndPort = static_cast<uint16_t>((static_cast<uint16_t>(domPort[dlen]) << 8) | domPort[dlen + 1]);
+                            std::string dom(reinterpret_cast<const char*>(domPort.data()), dlen);
+                            if (bndPort == 0 || dom.empty()) {
+                                ok = false;
+                                err = "SOCKS5 UDP ASSOCIATE invalid domain/port";
+                            } else {
+                                addrinfo hints{};
+                                hints.ai_family = AF_UNSPEC;
+                                hints.ai_socktype = SOCK_DGRAM;
+                                addrinfo* res = nullptr;
+                                std::string pStr = std::to_string(bndPort);
+                                if (getaddrinfo(dom.c_str(), pStr.c_str(), &hints, &res) == 0 && res) {
+                                    std::memcpy(&relayAddr, res->ai_addr, std::min<size_t>(sizeof(relayAddr), res->ai_addrlen));
+                                    relayAddrLen = static_cast<int>(res->ai_addrlen);
+                                    freeaddrinfo(res);
+                                } else {
+                                    ok = false;
+                                    err = "Cannot resolve SOCKS5 UDP BND.DOMAIN";
+                                }
+                            }
+                        }
+                    } else if (ok) {
+                        ok = false;
+                        err = "SOCKS5 UDP ASSOCIATE empty BND.DOMAIN";
                     }
                 } else {
                     ok = false;
@@ -4401,7 +4947,6 @@ void ProcessProxyEngine::UdpSetupWorkerLoop() {
             }
             if (udpSock != INVALID_SOCKET) closesocket(udpSock);
             const std::string udpErr = err.empty() ? "SOCKS5 UDP ASSOCIATE failed" : err;
-            OnUpstreamFailure(static_cast<uint16_t>(std::clamp(socksPort, 0, 65535)), sess->ruleId, sess->groupId, udpErr);
             std::string udpDestIp, udpHost;
             int udpDestPort = 0;
             {
@@ -4418,9 +4963,16 @@ void ProcessProxyEngine::UdpSetupWorkerLoop() {
                 sess->failed = true;
                 sess->pendingQueue.clear();
             }
-            EmitRelayFailureEvent("UDP", sess->processName, udpHost, udpDestIp, udpDestPort, socksPort, udpErr);
+            if (!stopRequested_.load(std::memory_order_relaxed)) {
+                OnUpstreamFailure(static_cast<uint16_t>(std::clamp(socksPort, 0, 65535)), sess->ruleId, sess->groupId, udpErr);
+                EmitRelayFailureEvent("UDP", sess->processName, udpHost, udpDestIp, udpDestPort, socksPort, udpErr);
+            }
             continue;
         }
+
+        u_long nbUdp = 1;
+        ioctlsocket(udpSock, FIONBIO, &nbUdp);
+        ioctlsocket(ctrlSock, FIONBIO, &nbUdp);
 
         OnUpstreamSuccess();
 
@@ -4437,6 +4989,8 @@ void ProcessProxyEngine::UdpSetupWorkerLoop() {
                 sess->clashRelayAddrLen = relayAddrLen;
                 sess->ready = true;
                 sess->activeCounted = true;
+                RegisterAttribution(true, localUdpPort, sess->processName, sess->processPath);
+                RecordRuleActiveDelta(sess->ruleId, sess->groupId, +1);
             }
         }
         if (abortedClosed) {
@@ -4446,9 +5000,6 @@ void ProcessProxyEngine::UdpSetupWorkerLoop() {
             closesocket(udpSock);
             continue;
         }
-
-        RegisterAttribution(true, localUdpPort, sess->processName, sess->processPath);
-        RecordRuleActiveDelta(sess->ruleId, sess->groupId, +1);
 
         {
             std::lock_guard<std::mutex> ioLock(sess->ioMutex);
@@ -4460,11 +5011,22 @@ void ProcessProxyEngine::UdpSetupWorkerLoop() {
                     uint16_t tPort = p.origDstPort;
                     if (p.origDstPort == 53 && IsPrivateOrLanIpBytes(p.origDstIp, sess->isIpv6)) {
                         if (ResolveDnsRewriteTarget(sess->isIpv6, tV6, tIp, tPort)) {
-                            sess->hasDnsRewrite = true;
-                            sess->dnsRewriteIpv6 = tV6;
-                            sess->dnsOrigIp = p.origDstIp;
-                            sess->dnsRewrittenIp = tIp;
-                            sess->dnsRewrittenPort = tPort;
+                            bool updated = false;
+                            for (auto& rec : sess->dnsRewrites) {
+                                if (rec.rewrittenIpv6 == tV6 &&
+                                    rec.rewrittenPort == tPort &&
+                                    IsSameIp(rec.rewrittenIp, tIp, tV6)) {
+                                    rec.origIp = p.origDstIp;
+                                    updated = true;
+                                    break;
+                                }
+                            }
+                            if (!updated) {
+                                if (sess->dnsRewrites.size() >= 16) {
+                                    sess->dnsRewrites.erase(sess->dnsRewrites.begin());
+                                }
+                                sess->dnsRewrites.push_back({ tV6, tIp, tPort, p.origDstIp });
+                            }
                         }
                     }
                     SendUdpViaSocks5(sess, tV6, tIp, tPort, p.payload.data(), p.payload.size());
@@ -4479,11 +5041,19 @@ void ProcessProxyEngine::UdpIoLoop() {
     std::vector<uint8_t> recvBuf(65536);
 
     while (!stopRequested_.load(std::memory_order_relaxed)) {
+        // UdpIoLoop 作为活跃 UDP 套接字的唯一 closesocket 所有者，在 WSAPoll 间隙统一回收退役会话
+        std::vector<std::shared_ptr<UdpSession>> retired;
         std::vector<std::shared_ptr<UdpSession>> snapshot;
         {
             std::lock_guard<std::mutex> lock(udpMutex_);
+            if (!udpRetiredSessions_.empty()) {
+                retired.swap(udpRetiredSessions_);
+            }
             snapshot.reserve(udpSessions_.size());
             for (const auto& [_, sp] : udpSessions_) snapshot.push_back(sp);
+        }
+        for (auto& sp : retired) {
+            CloseUdpSessionSockets(sp);
         }
 
         std::vector<WSAPOLLFD> pollFds;
@@ -4493,7 +5063,7 @@ void ProcessProxyEngine::UdpIoLoop() {
 
         for (const auto& sp : snapshot) {
             std::lock_guard<std::mutex> ioLock(sp->ioMutex);
-            if (!sp->ready || sp->failed || sp->udpSock == INVALID_SOCKET) continue;
+            if (sp->closed || !sp->ready || sp->failed || sp->udpSock == INVALID_SOCKET) continue;
             WSAPOLLFD uf{};
             uf.fd = sp->udpSock;
             uf.events = POLLRDNORM;
@@ -4516,27 +5086,63 @@ void ProcessProxyEngine::UdpIoLoop() {
 
         int pr = WSAPoll(pollFds.data(), static_cast<ULONG>(pollFds.size()), 80);
         if (stopRequested_.load(std::memory_order_relaxed)) break;
-        if (pr <= 0) continue;
+        if (pr < 0) {
+            Sleep(10);
+            continue;
+        }
+        if (pr == 0) continue;
 
         std::vector<LocalEndpointKey> brokenKeys;
         for (size_t i = 0; i < pollFds.size(); ++i) {
-            if (pollFds[i].revents == 0) continue;
+            SHORT rev = pollFds[i].revents;
+            if (rev == 0) continue;
             auto& sp = pollMeta[i].first;
             bool isCtrl = pollMeta[i].second;
 
             if (isCtrl) {
+                if (rev & (POLLHUP | POLLERR | POLLNVAL)) {
+                    brokenKeys.push_back(sp->key);
+                    continue;
+                }
                 char tmp[16];
                 int r = recv(pollFds[i].fd, tmp, sizeof(tmp), 0);
-                if (r <= 0 || (pollFds[i].revents & (POLLHUP | POLLERR))) {
+                if (r == 0 || (r < 0 && WSAGetLastError() != WSAEWOULDBLOCK)) {
                     brokenKeys.push_back(sp->key);
                 }
-            } else if (pollFds[i].revents & POLLRDNORM) {
-                sockaddr_storage from{};
-                int fromLen = sizeof(from);
-                int r = recvfrom(pollFds[i].fd, reinterpret_cast<char*>(recvBuf.data()), static_cast<int>(recvBuf.size()), 0,
-                    reinterpret_cast<sockaddr*>(&from), &fromLen);
-                if (r > 4) {
-                    InjectInboundUdpReply(sp, recvBuf.data(), static_cast<size_t>(r));
+            } else {
+                if ((rev & (POLLERR | POLLNVAL | POLLHUP)) && !(rev & POLLRDNORM)) {
+                    brokenKeys.push_back(sp->key);
+                    continue;
+                }
+                if (rev & POLLRDNORM) {
+                    sockaddr_storage expectedRelay{};
+                    bool sessionAlive = false;
+                    {
+                        std::lock_guard<std::mutex> ioLock(sp->ioMutex);
+                        sessionAlive = (!sp->closed && sp->ready && sp->udpSock == pollFds[i].fd);
+                        expectedRelay = sp->clashRelayAddr;
+                    }
+                    if (!sessionAlive) continue;
+
+                    for (int burst = 0; burst < 16; ++burst) {
+                        sockaddr_storage from{};
+                        int fromLen = sizeof(from);
+                        int r = recvfrom(pollFds[i].fd, reinterpret_cast<char*>(recvBuf.data()), static_cast<int>(recvBuf.size()), 0,
+                            reinterpret_cast<sockaddr*>(&from), &fromLen);
+                        if (r > 4) {
+                            // 严格校验 UDP 回包来源与 SOCKS5 UDP ASSOCIATE 协商的 BND 地址端口一致，阻断本机端口伪造注入
+                            if (IsSameSockaddrEndpoint(from, expectedRelay)) {
+                                InjectInboundUdpReply(sp, recvBuf.data(), static_cast<size_t>(r));
+                            }
+                            continue;
+                        }
+                        if (r < 0) {
+                            int werr = WSAGetLastError();
+                            if (werr == WSAEWOULDBLOCK || werr == WSAEMSGSIZE || werr == WSAECONNRESET) break;
+                            brokenKeys.push_back(sp->key);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -4591,6 +5197,12 @@ void ProcessProxyEngine::InjectInboundUdpReply(const std::shared_ptr<UdpSession>
         std::memcpy(remoteSrcIp.data(), socksPacket + 4, 16);
         remoteSrcPort = static_cast<uint16_t>((static_cast<uint16_t>(socksPacket[20]) << 8) | socksPacket[21]);
         hdrLen = 22;
+        if (!sess->isIpv6 && IsIpv4MappedV6Bytes(remoteSrcIp)) {
+            replyIsIpv6 = false;
+            std::array<uint8_t, 16> v4{};
+            std::memcpy(v4.data(), remoteSrcIp.data() + 12, 4);
+            remoteSrcIp = v4;
+        }
     } else if (atyp == 0x03) {
         if (len < 7) return;
         size_t dlen = socksPacket[4];
@@ -4629,14 +5241,16 @@ void ProcessProxyEngine::InjectInboundUdpReply(const std::shared_ptr<UdpSession>
             auto dit = atypDomain.empty() ? sess->domainToOrigIp.end() : sess->domainToOrigIp.find(atypDomain);
             remoteSrcIp = (dit != sess->domainToOrigIp.end()) ? dit->second : sess->lastDstIp;
         }
-        // 还原被重写至上游 DNS 的局域网 DNS 源地址与端口 53
-        if (sess->hasDnsRewrite &&
-            replyIsIpv6 == sess->dnsRewriteIpv6 &&
-            remoteSrcPort == sess->dnsRewrittenPort &&
-            IsSameIp(remoteSrcIp, sess->dnsRewrittenIp, replyIsIpv6)) {
-            remoteSrcIp = sess->dnsOrigIp;
-            remoteSrcPort = 53;
-            replyIsIpv6 = sess->isIpv6;
+        // 还原被重写至上游 DNS 的局域网 DNS 源地址与端口 53（支持多目标表）
+        for (const auto& rec : sess->dnsRewrites) {
+            if (replyIsIpv6 == rec.rewrittenIpv6 &&
+                remoteSrcPort == rec.rewrittenPort &&
+                IsSameIp(remoteSrcIp, rec.rewrittenIp, replyIsIpv6)) {
+                remoteSrcIp = rec.origIp;
+                remoteSrcPort = 53;
+                replyIsIpv6 = sess->isIpv6;
+                break;
+            }
         }
     }
 
@@ -4719,7 +5333,7 @@ void ProcessProxyEngine::InjectInboundUdpReply(const std::shared_ptr<UdpSession>
         size_t offset = 0;
         bool allOk = true;
         int fragCount = 0;
-        while (offset < udpTotalLen && fragCount < 64) {
+        while (offset < udpTotalLen && fragCount < 128) {
             size_t chunk = std::min(maxFragData, udpTotalLen - offset);
             bool more = (offset + chunk) < udpTotalLen;
             ndisrd::IntermediateBuffer ibuf{};
@@ -4745,7 +5359,7 @@ void ProcessProxyEngine::InjectInboundUdpReply(const std::shared_ptr<UdpSession>
             offset += chunk;
             ++fragCount;
         }
-        if (allOk) {
+        if (allOk && offset >= udpTotalLen) {
             redirectedDownBytes_.fetch_add(static_cast<int64_t>(payloadLen), std::memory_order_relaxed);
         }
     } else {
@@ -4780,7 +5394,7 @@ void ProcessProxyEngine::InjectInboundUdpReply(const std::shared_ptr<UdpSession>
             size_t offset = 0;
             bool allOk = true;
             int fragCount = 0;
-            while (offset < udpTotalLen && fragCount < 64) {
+            while (offset < udpTotalLen && fragCount < 128) {
                 size_t chunk = std::min(maxFragData, udpTotalLen - offset);
                 bool more = (offset + chunk) < udpTotalLen;
                 ndisrd::IntermediateBuffer ibuf{};
@@ -4804,7 +5418,7 @@ void ProcessProxyEngine::InjectInboundUdpReply(const std::shared_ptr<UdpSession>
                 offset += chunk;
                 ++fragCount;
             }
-            if (allOk) {
+            if (allOk && offset >= udpTotalLen) {
                 redirectedDownBytes_.fetch_add(static_cast<int64_t>(payloadLen), std::memory_order_relaxed);
             }
         } else {
@@ -4835,6 +5449,36 @@ void ProcessProxyEngine::InjectInboundUdpReply(const std::shared_ptr<UdpSession>
                 ndis_.SendPacketToMstcp(adpHandle, &ibuf);
             }
         }
+    }
+}
+
+void ProcessProxyEngine::RequestCloseUdpSession(const std::shared_ptr<UdpSession>& sess) {
+    if (!sess) return;
+    uint16_t attrPort = 0;
+    bool wasCounted = false;
+    bool hasSockets = false;
+    {
+        std::lock_guard<std::mutex> ioLock(sess->ioMutex);
+        sess->closed = true;
+        sess->ready = false;
+        sess->pendingQueue.clear();
+        attrPort = sess->relayLocalUdpPort;
+        sess->relayLocalUdpPort = 0;
+        wasCounted = sess->activeCounted;
+        sess->activeCounted = false;
+        if (sess->ctrlSock != INVALID_SOCKET) {
+            shutdown(sess->ctrlSock, SD_BOTH);
+            hasSockets = true;
+        }
+        if (sess->udpSock != INVALID_SOCKET) {
+            hasSockets = true;
+        }
+    }
+    if (wasCounted) RecordRuleActiveDelta(sess->ruleId, sess->groupId, -1);
+    if (attrPort > 0) UnregisterAttribution(true, attrPort);
+    if (hasSockets) {
+        std::lock_guard<std::mutex> lock(udpMutex_);
+        udpRetiredSessions_.push_back(sess);
     }
 }
 
@@ -4939,7 +5583,7 @@ void ProcessProxyEngine::MaintenanceGcLoop() {
             }
             activeUdpSessions_.store(static_cast<int>(udpSessions_.size()), std::memory_order_relaxed);
         }
-        for (auto& sp : expiredUdp) CloseUdpSessionSockets(sp);
+        for (auto& sp : expiredUdp) RequestCloseUdpSession(sp);
 
         // 3. 回收已过 15s 关闭宽限期的归属表条目
         {
@@ -5092,11 +5736,12 @@ SOCKET ProcessProxyEngine::ConnectTcpWithTimeout(
     hints.ai_protocol = IPPROTO_TCP;
     hints.ai_family = AF_UNSPEC;
 
+    std::string cleanHost = StripIpv6Brackets(host);
     std::string portStr = std::to_string(port);
     addrinfo* res = nullptr;
-    int gai = getaddrinfo(host.c_str(), portStr.c_str(), &hints, &res);
+    int gai = getaddrinfo(cleanHost.c_str(), portStr.c_str(), &hints, &res);
     if (gai != 0 || !res) {
-        if (outErr) *outErr = "DNS/Address resolution failed for " + host + ":" + portStr;
+        if (outErr) *outErr = "DNS/Address resolution failed for " + cleanHost + ":" + portStr;
         return INVALID_SOCKET;
     }
 
@@ -5139,8 +5784,9 @@ SOCKET ProcessProxyEngine::ConnectTcpWithTimeout(
         if (connected) {
             nonBlocking = 0;
             ioctlsocket(cand, FIONBIO, &nonBlocking);
-            DWORD rcvTimeout = 5000;
-            setsockopt(cand, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeout), sizeof(rcvTimeout));
+            DWORD ioTimeout = 5000;
+            setsockopt(cand, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ioTimeout), sizeof(ioTimeout));
+            setsockopt(cand, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ioTimeout), sizeof(ioTimeout));
             s = cand;
             break;
         }
@@ -5166,20 +5812,18 @@ bool ProcessProxyEngine::SendAllBlocking(SOCKET s, const uint8_t* data, size_t l
 
 bool ProcessProxyEngine::RecvExactBlocking(SOCKET s, uint8_t* buf, size_t len, int timeoutMs, const std::atomic<bool>& stopFlag) {
     size_t got = 0;
-    int waited = 0;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeoutMs));
     while (got < len && !stopFlag.load(std::memory_order_relaxed)) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        int remMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
         WSAPOLLFD pfd{ s, POLLRDNORM, 0 };
-        int pr = WSAPoll(&pfd, 1, std::min(200, std::max(1, timeoutMs - waited)));
+        int pr = WSAPoll(&pfd, 1, std::min(200, std::max(1, remMs)));
         if (pr < 0) return false;
-        if (pr == 0) {
-            waited += 200;
-            if (waited >= timeoutMs) return false;
-            continue;
-        }
+        if (pr == 0) continue;
         int r = recv(s, reinterpret_cast<char*>(buf + got), static_cast<int>(len - got), 0);
         if (r <= 0) return false;
         got += static_cast<size_t>(r);
-        waited = 0;
     }
     return got == len;
 }
@@ -5190,7 +5834,7 @@ bool ProcessProxyEngine::PerformSocks5Handshake(
     const std::string& pass,
     const std::atomic<bool>& stopFlag,
     std::string& outErr) {
-    bool hasAuth = !user.empty();
+    bool hasAuth = (!user.empty() || !pass.empty()) && user.size() <= 255 && pass.size() <= 255;
     uint8_t greet[4] = { 0x05, static_cast<uint8_t>(hasAuth ? 2 : 1), 0x00, 0x02 };
     if (!SendAllBlocking(s, greet, hasAuth ? 4 : 3, stopFlag)) {
         outErr = "SOCKS5 greeting send failed";
@@ -5204,7 +5848,7 @@ bool ProcessProxyEngine::PerformSocks5Handshake(
     if (resp[1] == 0x00) {
         return true;
     }
-    if (resp[1] == 0x02 && hasAuth && user.size() <= 255 && pass.size() <= 255) {
+    if (resp[1] == 0x02 && hasAuth) {
         std::vector<uint8_t> auth;
         auth.reserve(3 + user.size() + pass.size());
         auth.push_back(0x01);
@@ -5217,7 +5861,7 @@ bool ProcessProxyEngine::PerformSocks5Handshake(
             return false;
         }
         uint8_t aResp[2]{};
-        if (!RecvExactBlocking(s, aResp, 2, 4000, stopFlag) || aResp[1] != 0x00) {
+        if (!RecvExactBlocking(s, aResp, 2, 4000, stopFlag) || aResp[0] != 0x01 || aResp[1] != 0x00) {
             outErr = "SOCKS5 authentication rejected";
             return false;
         }
@@ -5234,7 +5878,7 @@ ProcessProxyPortProbeResult ProcessProxyEngine::ProbeGatewayPort(
     const std::string& pass,
     int timeoutMs) {
     ProcessProxyPortProbeResult res;
-    std::string h = TrimAscii(host);
+    std::string h = StripIpv6Brackets(host);
     if (h.empty()) h = "127.0.0.1";
     res.host = h;
     res.port = port;

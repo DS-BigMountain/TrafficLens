@@ -46,6 +46,7 @@ private:
     HWND editSearch_ = nullptr;
     bool suppressSearchChange_ = false;
     bool suppressLvNotify_ = false;
+    bool hasSavedColWidths_ = false;
 
     // 区域缓存
     RECT rcHeroCard_{};

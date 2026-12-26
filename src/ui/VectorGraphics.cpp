@@ -1563,7 +1563,7 @@ void DrawModernButtonGdiPlus(
         SetTextColor(hdc, fg);
         int textPadX = MulDiv(8, static_cast<int>(dpi), 96);
         RECT txtRc{ textPadX, 0, std::max<LONG>(textPadX, w - textPadX), h };
-        DrawTextW(hdc, buf, len, &txtRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        DrawTextW(hdc, buf, len, &txtRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(hdc, oldFont);
     }
 
@@ -1576,6 +1576,14 @@ void DrawModernButtonGdiPlus(
 void InstallModernListHeader(HWND lv, HFONT headerFont, UINT dpi) {
     HWND hdr = ListView_GetHeader(lv);
     if (!hdr) return;
+    DWORD_PTR existing = 0;
+    if (GetWindowSubclass(hdr, ModernHeaderSubclassProc, 1, &existing) && existing) {
+        auto* ctx = reinterpret_cast<ModernHeaderContext*>(existing);
+        ctx->font = headerFont;
+        ctx->dpi = dpi;
+        InvalidateRect(hdr, nullptr, FALSE);
+        return;
+    }
     auto* ctx = new ModernHeaderContext{ headerFont, dpi };
     SetWindowSubclass(hdr, ModernHeaderSubclassProc, 1, reinterpret_cast<DWORD_PTR>(ctx));
 }

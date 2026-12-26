@@ -1,5 +1,6 @@
 #include "ConfigStore.h"
 #include "../common/Json.h"
+#include "../core/Logger.h"
 #include "../services/Localization.h"
 #include <windows.h>
 #include <shlobj.h>
@@ -118,9 +119,14 @@ bool ConfigStore::ParseConfigJson(const std::string& text, AppConfig& cfg, bool&
     if (auto* v = root.Find("ManualPort", true)) cfg.manualPort = std::clamp(static_cast<int>(v->AsInt64(9097)), 1, 65535);
     if (auto* v = root.Find("PreferredPipeName", true)) cfg.preferredPipeName = v->AsString("");
 
-    // 优先解密 DPAPI 保护的凭据，自动无缝迁移旧版明文 ManualSecret
+    // 优先解密 DPAPI 保护的凭据，自动无缝迁移旧版明文 ManualSecret；解密失败时保留原密文防止后续保存误擦除
     if (auto* v = root.Find("ManualSecretEnc", true); v && !v->AsString().empty()) {
-        cfg.manualSecret = UnprotectSecretDpapi(v->AsString());
+        std::string rawEnc = v->AsString();
+        cfg.manualSecret = UnprotectSecretDpapi(rawEnc);
+        if (cfg.manualSecret.empty()) {
+            cfg.manualSecretEncPreserved = std::move(rawEnc);
+            Logger::Warn("ConfigStore", "Failed to decrypt ManualSecretEnc with DPAPI; preserving encrypted blob.");
+        }
     } else if (auto* vPlain = root.Find("ManualSecret", true); vPlain && !vPlain->AsString().empty()) {
         cfg.manualSecret = vPlain->AsString();
         modified = true; // 触发写回以升级至 DPAPI 保护
@@ -218,7 +224,12 @@ bool ConfigStore::ParseConfigJson(const std::string& text, AppConfig& cfg, bool&
         if (auto* f = pp->Find("SocksPort", true)) ppc.socksPort = std::clamp(static_cast<int>(f->AsInt64(7897)), 1, 65535);
         if (auto* f = pp->Find("SocksUser", true)) ppc.socksUser = TrimAscii(f->AsString(""));
         if (auto* f = pp->Find("SocksPassEnc", true); f && !f->AsString().empty()) {
-            ppc.socksPass = UnprotectSecretDpapi(f->AsString());
+            std::string rawEnc = f->AsString();
+            ppc.socksPass = UnprotectSecretDpapi(rawEnc);
+            if (ppc.socksPass.empty()) {
+                ppc.socksPassEncPreserved = std::move(rawEnc);
+                Logger::Warn("ConfigStore", "Failed to decrypt SocksPassEnc with DPAPI; preserving encrypted blob.");
+            }
         } else if (auto* fPlain = pp->Find("SocksPass", true); fPlain && !fPlain->AsString().empty()) {
             ppc.socksPass = fPlain->AsString();
             modified = true;
@@ -323,10 +334,15 @@ std::string ConfigStore::SerializeConfigJson(const AppConfig& config, bool inclu
     root.Set("ManualHost", config.manualHost);
     root.Set("ManualPort", config.manualPort);
     root.Set("PreferredPipeName", config.preferredPipeName);
-    if (includeEncryptedSecret && !config.manualSecret.empty()) {
-        std::string enc = ProtectSecretDpapi(config.manualSecret);
-        if (!enc.empty()) root.Set("ManualSecretEnc", enc);
-        else root.Set("ManualSecret", config.manualSecret);
+    if (includeEncryptedSecret) {
+        if (!config.manualSecret.empty()) {
+            std::string enc = ProtectSecretDpapi(config.manualSecret);
+            if (!enc.empty()) root.Set("ManualSecretEnc", enc);
+            else if (!config.manualSecretEncPreserved.empty()) root.Set("ManualSecretEnc", config.manualSecretEncPreserved);
+            else Logger::Error("ConfigStore", "DPAPI encryption failed for ManualSecret; refusing plaintext write.");
+        } else if (!config.manualSecretEncPreserved.empty()) {
+            root.Set("ManualSecretEnc", config.manualSecretEncPreserved);
+        }
     }
     root.Set("UseWebSocketProxy", config.useWebSocketProxy);
     root.Set("PollIntervalSeconds", config.pollIntervalSeconds);
@@ -396,10 +412,15 @@ std::string ConfigStore::SerializeConfigJson(const AppConfig& config, bool inclu
         pp.Set("SocksHost", ppc.socksHost.empty() ? std::string("127.0.0.1") : ppc.socksHost);
         pp.Set("SocksPort", std::clamp(ppc.socksPort, 1, 65535));
         if (!ppc.socksUser.empty()) pp.Set("SocksUser", ppc.socksUser);
-        if (includeEncryptedSecret && !ppc.socksPass.empty()) {
-            std::string enc = ProtectSecretDpapi(ppc.socksPass);
-            if (!enc.empty()) pp.Set("SocksPassEnc", enc);
-            else pp.Set("SocksPass", ppc.socksPass);
+        if (includeEncryptedSecret) {
+            if (!ppc.socksPass.empty()) {
+                std::string enc = ProtectSecretDpapi(ppc.socksPass);
+                if (!enc.empty()) pp.Set("SocksPassEnc", enc);
+                else if (!ppc.socksPassEncPreserved.empty()) pp.Set("SocksPassEnc", ppc.socksPassEncPreserved);
+                else Logger::Error("ConfigStore", "DPAPI encryption failed for SocksPass; refusing plaintext write.");
+            } else if (!ppc.socksPassEncPreserved.empty()) {
+                pp.Set("SocksPassEnc", ppc.socksPassEncPreserved);
+            }
         }
         pp.Set("BypassLan", ppc.bypassLan);
         pp.Set("FailPolicy", static_cast<int>(ppc.failPolicy));
@@ -458,38 +479,67 @@ std::string ConfigStore::SerializeConfigJson(const AppConfig& config, bool inclu
 }
 
 AppConfig ConfigStore::Load() const {
+    std::lock_guard<std::mutex> lock(ioMutex_);
     std::error_code ec;
     if (fs::exists(configPath_, ec)) {
         std::ifstream ifs(configPath_, std::ios::binary);
-        if (ifs) {
-            std::ostringstream ss;
-            ss << ifs.rdbuf();
-            AppConfig cfg;
-            bool modified = false;
-            if (ParseConfigJson(ss.str(), cfg, modified)) {
-                if (modified) Save(cfg);
-                return cfg;
-            }
+        if (!ifs) {
+            Logger::Warn("ConfigStore", "Existing config.json could not be opened; using defaults without overwriting file.");
+            return AppConfig::CreateDefaults(Localization::DetectSystemDefaultLanguage());
         }
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        ifs.close();
+        AppConfig cfg;
+        bool modified = false;
+        if (ParseConfigJson(ss.str(), cfg, modified)) {
+            if (modified) SaveLocked(cfg);
+            return cfg;
+        }
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t suf[48];
+        std::swprintf(suf, 48, L".corrupt.%04u%02u%02u_%02u%02u%02u",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        fs::rename(configPath_, configPath_ + suf, ec);
+        Logger::Warn("ConfigStore", "Corrupt config.json backed up before regenerating defaults.");
     }
 
     AppConfig defaults = AppConfig::CreateDefaults(Localization::DetectSystemDefaultLanguage());
-    Save(defaults);
+    SaveLocked(defaults);
     return defaults;
 }
 
 void ConfigStore::Save(const AppConfig& config) const {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    SaveLocked(config);
+}
+
+void ConfigStore::SaveLocked(const AppConfig& config) const {
     std::error_code ec;
     fs::create_directories(dataDir_, ec);
     std::string payload = SerializeConfigJson(config, true);
 
-    std::wstring tmpPath = configPath_ + L".tmp";
+    std::wstring tmpPath = configPath_ + L".tmp." + std::to_wstring(GetCurrentProcessId())
+        + L"." + std::to_wstring(GetCurrentThreadId());
+    bool writeOk = false;
     {
         std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
-        if (!ofs) return;
-        ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        if (ofs) {
+            ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            ofs.flush();
+            writeOk = ofs.good();
+        }
     }
-    MoveFileExW(tmpPath.c_str(), configPath_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!writeOk) {
+        fs::remove(tmpPath, ec);
+        Logger::Error("ConfigStore", "Failed writing temporary config file; preserving existing config.json.");
+        return;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), configPath_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        fs::remove(tmpPath, ec);
+        Logger::Error("ConfigStore", "MoveFileExW failed while saving config.json.");
+    }
 }
 
 bool ConfigStore::ExportConfigToFile(const AppConfig& config, const std::wstring& filePath, bool includeSecret) const {

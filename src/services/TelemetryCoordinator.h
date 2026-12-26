@@ -199,7 +199,10 @@ public:
     bool IsProcessProxyActive() const;
 
     void FlushNow();
+    void ClearAllHistory();
+    bool RestoreDatabaseFrom(const std::wstring& srcPath);
     void EmergencyFlushOnShutdown();
+    void EmergencyStopOnCrash();
     void OnPowerEvent(bool resuming);
 
 private:
@@ -217,9 +220,13 @@ private:
     EtwNetworkProbe etwProbe_;
     ProcessProxyEngine processProxy_;
 
+    mutable std::mutex probeLifecycleMutex_;
+    mutable std::mutex flushMutex_;
     mutable std::mutex bufferMutex_;
     std::unordered_map<TrafficBucketKey, TrafficMetrics, TrafficBucketKeyHash> pending_;
+    std::unordered_map<TrafficBucketKey, TrafficMetrics, TrafficBucketKeyHash> inFlightPending_;
     std::deque<ConnectionEventRow> pendingEvents_;
+    std::vector<ConnectionEventRow> inFlightEvents_;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> recentDialErrors_;
 
     mutable std::mutex rawLogMutex_;
@@ -245,6 +252,7 @@ private:
     std::mutex synthSleepMutex_;
     std::condition_variable synthSleepCv_;
     std::atomic<bool> autoPruneRequested_{ false };
+    std::atomic<bool> powerResumeRequested_{ false };
     std::chrono::steady_clock::time_point lastAutoPrune_{};
 
     mutable std::mutex sysProxyCacheMutex_;

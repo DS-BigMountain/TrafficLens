@@ -58,12 +58,12 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Probe.Proxy.Connected", { "已连接 {0} · 活跃 {1}", "Connected {0} · {1} active" } },
         { "Probe.Proxy.Disconnected", { "连接中断，等待重试：{0}", "Disconnected, retrying: {0}" } },
         { "Probe.Proxy.Stopped", { "代理探针已停止", "Proxy probe stopped" } },
-        { "Probe.Proxy.NoPipe", { "未发现本地代理命名管道，请确认代理客户端已运行。", "No local proxy named pipe found. Verify your proxy client is running." } },
+        { "Probe.Proxy.NoPipe", { "未发现本地代理命名管道", "No local proxy named pipe found" } },
         { "Probe.Proxy.TestOkPipe", { "已连通命名管道 {0}（内核：{1}）", "Connected to named pipe {0} (Core: {1})" } },
         { "Probe.Proxy.TestOkTcp", { "已连通控制器 {0}（内核：{1}）", "Connected to controller {0} (Core: {1})" } },
         { "Probe.Proxy.TestFail", { "连接失败：{0}", "Connection failed: {0}" } },
 
-        { "Probe.Etw.NeedAdmin", { "需要管理员权限方可启用 Windows ETW 系统探针", "Administrator privileges are required for Windows ETW capture" } },
+        { "Probe.Etw.NeedAdmin", { "ETW 采集需要管理员权限", "ETW capture requires Administrator privileges" } },
         { "Probe.Etw.Starting", { "正在启动私有 ETW 网络追踪会话...", "Starting private ETW network session..." } },
         { "Probe.Etw.Running", { "ETW 私有会话运行中 · 活跃流 {0}", "ETW private session active · {0} flows" } },
         { "Probe.Etw.Reconnecting", { "ETW 会话已中断，正在自动恢复...", "ETW session interrupted, auto-recovering..." } },
@@ -79,8 +79,8 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Overview.TrendTitle", { "流量时序趋势", "Traffic Timeline" } },
         { "Overview.TrendHourly", { "按小时统计", "Hourly" } },
         { "Overview.TrendDaily", { "按日统计", "Daily" } },
-        { "Overview.TrendHint", { "点击柱体筛选该时段", "Click any bar to filter interval" } },
-        { "Overview.TrendEmpty", { "所选周期内暂无历史流量记录", "No recorded traffic in selected period" } },
+        { "Overview.TrendHint", { "", "" } },
+        { "Overview.TrendEmpty", { "暂无流量记录", "No traffic records" } },
         { "Overview.TopProcesses", { "应用流量排行", "Top Applications" } },
         { "Overview.RouteDist", { "去向与策略分布", "Route & Host Breakdown" } },
         { "Overview.TabOutbound", { "出站策略", "Outbounds" } },
@@ -88,7 +88,7 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Overview.LiveBandwidth", { "实时带宽", "Live Throughput" } },
         { "Overview.LiveConnections", { "实时活跃连接", "Live Active Flows" } },
         { "Overview.ViewLive", { "全部连接 →", "All Flows →" } },
-        { "Overview.LiveEmpty", { "当前暂无活跃网络连接", "No active connections" } },
+        { "Overview.LiveEmpty", { "暂无活跃连接", "No active connections" } },
         { "Overview.LiveTop", { "实时速率排行", "Live Throughput" } },
         { "Overview.ViewAll", { "全部明细 →", "View All →" } },
         { "Overview.RankTitle", { "流量消耗排行", "Traffic Ranking" } },
@@ -132,26 +132,26 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Audit.Logs.Restore", { "显示历史", "History" } },
         { "Audit.Logs.CopyLine", { "复制日志", "Copy Log" } },
         { "Audit.Logs.CopySelected", { "复制选中", "Copy Selection" } },
-        { "Audit.Logs.Empty", { "当前筛选条件下暂无流量日志记录。", "No traffic logs match the current filter." } },
+        { "Audit.Logs.Empty", { "暂无日志", "No logs" } },
         { "Audit.Logs.CountSummary", { "共 {0} 条日志", "{0} log entries" } },
         { "Audit.Logs.StreamLive", { "实时日志流已连接", "Live log stream active" } },
         { "Audit.Logs.StreamPaused", { "实时日志已暂停", "Live log paused" } },
         { "Audit.Logs.StreamHistory", { "历史记录模式", "History mode" } },
-        { "Audit.Logs.ViewLocked", { "视图已锁定 · 滑至顶部恢复更新", "View locked · Scroll to top to resume" } },
-        { "Audit.Logs.ViewLockedBottom", { "视图已锁定 · 滑至底部恢复更新", "View locked · Scroll to bottom to resume" } },
-        { "Audit.Logs.ViewLockedNew", { "有新日志 · 滑至顶部恢复更新", "New logs available · Scroll to top to resume" } },
-        { "Audit.Logs.ViewLockedNewBottom", { "有新日志 · 滑至底部恢复更新", "New logs available · Scroll to bottom to resume" } },
+        { "Audit.Logs.ViewLocked", { "视图已锁定", "View locked" } },
+        { "Audit.Logs.ViewLockedBottom", { "视图已锁定", "View locked" } },
+        { "Audit.Logs.ViewLockedNew", { "有新日志", "New logs" } },
+        { "Audit.Logs.ViewLockedNewBottom", { "有新日志", "New logs" } },
         { "Audit.Logs.TagHistory", { "历史", "History" } },
         { "Audit.Logs.TagProcessProxy", { "进程代理", "ProcProxy" } },
         { "Audit.LiveCount", { "活跃：{0} / {1}", "Active: {0} / {1}" } },
         { "Audit.BreadcrumbRoot", { "全部维度", "All" } },
         { "Audit.ClearDrill", { "清除筛选", "Reset Filters" } },
-        { "Audit.DrillHint", { "双击任意行按此项筛选", "Double-click any row to filter by it" } },
+        { "Audit.DrillHint", { "", "" } },
         { "Audit.ConnCountFmt", { "{0} 次连接", "{0} conns" } },
         { "Audit.FailCountFmt", { "{0} 次失败", "{0} fails" } },
         { "Audit.FailBadgeShort", { "异常 {0}", "{0} err" } },
         { "Inspector.Title", { "取证检视", "Inspector" } },
-        { "Inspector.Empty", { "选择左侧任意条目或点击上方筛选标签查看上下行分布与关联细分对象。", "Select any row on the left or click a filter chip above to inspect details." } },
+        { "Inspector.Empty", { "", "" } },
         { "Inspector.ConnMetrics", { "连接 {0} 次 · 失败 {1} 次", "{0} conns · {1} fails" } },
         { "Inspector.ConnMetricsOnly", { "连接 {0} 次", "{0} conns" } },
         { "Inspector.RecentEvents", { "异常与拦截记录", "Failure & Reject Events" } },
@@ -161,12 +161,12 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Event.Kind.RelayError", { "中继失败", "Relay Error" } },
         { "Event.Kind.HourlyHist", { "历史时段", "Hourly" } },
         { "Audit.SelectedPrefix", { "当前项 · {0}：", "Selected · {0}: " } },
-        { "Audit.NoSelection", { "选择上方条目以执行按此筛选、生成规则或监控操作", "Select a row above to filter, build rules, or watch" } },
+        { "Audit.NoSelection", { "", "" } },
         { "Inspector.Ratio", { "下行 / 上行结构", "Download / Upload" } },
         { "Inspector.RelatedHosts", { "主要目标域名 / IP", "Top Targets" } },
         { "Inspector.RelatedProcs", { "主要关联进程", "Top Processes" } },
         { "Inspector.RelatedClients", { "主要来源设备", "Top Clients" } },
-        { "Inspector.Outbounds", { "出站分布（点击联动筛选下方目标）", "Outbounds (click to filter targets)" } },
+        { "Inspector.Outbounds", { "出站分布", "Outbounds" } },
         { "Inspector.Inbounds", { "接入方式与端口", "Inbound Channels" } },
         { "Inspector.FilterAll", { "全部出站", "All Routes" } },
         { "Inspector.FilterByOutbound", { "仅看：{0}", "Filtered: {0}" } },
@@ -241,7 +241,7 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Watch.Edit", { "编辑", "Edit" } },
         { "Watch.Delete", { "删除", "Delete" } },
         { "Watch.ResetPresets", { "恢复预设", "Reset Presets" } },
-        { "Watch.ResetConfirm", { "是否补充缺失的默认端口预设规则？不会删除自定义规则。", "Restore missing default port preset rules? Custom rules are preserved." } },
+        { "Watch.ResetConfirm", { "确认恢复默认预设规则？", "Restore default preset rules?" } },
         { "Watch.RulesTitle", { "定向监控规则", "Watch Rules" } },
         { "Watch.DetailEmpty", { "命中明细", "Matched Flows" } },
         { "Watch.DetailSelected", { "命中明细 — {0}", "Matched Flows — {0}" } },
@@ -254,7 +254,7 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Watch.AlertRateHit", { "定向监控速率告警：{0} 当前速率 {1}", "Watchlist Rate Alert: {0} current rate {1}" } },
         { "Watch.Validate.EmptyName", { "规则名称不能为空。", "Rule name cannot be empty." } },
         { "Watch.Validate.BadCidr", { "无效的 IP 或 CIDR 网段：{0}", "Invalid IP or CIDR block: {0}" } },
-        { "Watch.Validate.BadPort", { "无效的端口或范围：{0}（示例：443 或 8000-9000）", "Invalid port or range: {0} (e.g. 443 or 8000-9000)" } },
+        { "Watch.Validate.BadPort", { "无效端口：{0}", "Invalid port: {0}" } },
 
         // 设置中心（分类导航）
         { "Settings.Cat.General", { "常规与外观", "General & Theme" } },
@@ -273,7 +273,7 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Settings.Theme.Dark", { "深色", "Dark" } },
         { "Settings.RememberWin", { "记住窗口位置与尺寸", "Remember Window Geometry" } },
         { "Settings.Autostart", { "开机静默启动至托盘", "Start Minimized at Logon" } },
-        { "Settings.ElevatedAutostart", { "计划任务高权限静默自启（供 ETW 使用）", "Elevated Task Scheduler Logon (for ETW)" } },
+        { "Settings.ElevatedAutostart", { "计划任务高权限静默自启", "Elevated Task Scheduler Logon" } },
         { "Settings.Tip.ElevatedAutostart", {
             "通过 Windows 计划任务以最高权限在登录时静默启动，使 ETW 内核采集与进程透明代理无需每次手动确认 UAC 提权弹窗。",
             "Starts silently with highest privileges at logon via Windows Task Scheduler so ETW kernel capture and transparent process proxying run without repeated UAC prompts." } },
@@ -288,7 +288,7 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
             "Filters local LAN peer-to-peer traffic during ETW kernel capture so traffic audits focus on public internet traffic." } },
         { "Settings.MinToTray", { "关闭窗口时最小化至托盘", "Minimize to Tray on Close" } },
 
-        { "Settings.ProbeSection", { "采集引擎与代理控制接口（兼容 Clash / Mihomo / sing-box）", "Capture Probes & Controller API (Clash / Mihomo / sing-box)" } },
+        { "Settings.ProbeSection", { "采集引擎与代理控制接口", "Capture Probes & Controller API" } },
         { "Settings.ProbeMode", { "运行模式", "Probe Mode" } },
         { "Settings.Probe.ProxyShort", { "代理探针", "Proxy" } },
         { "Settings.Probe.EtwShort", { "ETW 探针", "ETW" } },
@@ -296,14 +296,14 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Settings.PrivilegeLabel", { "运行权限", "Privilege" } },
         { "Settings.AdminBadgeYes", { "管理员 · 已就绪", "Administrator · Ready" } },
         { "Settings.AdminBadgeNo", { "标准用户", "Standard User" } },
-        { "Settings.ProbeHintAdmin", { "当前具备管理员权限，可运行独立私有 ETW 内核会话（不抢占系统资源监视器）。", "Administrator privilege active; private Windows ETW session is ready without hijacking Resource Monitor." } },
-        { "Settings.ProbeHintNoAdmin", { "Windows ETW 探针需管理员权限，代理探针无需提权。", "Windows ETW requires Administrator; Proxy Probe works as Standard User." } },
+        { "Settings.ProbeHintAdmin", { "", "" } },
+        { "Settings.ProbeHintNoAdmin", { "", "" } },
         { "Settings.Elevate", { "管理员重启", "Restart as Admin" } },
         { "Settings.ProxySection", { "代理控制接口", "Proxy Controller" } },
         { "Settings.AutoPipe", { "自动发现命名管道", "Auto-detect Named Pipe" } },
         { "Settings.ManualTcp", { "自定义 TCP 接口", "Custom TCP Endpoint" } },
-        { "Settings.UseWebSocket", { "启用 WebSocket 实时流（捕获短连接）", "Enable WebSocket Stream (captures short-lived flows)" } },
-        { "Settings.DualDedup", { "双探针自动去重（排除代理核心与 TUN 重复流量）", "Dual-Mode Deduplication (exclude proxy core & TUN)" } },
+        { "Settings.UseWebSocket", { "启用 WebSocket 实时流", "Enable WebSocket Stream" } },
+        { "Settings.DualDedup", { "双探针自动去重", "Dual-Mode Deduplication" } },
         { "Settings.IgnoreLan", { "ETW 忽略局域网私网流量", "ETW Ignore Private LAN Traffic" } },
         { "Settings.PollInterval", { "轮询/落盘间隔", "Poll / Flush" } },
         { "Settings.Host", { "主机 / IP", "Host / IP" } },
@@ -342,12 +342,22 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Settings.ClearDb", { "清空数据库", "Clear Database" } },
         { "Settings.Saved", { "设置已保存并生效。", "Settings saved and applied." } },
         { "Settings.Cleared", { "已清空全部历史流量记录。", "All traffic history cleared." } },
-        { "Settings.UnsavedHint", { "存在未保存的更改。", "Unsaved changes." } },
+        { "Settings.UnsavedHint", { "未保存", "Unsaved" } },
         { "Settings.ClearConfirm", { "确认清空所有已记录的流量数据？", "Clear all recorded traffic history?" } },
         { "Settings.InvalidPort", { "端口必须为 1–65535。", "Port must be between 1 and 65535." } },
         { "Settings.DiagSection", { "探针遥测与诊断日志", "Telemetry Health & Logs" } },
         { "Settings.ExportDiag", { "导出诊断报告", "Export Diagnostics" } },
         { "Settings.DiagExportDone", { "诊断报告已导出至：{0}", "Diagnostics exported to: {0}" } },
+        { "Diag.Proxy", { "代理", "Proxy" } },
+        { "Diag.Core", { "内核", "Core" } },
+        { "Diag.Etw", { "ETW", "ETW" } },
+        { "Diag.Dropped", { "丢弃", "Dropped" } },
+        { "Diag.DedupExcluded", { "去重排除", "Dedup Excluded" } },
+        { "Diag.SqliteFlush", { "落盘耗时", "SQLite Flush" } },
+        { "Diag.FlushFailures", { "落盘失败", "Flush Failures" } },
+        { "Diag.LogFile", { "日志文件", "Log File" } },
+        { "HealthPop.WsStream", { "WebSocket 实时流", "WebSocket Stream" } },
+        { "HealthPop.HttpPoll", { "HTTP 轮询", "HTTP Polling" } },
 
         // 日历与日期区间浮层
         { "Calendar.MonthTitle", { "{0} 年 {1} 月", "{0}-{1}" } },
@@ -376,7 +386,7 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Ctx.AddToProcessProxy", { "加入进程代理白名单", "Add to Process Proxy Whitelist" } },
         { "Ctx.AlreadyInProcessProxy", { "查看进程代理白名单（已加入）", "View in Process Proxy (Added)" } },
         { "Ctx.OpenProcessDir", { "转到进程目录", "Open Process Folder" } },
-        { "Ctx.ProcessDirNotFound", { "未找到进程“{0}”的可执行文件路径（进程可能已退出或受系统保护）。", "Could not locate executable path for \"{0}\" (the process may have exited or be protected)." } },
+        { "Ctx.ProcessDirNotFound", { "未找到进程“{0}”的可执行文件路径", "Executable path not found for \"{0}\"" } },
         { "Ctx.CopySubmenu", { "复制字段", "Copy Field" } },
         { "Ctx.CopyName", { "复制名称", "Copy Name" } },
         { "Ctx.CopyHost", { "复制目标主机", "Copy Host" } },
@@ -421,6 +431,10 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "WatchDlg.ExclHost", { "排除域名", "Exclude Host" } },
         { "WatchDlg.QuotaMb", { "单日告警 (MB)", "Daily Alert (MB)" } },
         { "WatchDlg.RateMbps", { "速率告警 (MB/s)", "Rate Alert (MB/s)" } },
+        { "WatchDlg.CueName", { "例如：API Gateway", "e.g. API Gateway" } },
+        { "WatchDlg.CueExclProc", { "可选", "Optional" } },
+        { "WatchDlg.CueExclHost", { "可选", "Optional" } },
+        { "WatchDlg.CueOff", { "0 = 关闭", "0 = Off" } },
         { "WatchDlg.Enabled", { "启用规则", "Enabled" } },
         { "WatchDlg.Cancel", { "取消", "Cancel" } },
         { "WatchDlg.Save", { "保存", "Save" } },
@@ -433,13 +447,13 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Export.Failed", { "导出失败，请检查目标路径权限或文件是否被占用。", "Export failed. Verify path permissions or file locks." } },
         { "Export.Running", { "正在后台流式导出数据...", "Streaming export in background..." } },
         { "ExportDlg.Title", { "导出流量数据", "Export Traffic Data" } },
-        { "ExportDlg.Subtitle", { "后台流式导出，支持原始小时明细与聚合报表", "Background streaming export for raw details and summaries" } },
+        { "ExportDlg.Subtitle", { "", "" } },
         { "ExportDlg.ModeLabel", { "导出格式", "Export Format" } },
         { "ExportDlg.Mode.RawCsv", { "原始明细 CSV", "Raw CSV" } },
         { "ExportDlg.Mode.ProcCsv", { "进程汇总 CSV", "Process CSV" } },
         { "ExportDlg.Mode.HostCsv", { "域名汇总 CSV", "Host CSV" } },
         { "ExportDlg.Mode.RawJson", { "原始明细 JSONL", "Raw JSONL" } },
-        { "ExportDlg.Anonymize", { "脱敏导出（隐藏域名与目标 IP）", "Anonymize hostnames and destination IPs" } },
+        { "ExportDlg.Anonymize", { "脱敏导出", "Anonymize Export" } },
         { "ExportDlg.ScopeLabel", { "流量口径", "Traffic Scope" } },
         { "ExportDlg.RangeLabel", { "日期范围", "Date Range" } },
         { "ExportDlg.DateSpanLabel", { "起止日期", "Date Span" } },
@@ -451,8 +465,8 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Common.Prompt", { "提示", "Notice" } },
         { "Common.Confirm", { "确认", "Confirm" } },
         { "Common.Error", { "错误", "Error" } },
-        { "Common.AlreadyRunning", { "TrafficLens 已在后台运行，请在系统托盘打开。", "TrafficLens is already running in the system tray." } },
-        { "Common.DbRecovered", { "检测到数据库文件损坏，已自动备份旧库并重建新数据库。", "Database corruption detected; backed up old DB and initialized a clean one." } },
+        { "Common.AlreadyRunning", { "TrafficLens 已在运行", "TrafficLens is already running" } },
+        { "Common.DbRecovered", { "数据库已备份并重建", "Database backed up and rebuilt" } },
         { "State.Enabled", { "启用", "On" } },
         { "State.Disabled", { "停用", "Off" } },
 
@@ -468,8 +482,8 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Preset.default-db",    { "数据库端口 (3306/5432/6379)", "DB (3306/5432/6379)" } },
 
         // 进程级透明代理（Windows Packet Filter -> 标准 SOCKS5 代理网关）
-        { "Redirect.EngineTitle", { "进程透明代理引擎（SOCKS5 网关转发）", "Transparent Process Proxy Engine (SOCKS5 Gateway)" } },
-        { "Redirect.EngineDesc", { "关闭代理客户端 TUN 模式后，仅将白名单内进程的 TCP / UDP 流量透明转发至本地或远端标准 SOCKS5 代理网关；未选中进程保持原网络直连通道。", "With proxy client TUN disabled, transparently routes TCP / UDP traffic of whitelisted processes to any local or remote standard SOCKS5 proxy gateway while unselected processes stay on native network paths." } },
+        { "Redirect.EngineTitle", { "进程透明代理", "Transparent Process Proxy" } },
+        { "Redirect.EngineDesc", { "", "" } },
         { "Redirect.State.Stopped", { "已停用", "Stopped" } },
         { "Redirect.State.Running", { "运行中", "Running" } },
         { "Redirect.State.DriverMissing", { "未安装 NDIS 驱动", "Driver Not Installed" } },
@@ -487,23 +501,23 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Redirect.SocksHost", { "网关地址", "Host" } },
         { "Redirect.SocksPort", { "端口", "Port" } },
         { "Redirect.BypassLan", { "局域网私网内核直通", "Bypass LAN in Kernel" } },
-        { "Redirect.LocalSniff", { "本地 SNI / Host 嗅探（域名转发）", "Local SNI / Host Sniffing (Domain Forward)" } },
-        { "Redirect.LocalSniffOnToast", { "本地 SNI / Host 嗅探已启用并生效", "Local SNI / Host sniffing enabled" } },
-        { "Redirect.LocalSniffOffToast", { "本地 SNI / Host 嗅探已停用并生效", "Local SNI / Host sniffing disabled" } },
+        { "Redirect.LocalSniff", { "本地 SNI / Host 嗅探", "Local SNI / Host Sniffing" } },
+        { "Redirect.LocalSniffOnToast", { "本地 SNI / Host 嗅探已启用", "Local SNI / Host sniffing enabled" } },
+        { "Redirect.LocalSniffOffToast", { "本地 SNI / Host 嗅探已停用", "Local SNI / Host sniffing disabled" } },
         { "Redirect.FailPolicyLabel", { "故障策略", "Fail Policy" } },
-        { "Redirect.FailPolicy.Closed", { "Fail-Closed 严格防泄漏", "Fail-Closed (Strict)" } },
-        { "Redirect.FailPolicy.Open", { "Fail-Open 熔断直连", "Fail-Open (Direct)" } },
-        { "Redirect.FailPolicyClosedToast", { "故障降级策略已切换为 Fail-Closed（严格防泄漏）", "Fail policy switched to Fail-Closed (strict leak prevention)" } },
-        { "Redirect.FailPolicyOpenToast", { "故障降级策略已切换为 Fail-Open（上游故障时熔断直连）", "Fail policy switched to Fail-Open (fallback to direct)" } },
+        { "Redirect.FailPolicy.Closed", { "Fail-Closed 阻断", "Fail-Closed" } },
+        { "Redirect.FailPolicy.Open", { "Fail-Open 直连", "Fail-Open" } },
+        { "Redirect.FailPolicyClosedToast", { "已切换为 Fail-Closed", "Fail policy: Fail-Closed" } },
+        { "Redirect.FailPolicyOpenToast", { "已切换为 Fail-Open", "Fail policy: Fail-Open" } },
         { "Redirect.AdvancedToggle", { "高级选项", "Advanced" } },
         { "Redirect.SocksUser", { "SOCKS5 用户名", "SOCKS5 User" } },
-        { "Redirect.SocksUserCue", { "可选认证用户名", "Optional username" } },
+        { "Redirect.SocksUserCue", { "", "" } },
         { "Redirect.SocksPass", { "SOCKS5 密码", "SOCKS5 Password" } },
-        { "Redirect.SocksPassCue", { "可选认证密码", "Optional password" } },
+        { "Redirect.SocksPassCue", { "", "" } },
         { "Redirect.DnsUpstream", { "DNS 重写上游", "DNS Upstream" } },
-        { "Redirect.DnsUpstreamCue", { "默认 1.1.1.1", "Default 1.1.1.1" } },
+        { "Redirect.DnsUpstreamCue", { "1.1.1.1", "1.1.1.1" } },
         { "Redirect.CustomBypassCidrs", { "自定义直连绕过 CIDR", "Custom Direct Bypass CIDRs" } },
-        { "Redirect.CustomBypassCidrsCue", { "逗号分隔，如 100.64.0.0/10, 10.10.0.0/16", "Comma-separated, e.g. 100.64.0.0/10, 10.10.0.0/16" } },
+        { "Redirect.CustomBypassCidrsCue", { "100.64.0.0/10, 10.10.0.0/16", "100.64.0.0/10, 10.10.0.0/16" } },
         { "Redirect.Tip.AutoGateway", {
             "自动读取已连接代理控制接口的 mixed-port / socks-port 与绑定地址，无需手动填写网关主机及端口。",
             "Automatically reads the connected proxy controller's mixed-port / socks-port and bind address without manually entering gateway host or port." } },
@@ -539,15 +553,15 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Redirect.TestMultiOk", { "全部 {0} 个端口可达（主网关 {1}）", "All {0} port(s) reachable (primary {1})" } },
         { "Redirect.TestMultiPartial", { "端口探测部分异常（可达 {0}，异常：{1}）", "Partial port probe failure ({0} reachable; failed: {1})" } },
         { "Redirect.TestNoPort", { "未检测到有效 SOCKS5 监听端口", "No valid SOCKS5 listening port detected" } },
-        { "Redirect.GatewaySaved", { "网关及高级网络配置已更新并生效。", "Gateway and advanced network settings applied." } },
-        { "Redirect.WarnTunOn", { "提示：检测到代理客户端当前处于 TUN 模式。建议关闭 TUN 模式，以避免未选中进程流量经虚拟网卡接管。", "Notice: Proxy client TUN mode is active. Disable TUN mode so unselected processes bypass the virtual adapter." } },
-        { "Redirect.WarnNoAdmin", { "当前为标准用户权限。启用进程透明代理需要管理员权限以访问 Windows Packet Filter 内核驱动。", "Running as Standard User. Administrator privileges are required to access the Windows Packet Filter driver." } },
-        { "Redirect.WarnNoDriver", { "未检测到 Windows Packet Filter 驱动（ndisrd.sys）。请安装官方签名 MSI 安装包后点击「刷新检测」。", "Windows Packet Filter driver (ndisrd.sys) is not installed. Install the official signed MSI, then click Re-check." } },
-        { "Redirect.WarnDriverStopped", { "已安装 Windows Packet Filter 驱动（ndisrd.sys），但内核服务当前未启动。可点击右侧按钮尝试启动服务。", "Windows Packet Filter driver (ndisrd.sys) is installed but the kernel service is stopped. Click Start Service to start it." } },
-        { "Redirect.WarnDriverStoppedDetail", { "驱动服务未启动：{0}。可点击右侧按钮尝试启动服务。", "Driver service is stopped: {0}. Click Start Service to start it." } },
+        { "Redirect.GatewaySaved", { "网关配置已生效", "Gateway settings applied" } },
+        { "Redirect.WarnTunOn", { "检测到代理客户端 TUN 模式已开启", "Proxy client TUN mode is active" } },
+        { "Redirect.WarnNoAdmin", { "需要管理员权限", "Administrator privileges required" } },
+        { "Redirect.WarnNoDriver", { "未检测到 NDIS 驱动（ndisrd.sys）", "NDIS driver (ndisrd.sys) not installed" } },
+        { "Redirect.WarnDriverStopped", { "NDIS 驱动服务未启动", "NDIS driver service stopped" } },
+        { "Redirect.WarnDriverStoppedDetail", { "驱动服务未启动：{0}", "Driver service stopped: {0}" } },
         { "Redirect.StartDriverService", { "启动驱动服务", "Start Service" } },
         { "Redirect.StartingDriverService", { "启动中...", "Starting..." } },
-        { "Redirect.StartDriverOkToast", { "Windows Packet Filter 驱动服务已启动并就绪。", "Windows Packet Filter driver service started and ready." } },
+        { "Redirect.StartDriverOkToast", { "NDIS 驱动服务已启动", "NDIS driver service started" } },
         { "Redirect.StartDriverFailToast", { "驱动服务启动失败：{0}", "Failed to start driver service: {0}" } },
         { "Redirect.DriverRunningBadge", { "驱动运行中", "Driver Active" } },
         { "Redirect.DriverRunningVerBadge", { "驱动运行中 v{0}", "Driver v{0}" } },
@@ -556,9 +570,9 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Redirect.DriverAccessDeniedBadge", { "驱动访问受限", "Driver Denied" } },
         { "Redirect.DownloadDriver", { "下载驱动", "Get Driver" } },
         { "Redirect.RefreshDriver", { "刷新检测", "Re-check" } },
-        { "Redirect.HintSnifferOff", { "检测到代理内核域名嗅探未开启（sniffer.enable: false）。建议开启内核嗅探或保持本地 SNI / Host 嗅探启用，以确保域名分流规则准确命中。", "Proxy core domain sniffer is disabled (sniffer.enable: false). Enable core sniffing or keep local SNI / Host sniffing active for accurate domain routing." } },
-        { "Redirect.HintSnifferOverrideOff", { "检测到代理内核嗅探已启用但 override-destination 未开启。建议将 sniffer.override-destination 设为 true，或保持本地 SNI / Host 嗅探启用。", "Proxy core sniffer is enabled but override-destination is off. Set sniffer.override-destination: true or keep local SNI / Host sniffing enabled." } },
-        { "Redirect.WarnDegraded", { "引擎当前处于降级或恢复态：{0}", "Engine is operating in a degraded or recovery state: {0}" } },
+        { "Redirect.HintSnifferOff", { "", "" } },
+        { "Redirect.HintSnifferOverrideOff", { "", "" } },
+        { "Redirect.WarnDegraded", { "引擎降级：{0}", "Engine degraded: {0}" } },
         { "Redirect.RelayFailMeta", { "中继失败 {0} 次 · {1}", "{0} relay failure(s) · {1}" } },
         { "Redirect.RelayFailCountOnly", { "中继失败 {0} 次", "{0} relay failure(s)" } },
         { "Redirect.Ipv6ActiveTag", { "IPv6 中继已启用", "IPv6 Active" } },
@@ -572,7 +586,7 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Redirect.TagUnhealthy", { "异常", "Unhealthy" } },
         { "Redirect.TagHealthy", { "健康", "Healthy" } },
         { "Redirect.RulesTitle", { "白名单进程与目录", "Whitelisted Processes & Directories" } },
-        { "Redirect.RulesEmptyHint", { "尚未添加白名单规则。点击右上角「添加应用」或「添加目录」，或在实时流量/流量审计右键菜单一键加入。", "No whitelist rules yet. Click Add App / Add Folder, or right-click any process in Live Traffic / Audit." } },
+        { "Redirect.RulesEmptyHint", { "暂无规则", "No rules" } },
         { "Redirect.AddApp", { "添加应用", "Add App" } },
         { "Redirect.AddDir", { "添加目录", "Add Folder" } },
         { "Redirect.EditRule", { "编辑", "Edit" } },
@@ -586,8 +600,8 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Redirect.ColNote", { "备注 / 最近状态", "Note / Last Match" } },
         { "Redirect.Action.Proxy", { "代理", "Proxy" } },
         { "Redirect.Action.Direct", { "直连排除", "Direct" } },
-        { "Redirect.Action.ProxyLong", { "经代理网关转发", "Route via Proxy" } },
-        { "Redirect.Action.DirectLong", { "直连排除（强制直连）", "Direct Exclusion (Force Direct)" } },
+        { "Redirect.Action.ProxyLong", { "经代理转发", "Proxy" } },
+        { "Redirect.Action.DirectLong", { "强制直连", "Direct" } },
         { "Redirect.Scope.DirectBypass", { "强制直连", "Force Direct" } },
         { "Redirect.TelemetryHitsActive", { "命中 {0} · 活跃 {1}", "{0} hits · {1} active" } },
         { "Redirect.TelemetryHitsOnly", { "命中 {0}", "{0} hits" } },
@@ -596,7 +610,7 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Redirect.TelemetryLastErr", { "错误：{0}", "Err: {0}" } },
         { "Redirect.Mode.ProcessName", { "进程名", "Process Name" } },
         { "Redirect.Mode.FullPath", { "完整路径", "Full Path" } },
-        { "Redirect.Mode.Directory", { "目录（含子目录）", "Directory (Recursive)" } },
+        { "Redirect.Mode.Directory", { "目录", "Directory" } },
         { "Redirect.Child.Yes", { "自动继承", "Inherit" } },
         { "Redirect.Child.No", { "仅当前进程", "Self Only" } },
         { "Redirect.AddedToast", { "已加入进程代理白名单：{0}", "Added to Process Proxy whitelist: {0}" } },
@@ -626,19 +640,15 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "Redirect.DeleteGroupConfirm", { "确认删除策略分组“{0}”？该分组下的 {1} 条进程 / 目录规则将一并移除。", "Delete policy group \"{0}\"? All {1} process/directory rules inside it will also be removed." } },
         { "Redirect.GroupDisabledTag", { "策略已停用", "Policy Off" } },
         { "Redirect.GroupItemCount", { "{0} 项", "{0}" } },
-        { "Redirect.RulesEmptyGroupHint", { "当前策略分组尚未添加进程或目录。点击右上角「添加应用」或「添加目录」，或在实时流量 / 流量审计右键菜单中选择加入此分组。", "No processes or directories in this policy group yet. Click Add App / Add Folder, or right-click any process in Live Traffic / Audit to add it here." } },
+        { "Redirect.RulesEmptyGroupHint", { "暂无规则", "No rules" } },
         { "Redirect.AddedToGroupToast", { "已将 {0} 加入策略「{1}」", "Added {0} to policy \"{1}\"" } },
         { "Redirect.MoveToGroup", { "移动至策略分组", "Move to Policy Group" } },
         { "Redirect.MovedToGroupToast", { "已移动至策略「{0}」", "Moved to policy \"{0}\"" } },
         { "Redirect.GroupCreatedToast", { "已创建策略分组：{0}", "Policy group created: {0}" } },
         { "Redirect.CopyClashListenerYaml", { "复制入站监听配置（YAML）", "Copy Listener Config (YAML)" } },
         { "Redirect.ClashYamlCopiedToast", { "已复制策略「{0}」的入站监听配置（端口 {1}）", "Copied listener YAML for \"{0}\" (port {1})" } },
-        { "Redirect.ListenerYamlHeaderDefault", {
-            "# 用法：将下方 listeners 写入代理内核配置（或覆写）并重载；\r\n# 取消 proxy 注释（保持 4 空格缩进）可固定该端口走指定策略组，或在 rules 中用 IN-NAME 分流。\r\n",
-            "# Usage: Add this listeners block to your proxy core config (or override) and reload.\r\n# Uncomment \"proxy:\" (keep 4-space indent) to bind a group, or route via IN-NAME under rules.\r\n" } },
-        { "Redirect.ListenerYamlHeaderBound", {
-            "# 用法：将下方 listeners 写入代理内核配置（或覆写）并重载；\r\n# 当前已通过 proxy 绑定目标策略组，如需改由规则表分流可注释 proxy 行并启用下方 IN-NAME。\r\n",
-            "# Usage: Add this listeners block to your proxy core config (or override) and reload.\r\n# Bound to the target group via \"proxy:\"; comment it out and enable IN-NAME below for rule-based routing.\r\n" } },
+        { "Redirect.ListenerYamlHeaderDefault", { "", "" } },
+        { "Redirect.ListenerYamlHeaderBound", { "", "" } },
         { "Redirect.GroupPortBadge", { "专属端口 {0}", "Port {0}" } },
         { "Redirect.MasterOnToast", { "进程透明代理已开启并生效", "Process Proxy enabled and active" } },
         { "Redirect.MasterOffToast", { "进程透明代理已关闭并生效", "Process Proxy disabled" } },
@@ -662,16 +672,16 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "RedirectGroupDlg.Name", { "策略名称", "Policy Name" } },
         { "RedirectGroupDlg.NameCue", { "例如：Antigravity / 开发工具 / 游戏加速", "e.g. Antigravity / Dev Tools / Games" } },
         { "RedirectGroupDlg.SocksPort", { "专属端口", "SOCKS5 Port" } },
-        { "RedirectGroupDlg.SocksPortCue", { "留空或 0 沿用全局网关（例如 7895）", "Empty or 0 = global gateway (e.g. 7895)" } },
-        { "RedirectGroupDlg.SocksPortHint", { "对接代理内核多入站监听端口（如 listeners / inbound），留空则沿用默认网关", "Maps to a dedicated proxy inbound port (e.g. listeners / inbound); leave empty for default gateway" } },
+        { "RedirectGroupDlg.SocksPortCue", { "0 = 全局网关", "0 = Global" } },
+        { "RedirectGroupDlg.SocksPortHint", { "", "" } },
         { "RedirectGroupDlg.ClashGroup", { "目标策略组", "Target Group" } },
         { "RedirectGroupDlg.ClashListeners", { "已检测监听：{0}", "Detected listeners: {0}" } },
         { "RedirectGroupDlg.InvalidPort", { "专属端口须为空、0，或 1 ~ 65535 之间的整数。", "Port must be empty, 0, or between 1 and 65535." } },
-        { "RedirectGroupDlg.PortConflict", { "端口 {0} 已被全局网关或其他策略分组占用，请更换其他端口。", "Port {0} is already used by the global gateway or another policy group. Please choose another port." } },
+        { "RedirectGroupDlg.PortConflict", { "端口 {0} 已被占用。", "Port {0} is already in use." } },
         { "RedirectGroupDlg.CopyYaml", { "复制监听配置", "Copy YAML" } },
         { "RedirectGroupDlg.CopiedYaml", { "已复制配置", "Copied YAML" } },
         { "RedirectGroupDlg.Enabled", { "启用该策略分组", "Policy Group Enabled" } },
-        { "RedirectGroupDlg.Note", { "备注（可选）", "Note (Optional)" } },
+        { "RedirectGroupDlg.Note", { "备注", "Note" } },
         { "RedirectGroupDlg.EmptyName", { "请输入策略分组名称。", "Please enter a policy group name." } },
 
         // 进程代理规则编辑弹窗
@@ -683,18 +693,18 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "RedirectDlg.BrowseExe", { "选程序...", "Pick .exe..." } },
         { "RedirectDlg.BrowseDir", { "选目录...", "Pick Folder..." } },
         { "RedirectDlg.PickRunning", { "运行中进程...", "Running Process..." } },
-        { "RedirectDlg.VersionedPathWarn", { "提示：检测到版本化或易变路径（如 app-x.y.z / WindowsApps），程序更新后路径可能失效，建议优先采用「进程名」或上级稳定目录。", "Advisory: Versioned or volatile path detected (e.g. app-x.y.z / WindowsApps). Prefer Process Name or a stable parent directory to survive updates." } },
+        { "RedirectDlg.VersionedPathWarn", { "", "" } },
         { "RedirectDlg.Protocols", { "转发范围", "Forward Scope" } },
-        { "RedirectDlg.Tcp", { "转发 TCP（SOCKS5 CONNECT）", "Forward TCP (SOCKS5 CONNECT)" } },
-        { "RedirectDlg.Udp", { "转发 UDP（SOCKS5 UDP ASSOCIATE）", "Forward UDP (SOCKS5 UDP ASSOCIATE)" } },
-        { "RedirectDlg.Dns", { "转发进程直发 DNS (53)", "Forward Direct DNS (53)" } },
-        { "RedirectDlg.Children", { "自动继承子进程流量", "Inherit Child Processes" } },
+        { "RedirectDlg.Tcp", { "TCP", "TCP" } },
+        { "RedirectDlg.Udp", { "UDP", "UDP" } },
+        { "RedirectDlg.Dns", { "DNS (53)", "DNS (53)" } },
+        { "RedirectDlg.Children", { "继承子进程", "Inherit Children" } },
         { "RedirectDlg.Enabled", { "启用该规则", "Rule Enabled" } },
-        { "RedirectDlg.Note", { "备注（可选）", "Note (Optional)" } },
-        { "RedirectDlg.EmptyTarget", { "请填写或选择目标进程名、完整路径或目录。", "Please enter or browse a target process name, path, or folder." } },
+        { "RedirectDlg.Note", { "备注", "Note" } },
+        { "RedirectDlg.EmptyTarget", { "请填写目标进程名、路径或目录。", "Please enter a target process name, path, or folder." } },
 
         // 运行中进程选择器子弹窗
-        { "ProcPickerDlg.Title", { "选择当前运行中的进程", "Select Running Process" } },
+        { "ProcPickerDlg.Title", { "选择运行中的进程", "Select Running Process" } },
         { "ProcPickerDlg.FilterCue", { "按进程名、PID 或路径筛选...", "Filter by process name, PID, or path..." } },
         { "ProcPickerDlg.Refresh", { "刷新", "Refresh" } },
         { "ProcPickerDlg.ColName", { "进程名", "Process Name" } },
@@ -703,11 +713,10 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         { "ProcPickerDlg.UseName", { "按进程名填入", "Use Process Name" } },
         { "ProcPickerDlg.UsePath", { "按完整路径填入", "Use Full Path" } },
         { "ProcPickerDlg.UseDir", { "按所在目录填入", "Use Directory" } },
-        { "ProcPickerDlg.NoPath", { "未能获取所选进程的可执行文件路径（受系统保护或已退出）。", "Executable path is unavailable for the selected process (protected or exited)." } },
-        { "ProcPickerDlg.SelectFirst", { "请先在列表中选择一个运行中的进程。", "Please select a running process from the list first." } },
+        { "ProcPickerDlg.NoPath", { "未能获取可执行文件路径", "Executable path unavailable" } },
+        { "ProcPickerDlg.SelectFirst", { "请先选择一个进程。", "Please select a process first." } },
 
-        // 规则生成器进程代理提示（P0-7）
-        { "RuleDlg.ProcessProxyWarn", { "提示：进程透明代理处于运行态，代理内核侧观测到的入站进程为 TrafficLens.exe。建议在「进程代理」为策略分组配置专属端口配合入站名称（如 IN-NAME / inbound）分流，或改用域名 / IP 规则。", "Notice: Process Proxy is active; the proxy core observes TrafficLens.exe as the inbound process. Prefer a dedicated policy-group port with inbound routing (e.g. IN-NAME / inbound) in Process Proxy, or use Domain / IP rules." } }
+        { "RuleDlg.ProcessProxyWarn", { "", "" } }
     };
     return table;
 }
@@ -727,7 +736,7 @@ void Localization::SetLanguage(const std::string& langCode) {
     g_currentLang = EqualsIgnoreCase(langCode, "en-US") ? "en-US" : "zh-CN";
 }
 
-const std::string& Localization::CurrentLanguage() {
+std::string Localization::CurrentLanguage() {
     std::lock_guard<std::mutex> lock(g_langMutex);
     return g_currentLang;
 }
@@ -756,12 +765,17 @@ std::string Localization::F1(std::string_view key, std::string_view a0) {
 }
 
 std::string Localization::F2(std::string_view key, std::string_view a0, std::string_view a1) {
-    std::string s = T(key);
-    size_t p0 = s.find("{0}");
-    if (p0 != std::string::npos) s.replace(p0, 3, a0);
-    size_t p1 = s.find("{1}");
-    if (p1 != std::string::npos) s.replace(p1, 3, a1);
-    return s;
+    std::string tmpl = T(key);
+    std::string out;
+    out.reserve(tmpl.size() + a0.size() + a1.size());
+    for (size_t i = 0; i < tmpl.size();) {
+        if (i + 2 < tmpl.size() && tmpl[i] == '{' && tmpl[i + 2] == '}') {
+            if (tmpl[i + 1] == '0') { out.append(a0); i += 3; continue; }
+            if (tmpl[i + 1] == '1') { out.append(a1); i += 3; continue; }
+        }
+        out.push_back(tmpl[i++]);
+    }
+    return out;
 }
 
 std::wstring Localization::F1W(std::string_view key, std::wstring_view a0) {
@@ -772,12 +786,17 @@ std::wstring Localization::F1W(std::string_view key, std::wstring_view a0) {
 }
 
 std::wstring Localization::F2W(std::string_view key, std::wstring_view a0, std::wstring_view a1) {
-    std::wstring s = TW(key);
-    size_t p0 = s.find(L"{0}");
-    if (p0 != std::wstring::npos) s.replace(p0, 3, a0);
-    size_t p1 = s.find(L"{1}");
-    if (p1 != std::wstring::npos) s.replace(p1, 3, a1);
-    return s;
+    std::wstring tmpl = TW(key);
+    std::wstring out;
+    out.reserve(tmpl.size() + a0.size() + a1.size());
+    for (size_t i = 0; i < tmpl.size();) {
+        if (i + 2 < tmpl.size() && tmpl[i] == L'{' && tmpl[i + 2] == L'}') {
+            if (tmpl[i + 1] == L'0') { out.append(a0); i += 3; continue; }
+            if (tmpl[i + 1] == L'1') { out.append(a1); i += 3; continue; }
+        }
+        out.push_back(tmpl[i++]);
+    }
+    return out;
 }
 
 } // namespace tl

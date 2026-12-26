@@ -94,9 +94,8 @@ void VirtualListView::FitColumnsToWidth(HWND lv, const std::vector<FlexColumn>& 
             extra -= distributed;
             if (!hitCap) break;
         }
-        // 将取整余数补齐至首个非锁定高权重列，严丝合缝铺满容器宽度
         if (extra > 0) {
-            size_t best = 0;
+            size_t best = n;
             double bestW = -1.0;
             for (size_t i = 0; i < n; ++i) {
                 if (!locked[i] && specs[i].weight > bestW) {
@@ -104,7 +103,9 @@ void VirtualListView::FitColumnsToWidth(HWND lv, const std::vector<FlexColumn>& 
                     best = i;
                 }
             }
-            widths[best] += extra;
+            if (best < n) {
+                widths[best] += extra;
+            }
         }
     }
 

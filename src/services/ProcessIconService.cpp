@@ -245,13 +245,32 @@ HICON ProcessIconService::LookupOrQueue(const std::string& processName) {
     return nullptr;
 }
 
-void ProcessIconService::ClearCache() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (auto& [_, entry] : cache_) {
-        if (entry.icon) DestroyIcon(entry.icon);
+void ProcessIconService::DrainRetiredIcons() {
+    std::vector<HICON> toDestroy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        toDestroy.swap(retiredIcons_);
     }
-    cache_.clear();
-    pending_.clear();
+    for (HICON h : toDestroy) {
+        if (h) DestroyIcon(h);
+    }
+}
+
+void ProcessIconService::ClearCache() {
+    std::vector<HICON> toDestroy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++generation_;
+        toDestroy.swap(retiredIcons_);
+        for (auto& [_, entry] : cache_) {
+            if (entry.icon) toDestroy.push_back(entry.icon);
+        }
+        cache_.clear();
+        pending_.clear();
+    }
+    for (HICON h : toDestroy) {
+        if (h) DestroyIcon(h);
+    }
 }
 
 void ProcessIconService::EvictIfNeededLocked() {
@@ -262,7 +281,7 @@ void ProcessIconService::EvictIfNeededLocked() {
                 oldest = it;
             }
         }
-        if (oldest->second.icon) DestroyIcon(oldest->second.icon);
+        if (oldest->second.icon) retiredIcons_.push_back(oldest->second.icon);
         cache_.erase(oldest);
     }
 }
@@ -270,18 +289,19 @@ void ProcessIconService::EvictIfNeededLocked() {
 void ProcessIconService::ScheduleBatchLocked() {
     if (workerScheduled_) return;
     workerScheduled_ = true;
-    int px = iconPx_;
     auto token = lifecycle_.GetToken();
-    runner_.Post(TaskLane::Icons, [this, px, token]() {
-        RunBatch(px, token);
+    runner_.Post(TaskLane::Icons, [this, token]() {
+        RunBatch(token);
     });
 }
 
-void ProcessIconService::RunBatch(int targetPx, std::shared_ptr<LifecycleGuard::Token> token) {
+void ProcessIconService::RunBatch(std::shared_ptr<LifecycleGuard::Token> token) {
     GdiplusGuard workerGp;
     while (token->IsAlive()) {
         std::vector<std::string> batch;
         bool shouldStop = false;
+        int targetPx = 16;
+        uint64_t batchGen = 0;
         token->WithAlive([&]() {
             std::lock_guard<std::mutex> lock(mutex_);
             if (pending_.empty()) {
@@ -289,6 +309,8 @@ void ProcessIconService::RunBatch(int targetPx, std::shared_ptr<LifecycleGuard::
                 shouldStop = true;
                 return;
             }
+            targetPx = iconPx_;
+            batchGen = generation_;
             batch.assign(pending_.begin(), pending_.end());
             pending_.clear();
         });
@@ -299,6 +321,7 @@ void ProcessIconService::RunBatch(int targetPx, std::shared_ptr<LifecycleGuard::
         auto retryAt = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 
         bool anyLoaded = false;
+        bool genStale = false;
         for (const auto& procKey : batch) {
             if (!token->IsAlive()) break;
             HICON hIcon = nullptr;
@@ -309,12 +332,18 @@ void ProcessIconService::RunBatch(int targetPx, std::shared_ptr<LifecycleGuard::
                 if (!hIcon) hIcon = ExtractSiblingAppIcon(fullPath, targetPx);
             }
 
-            bool committed = token->WithAlive([&]() {
+            bool committed = false;
+            bool alive = token->WithAlive([&]() {
                 std::lock_guard<std::mutex> lock(mutex_);
+                if (generation_ != batchGen) {
+                    genStale = true;
+                    return;
+                }
+                committed = true;
                 auto& slot = cache_[procKey];
                 slot.lastUsedSeq = ++lruSeq_;
                 if (hIcon) {
-                    if (slot.icon) DestroyIcon(slot.icon);
+                    if (slot.icon) retiredIcons_.push_back(slot.icon);
                     slot.icon = hIcon;
                     slot.pathVersion = verAfterSnap;
                     anyLoaded = true;
@@ -324,9 +353,9 @@ void ProcessIconService::RunBatch(int targetPx, std::shared_ptr<LifecycleGuard::
                 }
                 EvictIfNeededLocked();
             });
-            if (!committed && hIcon) {
-                DestroyIcon(hIcon);
-                return;
+            if (!alive || !committed) {
+                if (hIcon) DestroyIcon(hIcon);
+                if (!alive || genStale) break;
             }
         }
 

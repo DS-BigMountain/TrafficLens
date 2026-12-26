@@ -6,6 +6,7 @@
 #include <winioctl.h>
 #include <winsvc.h>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -599,10 +600,10 @@ public:
             } else {
                 info.detail = "NDISRD driver is not installed";
             }
-        } else if (info.running && info.detail.empty()) {
-            info.detail = info.versionText.empty() ? "Running" : ("Running (" + info.versionText + ")");
         } else if (info.accessDenied && info.detail.empty()) {
             info.detail = "Administrator privilege required to access NDISRD";
+        } else if (info.running && info.detail.empty()) {
+            info.detail = info.versionText.empty() ? "Running" : ("Running (" + info.versionText + ")");
         }
         return info;
     }
@@ -658,7 +659,11 @@ public:
             return false;
         }
 
-        bool isRunning = (startErr == ERROR_SERVICE_ALREADY_RUNNING);
+        bool isRunning = false;
+        if (QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed) &&
+            ssp.dwCurrentState == SERVICE_RUNNING) {
+            isRunning = true;
+        }
         for (int i = 0; i < 35 && !isRunning; ++i) {
             Sleep(150);
             if (!QueryServiceStatusEx(hSvc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) {
@@ -691,23 +696,57 @@ public:
 
     bool Open(DWORD* outLastError = nullptr) {
         Close();
-        hDevice_ = CreateFileW(L"\\\\.\\NDISRD", 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        HANDLE h = CreateFileW(L"\\\\.\\NDISRD", 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
             nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-        if (hDevice_ == INVALID_HANDLE_VALUE) {
+        if (h == INVALID_HANDLE_VALUE) {
             if (outLastError) *outLastError = GetLastError();
             return false;
         }
+        hDevice_.store(h, std::memory_order_release);
         return true;
     }
 
     void Close() {
-        if (hDevice_ != INVALID_HANDLE_VALUE) {
-            CloseHandle(hDevice_);
-            hDevice_ = INVALID_HANDLE_VALUE;
+        HANDLE h = hDevice_.exchange(INVALID_HANDLE_VALUE, std::memory_order_acq_rel);
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
         }
     }
 
-    bool IsOpen() const { return hDevice_ != INVALID_HANDLE_VALUE; }
+    bool IsOpen() const { return hDevice_.load(std::memory_order_acquire) != INVALID_HANDLE_VALUE; }
+
+    // 崩溃兜底专用：不加锁、不分配堆内存、不关闭句柄，仅在句柄有效时紧急清空过滤表并恢复适配器模式
+    void EmergencyResetNoLock(const HANDLE* adapterHandles, size_t count) const noexcept {
+        HANDLE h = hDevice_.load(std::memory_order_acquire);
+        if (h == INVALID_HANDLE_VALUE) return;
+        HANDLE evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        auto rawIoctl = [&](DWORD code, void* inBuf, DWORD inSize) {
+            DWORD bytesRet = 0;
+            OVERLAPPED ov{};
+            if (evt) {
+                ResetEvent(evt);
+                ov.hEvent = evt;
+            }
+            BOOL ok = ::DeviceIoControl(h, code, inBuf, inSize, nullptr, 0, &bytesRet, evt ? &ov : nullptr);
+            if (!ok && evt && GetLastError() == ERROR_IO_PENDING) {
+                if (WaitForSingleObject(evt, 300) == WAIT_OBJECT_0) {
+                    ::GetOverlappedResult(h, &ov, &bytesRet, FALSE);
+                } else {
+                    ::CancelIoEx(h, &ov);
+                    ::GetOverlappedResult(h, &ov, &bytesRet, TRUE);
+                }
+            }
+        };
+        rawIoctl(kIoctlResetPacketFilters, nullptr, 0);
+        if (adapterHandles) {
+            for (size_t i = 0; i < count; ++i) {
+                if (!adapterHandles[i]) continue;
+                AdapterMode m{ adapterHandles[i], 0 };
+                rawIoctl(kIoctlSetAdapterMode, &m, sizeof(m));
+            }
+        }
+        if (evt) CloseHandle(evt);
+    }
 
     ULONG GetVersion() const {
         ULONG ver = 0xFFFFFFFFu;
@@ -824,7 +863,8 @@ private:
 
     bool IoControlSync(DWORD code, void* inBuf, DWORD inSize, void* outBuf, DWORD outSize, DWORD& bytesRet) const {
         bytesRet = 0;
-        if (hDevice_ == INVALID_HANDLE_VALUE) {
+        HANDLE h = hDevice_.load(std::memory_order_acquire);
+        if (h == INVALID_HANDLE_VALUE) {
             SetLastError(ERROR_INVALID_HANDLE);
             return false;
         }
@@ -833,13 +873,13 @@ private:
         ResetEvent(tlsEvt.h);
         OVERLAPPED ov{};
         ov.hEvent = tlsEvt.h;
-        BOOL ok = ::DeviceIoControl(hDevice_, code, inBuf, inSize, outBuf, outSize, &bytesRet, &ov);
+        BOOL ok = ::DeviceIoControl(h, code, inBuf, inSize, outBuf, outSize, &bytesRet, &ov);
         if (ok) return true;
         if (GetLastError() != ERROR_IO_PENDING) return false;
-        return ::GetOverlappedResult(hDevice_, &ov, &bytesRet, TRUE) != FALSE;
+        return ::GetOverlappedResult(h, &ov, &bytesRet, TRUE) != FALSE;
     }
 
-    HANDLE hDevice_ = INVALID_HANDLE_VALUE;
+    std::atomic<HANDLE> hDevice_{ INVALID_HANDLE_VALUE };
 };
 
 } // namespace ndisrd

@@ -64,12 +64,37 @@ void CenterDlgOnOwner(HWND dlg, HWND owner, int w, int h) {
     SetWindowPos(dlg, nullptr, x, y, w, h, SWP_NOZORDER);
 }
 
-void RunModal(HWND owner, HWND dlg, bool& doneFlag) {
+bool RunModal(HWND owner, HWND dlg, bool& doneFlag) {
     if (owner) EnableWindow(owner, FALSE);
     ShowWindow(dlg, SW_SHOW);
     UpdateWindow(dlg);
     MSG msg{};
-    while (!doneFlag && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    bool gotQuit = false;
+    int quitCode = 0;
+    while (!doneFlag) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            gotQuit = true;
+            quitCode = static_cast<int>(msg.wParam);
+            break;
+        }
+        if (gm < 0) break;
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            HWND foc = GetFocus();
+            if (foc && IsChild(dlg, foc)) {
+                wchar_t cls[32]{};
+                if (GetClassNameW(foc, cls, 32) > 0 && _wcsicmp(cls, L"Button") == 0) {
+                    LONG_PTR bs = GetWindowLongPtrW(foc, GWL_STYLE);
+                    if ((bs & BS_TYPEMASK) == BS_OWNERDRAW) {
+                        int cid = GetDlgCtrlID(foc);
+                        if (cid != 0) {
+                            SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(cid, BN_CLICKED), reinterpret_cast<LPARAM>(foc));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
         if (!IsDialogMessageW(dlg, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -77,9 +102,14 @@ void RunModal(HWND owner, HWND dlg, bool& doneFlag) {
     }
     if (owner) {
         EnableWindow(owner, TRUE);
-        SetForegroundWindow(owner);
+        if (!gotQuit) SetForegroundWindow(owner);
     }
     if (IsWindow(dlg)) DestroyWindow(dlg);
+    if (gotQuit) {
+        PostQuitMessage(quitCode);
+        return false;
+    }
+    return true;
 }
 
 struct DlgInputField {
@@ -174,7 +204,7 @@ struct RuleDlgState {
     bool done = false;
 
     HWND hwnd = nullptr;
-    HWND cmbKernel = nullptr, cmbMatch = nullptr, edtValue = nullptr, cmbTarget = nullptr, edtPreview = nullptr, lblStatus = nullptr, lblPpWarn = nullptr;
+    HWND cmbKernel = nullptr, cmbMatch = nullptr, edtValue = nullptr, cmbTarget = nullptr, edtPreview = nullptr, lblStatus = nullptr;
     std::vector<DlgInputField> inputs;
 
     void PopulateTargets() {
@@ -217,15 +247,6 @@ struct RuleDlgState {
             target,
             processProxyActive);
         SetWindowTextW(edtPreview, Utf8ToWide(rule).c_str());
-
-        if (lblPpWarn) {
-            bool isProcRule = (mIdx == static_cast<int>(RuleMatchKind::ProcessName) ||
-                               mIdx == static_cast<int>(RuleMatchKind::ProcessPath));
-            bool showWarn = processProxyActive && isProcRule;
-            SetWindowTextW(lblPpWarn, showWarn ? Localization::TW("RuleDlg.ProcessProxyWarn").c_str() : L"");
-            ShowWindow(lblPpWarn, showWarn ? SW_SHOW : SW_HIDE);
-            InvalidateRect(lblPpWarn, nullptr, TRUE);
-        }
     }
 };
 
@@ -297,11 +318,6 @@ LRESULT CALLBACK RuleDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 SetBkColor(hdc, th.bgSurface);
                 SetTextColor(hdc, th.textPrimary);
                 return reinterpret_cast<LRESULT>(st->res.brSurface);
-            }
-            if (ctrl == st->lblPpWarn) {
-                SetBkColor(hdc, th.bgCanvas);
-                SetTextColor(hdc, th.warnFg);
-                return reinterpret_cast<LRESULT>(st->res.brCanvas);
             }
             SetBkColor(hdc, th.bgCanvas);
             SetTextColor(hdc, th.textPrimary);
@@ -524,8 +540,8 @@ struct ExpDlgState {
         return s;
     }
 
-    int DesiredW() const { return res.S(560); }
-    int DesiredH() const { return res.S(opts.range.preset == 4 ? 364 : 318); }
+    int DesiredW() const { return res.S(590); }
+    int DesiredH() const { return res.S(opts.range.preset == 4 ? 350 : 304); }
 
     void SyncHeight() {
         if (!hwnd || !IsWindow(hwnd)) return;
@@ -547,9 +563,9 @@ struct ExpDlgState {
         hits.clear();
         int pad = S(20), cp = S(16), segPad = S(3);
         bool custom = (opts.range.preset == 4);
-        rcCard = { pad, S(60), cw - pad, S(custom ? 298 : 252) };
+        rcCard = { pad, S(46), cw - pad, S(custom ? 284 : 238) };
 
-        int lblW = S(80);
+        int lblW = S(108);
         int dockL = rcCard.left + cp + lblW;
         int dockR = rcCard.right - cp;
         int dockW = std::max(S(200), dockR - dockL);
@@ -629,12 +645,7 @@ struct ExpDlgState {
             HGDIOBJ of = SelectObject(memDc, res.fontSection);
             SetTextColor(memDc, th.textPrimary);
             RECT tRc{ pad + S(26), S(13), cw - pad, S(35) };
-            DrawTextW(memDc, Localization::TW("ExportDlg.Title").c_str(), -1, &tRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            SelectObject(memDc, res.fontSmall);
-            SetTextColor(memDc, th.textSecondary);
-            RECT subRc{ pad, S(37), cw - pad, S(54) };
-            DrawTextW(memDc, Localization::TW("ExportDlg.Subtitle").c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            DrawTextW(memDc, Localization::TW("ExportDlg.Title").c_str(), -1, &tRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
             DrawElevatedCard(g, rcCard, 8.0f * sf);
 
@@ -642,7 +653,7 @@ struct ExpDlgState {
                 SelectObject(memDc, res.fontMedium);
                 SetTextColor(memDc, th.textPrimary);
                 RECT lr{ rcCard.left + S(16), dockRc.top, dockRc.left - S(8), dockRc.bottom };
-                DrawTextW(memDc, Localization::TW(lblKey).c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(memDc, Localization::TW(lblKey).c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
                 DrawRoundRectAA(g, dockRc, 6.0f * sf, ToGpColor(th.bgDockTrack), ToGpColor(th.borderSubtle), 1.0f);
                 for (size_t i = 0; i < hits.size(); ++i) {
@@ -656,7 +667,7 @@ struct ExpDlgState {
                     SelectObject(memDc, active ? res.fontSmallBold : res.fontSmall);
                     SetTextColor(memDc, active ? acc.base : th.textSecondary);
                     std::wstring txt = textFn(h);
-                    DrawTextW(memDc, txt.c_str(), -1, const_cast<LPRECT>(&h.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    DrawTextW(memDc, txt.c_str(), -1, const_cast<LPRECT>(&h.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }
             };
 
@@ -685,7 +696,7 @@ struct ExpDlgState {
                 SelectObject(memDc, res.fontMedium);
                 SetTextColor(memDc, th.textPrimary);
                 RECT spLbl{ rcCard.left + S(16), rcStartBox.top, rcStartBox.left - S(8), rcStartBox.bottom };
-                DrawTextW(memDc, Localization::TW("ExportDlg.DateSpanLabel").c_str(), -1, &spLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(memDc, Localization::TW("ExportDlg.DateSpanLabel").c_str(), -1, &spLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
                 auto drawDateBox = [&](const RECT& box, const SYSTEMTIME& dt, int kind) {
                     bool hov = (hoveredIdx >= 0 && hoveredIdx < static_cast<int>(hits.size()) && hits[static_cast<size_t>(hoveredIdx)].kind == kind);
@@ -693,7 +704,7 @@ struct ExpDlgState {
                     RECT txtRc{ box.left + S(12), box.top, box.right - S(30), box.bottom };
                     SelectObject(memDc, res.fontRegular);
                     SetTextColor(memDc, th.textPrimary);
-                    DrawTextW(memDc, FormatIsoDateW(dt).c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    DrawTextW(memDc, FormatIsoDateW(dt).c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                     float icSz = 13.5f * sf;
                     DrawVectorIcon(g, VectorIconId::Calendar, static_cast<float>(box.right - S(10)) - icSz,
                         static_cast<float>(box.top) + (static_cast<float>(box.bottom - box.top) - icSz) * 0.5f,
@@ -703,7 +714,7 @@ struct ExpDlgState {
                 RECT toRc{ rcStartBox.right, rcStartBox.top, rcEndBox.left, rcStartBox.bottom };
                 SelectObject(memDc, res.fontSmall);
                 SetTextColor(memDc, th.textSecondary);
-                DrawTextW(memDc, Localization::TW("ExportDlg.To").c_str(), -1, &toRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(memDc, Localization::TW("ExportDlg.To").c_str(), -1, &toRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 drawDateBox(rcEndBox, opts.range.customEnd, 5);
             }
 
@@ -712,7 +723,7 @@ struct ExpDlgState {
             RECT aTxt{ rcCard.left + S(16), rcAnonRow.top, rcAnonToggle.left - S(12), rcAnonRow.bottom };
             SelectObject(memDc, res.fontRegular);
             SetTextColor(memDc, th.textPrimary);
-            DrawTextW(memDc, Localization::TW("ExportDlg.Anonymize").c_str(), -1, &aTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            DrawTextW(memDc, Localization::TW("ExportDlg.Anonymize").c_str(), -1, &aTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             DrawFluentToggleAA(g, rcAnonToggle, opts.anonymize, anonHov, res.dpi);
 
             SelectObject(memDc, of);
@@ -826,7 +837,13 @@ LRESULT CALLBACK ExpDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case WM_KEYDOWN:
             if (wParam == VK_ESCAPE) { st->done = true; return 0; }
-            if (wParam == VK_RETURN) { st->opts.range.EnsureValidCustomDates(); st->accepted = true; st->done = true; return 0; }
+            if (wParam == VK_RETURN) {
+                if (GetFocus() == st->btnCancel) { st->done = true; return 0; }
+                st->opts.range.EnsureValidCustomDates();
+                st->accepted = true;
+                st->done = true;
+                return 0;
+            }
             break;
         case WM_CLOSE: st->done = true; return 0;
     }
@@ -887,7 +904,7 @@ struct HealthPopState {
             HGDIOBJ of = SelectObject(memDc, res.fontHeader);
             SetTextColor(memDc, th.textPrimary);
             RECT hdrRc{ pad, S(10), cw - pad, S(30) };
-            DrawTextW(memDc, Localization::TW("Settings.DiagSection").c_str(), -1, &hdrRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(memDc, Localization::TW("Settings.DiagSection").c_str(), -1, &hdrRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
             auto drawProbeRow = [&](int y, VectorIconId icon, const std::wstring& title, bool enabled, bool connected, const std::wstring& status, const std::wstring& sub) {
                 RECT card{ pad, y, cw - pad, y + S(52) };
@@ -899,22 +916,22 @@ struct HealthPopState {
                 SelectObject(memDc, res.fontMedium);
                 SetTextColor(memDc, (!enabled || connected) ? th.textPrimary : th.dangerFg);
                 std::wstring line1 = title + L"  ·  " + status;
-                DrawTextW(memDc, line1.c_str(), -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                DrawTextW(memDc, line1.c_str(), -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
                 RECT t2{ card.left + S(30), card.top + S(26), card.right - S(10), card.bottom - S(6) };
                 SelectObject(memDc, res.fontSmall);
                 SetTextColor(memDc, th.textSecondary);
-                DrawTextW(memDc, sub.c_str(), -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                DrawTextW(memDc, sub.c_str(), -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             };
 
-            std::wstring pSub = summary.proxyHealth.usingWebSocket ? L"WebSocket Stream" : L"HTTP Polling";
+            std::wstring pSub = Localization::TW(summary.proxyHealth.usingWebSocket ? "HealthPop.WsStream" : "HealthPop.HttpPoll");
             if (!summary.proxyHealth.kernelVersion.empty()) {
-                pSub += L"  ·  Core " + Utf8ToWide(summary.proxyHealth.kernelVersion);
+                pSub += L"  ·  " + Localization::TW("Diag.Core") + L" " + Utf8ToWide(summary.proxyHealth.kernelVersion);
             }
             drawProbeRow(S(38), VectorIconId::Plug, Localization::TW("Status.Proxy"), summary.proxyEnabled, summary.proxyConnected, Utf8ToWide(summary.proxyStatus), pSub);
 
-            std::wstring eSub = L"Dropped: " + std::to_wstring(summary.etwHealth.droppedEvents) +
-                                L"  ·  Dedup Excluded: " + FormatBytesW(summary.totalExcludedEtwBytes);
+            std::wstring eSub = Localization::TW("Diag.Dropped") + L": " + std::to_wstring(summary.etwHealth.droppedEvents) +
+                                L"  ·  " + Localization::TW("Diag.DedupExcluded") + L": " + FormatBytesW(summary.totalExcludedEtwBytes);
             drawProbeRow(S(98), VectorIconId::Activity, Localization::TW("Status.Etw"), summary.etwEnabled, summary.etwConnected, Utf8ToWide(summary.etwStatus), eSub);
 
             for (size_t i = 0; i < btns.size(); ++i) {
@@ -922,7 +939,7 @@ struct HealthPopState {
                 DrawRoundRectAA(g, btns[i].rc, 4.0f * sf, ToGpColor(hov ? th.bgHover : th.bgSurface), ToGpColor(th.borderStrong), 1.0f);
                 SelectObject(memDc, res.fontSmall);
                 SetTextColor(memDc, th.textPrimary);
-                DrawTextW(memDc, btns[i].text.c_str(), -1, const_cast<LPRECT>(&btns[i].rc), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                DrawTextW(memDc, btns[i].text.c_str(), -1, const_cast<LPRECT>(&btns[i].rc), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             }
             SelectObject(memDc, of);
         }
@@ -1042,12 +1059,48 @@ void ShowRuleBuilderDialog(
     bool hasInPortChip = ctx.inboundPort > 0;
     bool hasRootChip = !st.rootDomain.empty();
     bool hasFullHostChip = !st.rootDomain.empty() && st.rootDomain != ToLowerAscii(TrimAscii(ctx.host));
-    bool hasChips = hasRootChip || ProxyRuleGenerator::IsUsableValue(ctx.process) ||
-                    ProxyRuleGenerator::IsUsableValue(ctx.destIp) || ctx.destPort > 0 ||
-                    hasSrcIpChip || hasInPortChip;
 
     int clientW = S(600);
-    int clientH = S((hasChips ? 396 : 350) + (st.processProxyActive ? 46 : 0));
+    int pad = S(22), chipH = S(30), chipGap = S(8), chipRowGap = S(8);
+
+    struct ChipSpec { const char* key; int id; int minW; int w = 0; int row = 0; int x = 0; };
+    std::vector<ChipSpec> chipSpecs;
+    if (hasRootChip) chipSpecs.push_back({ "RuleDlg.ChipRoot", IDC_R_CHIP_ROOT, S(84) });
+    if (hasFullHostChip) chipSpecs.push_back({ "RuleDlg.ChipHost", IDC_R_CHIP_HOST, S(92) });
+    if (ProxyRuleGenerator::IsUsableValue(ctx.process)) chipSpecs.push_back({ "RuleDlg.ChipProcess", IDC_R_CHIP_PROC, S(82) });
+    if (ProxyRuleGenerator::IsUsableValue(ctx.destIp)) chipSpecs.push_back({ "RuleDlg.ChipIp", IDC_R_CHIP_IP, S(88) });
+    if (ctx.destPort > 0) chipSpecs.push_back({ "RuleDlg.ChipPort", IDC_R_CHIP_PORT, S(72) });
+    if (hasSrcIpChip) chipSpecs.push_back({ "RuleDlg.ChipSrcIp", IDC_R_CHIP_SRCIP, S(82) });
+    if (hasInPortChip) chipSpecs.push_back({ "RuleDlg.ChipInPort", IDC_R_CHIP_INPORT, S(82) });
+
+    int chipRows = 0;
+    if (!chipSpecs.empty()) {
+        HDC measDc = GetDC(owner);
+        HGDIOBJ measOldF = measDc ? SelectObject(measDc, st.res.fontRegular) : nullptr;
+        int cx = pad;
+        int curRow = 0;
+        for (auto& cs : chipSpecs) {
+            std::wstring lbl = Localization::TW(cs.key);
+            SIZE sz{ cs.minW, S(16) };
+            if (measDc) GetTextExtentPoint32W(measDc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
+            cs.w = std::max<int>(cs.minW, static_cast<int>(sz.cx) + S(28));
+            if (cx > pad && cx + cs.w > clientW - pad) {
+                ++curRow;
+                cx = pad;
+            }
+            cs.row = curRow;
+            cs.x = cx;
+            cx += cs.w + chipGap;
+        }
+        if (measDc) {
+            if (measOldF) SelectObject(measDc, measOldF);
+            ReleaseDC(owner, measDc);
+        }
+        chipRows = curRow + 1;
+    }
+
+    int chipsTotalH = chipRows > 0 ? (chipRows * chipH + (chipRows - 1) * chipRowGap + S(14)) : 0;
+    int clientH = S(350) + chipsTotalH;
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
     SIZE wndSz = CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
@@ -1064,37 +1117,14 @@ void ShowRuleBuilderDialog(
         return c;
     };
 
-    HDC measDc = GetDC(dlg);
-    HGDIOBJ measOldF = measDc ? SelectObject(measDc, st.res.fontRegular) : nullptr;
-    auto measureBtnW = [&](const std::wstring& txt, int minW) {
-        SIZE sz{ minW, S(16) };
-        if (measDc) GetTextExtentPoint32W(measDc, txt.c_str(), static_cast<int>(txt.size()), &sz);
-        return std::max<int>(minW, static_cast<int>(sz.cx) + S(28));
-    };
-
-    int pad = S(22), y = S(18), chipX = pad, chipH = S(30), chipGap = S(8);
-    auto placeChip = [&](const char* key, int id, int minW) {
-        std::wstring lbl = Localization::TW(key);
-        int bw = measureBtnW(lbl, minW);
-        if (chipX + bw <= clientW - pad) {
-            mkCtrl(L"BUTTON", lbl.c_str(), BS_OWNERDRAW, 0, chipX, y, bw, chipH, id);
-            chipX += bw + chipGap;
-        }
-    };
-    if (hasRootChip) placeChip("RuleDlg.ChipRoot", IDC_R_CHIP_ROOT, S(84));
-    if (hasFullHostChip) placeChip("RuleDlg.ChipHost", IDC_R_CHIP_HOST, S(92));
-    if (ProxyRuleGenerator::IsUsableValue(ctx.process)) placeChip("RuleDlg.ChipProcess", IDC_R_CHIP_PROC, S(82));
-    if (ProxyRuleGenerator::IsUsableValue(ctx.destIp)) placeChip("RuleDlg.ChipIp", IDC_R_CHIP_IP, S(88));
-    if (ctx.destPort > 0) placeChip("RuleDlg.ChipPort", IDC_R_CHIP_PORT, S(72));
-    if (hasSrcIpChip) placeChip("RuleDlg.ChipSrcIp", IDC_R_CHIP_SRCIP, S(82));
-    if (hasInPortChip) placeChip("RuleDlg.ChipInPort", IDC_R_CHIP_INPORT, S(82));
-    if (measDc) {
-        if (measOldF) SelectObject(measDc, measOldF);
-        ReleaseDC(dlg, measDc);
+    int y = S(18);
+    for (const auto& cs : chipSpecs) {
+        std::wstring lbl = Localization::TW(cs.key);
+        mkCtrl(L"BUTTON", lbl.c_str(), BS_OWNERDRAW, 0, cs.x, y + cs.row * (chipH + chipRowGap), cs.w, chipH, cs.id);
     }
-    if (hasChips) y += S(44);
+    y += chipsTotalH;
 
-    int lblW = S(124), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, rowH = S(38);
+    int lblW = S(132), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, rowH = S(38);
     mkCtrl(L"STATIC", Localization::TW("RuleDlg.Kernel").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(26), 0);
     st.cmbKernel = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, ctrlX, y, ctrlW, S(160), IDC_R_KERNEL);
     SendMessageW(st.cmbKernel, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Clash / Mihomo (YAML)"));
@@ -1124,11 +1154,6 @@ void ShowRuleBuilderDialog(
     mkCtrl(L"STATIC", Localization::TW("RuleDlg.Target").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(26), 0);
     st.cmbTarget = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP, 0, ctrlX, y, ctrlW, S(180), IDC_R_TARGET);
     y += rowH + S(4);
-
-    if (st.processProxyActive) {
-        st.lblPpWarn = mkCtrl(L"STATIC", L"", SS_LEFT, 0, pad, y, clientW - pad * 2, S(40), 0, st.res.fontSmall);
-        y += S(46);
-    }
 
     mkCtrl(L"STATIC", Localization::TW("RuleDlg.Preview").c_str(), SS_LEFT, 0, pad, y, ctrlW, S(22), 0, st.res.fontMedium);
     y += S(24);
@@ -1172,8 +1197,8 @@ bool ShowWatchRuleDialog(HINSTANCE hInst, HWND owner, const WatchRule& initialRu
     st.res.Init(dpi, th.bgCanvas, th.bgSurface, th.bgSurfaceAlt, th.bgMuted);
     auto S = [&](int px) { return st.res.S(px); };
 
-    int clientW = S(520);
-    int clientH = S(506);
+    int clientW = S(556);
+    int clientH = S(524);
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
     SIZE wndSz = CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
@@ -1190,18 +1215,18 @@ bool ShowWatchRuleDialog(HINSTANCE hInst, HWND owner, const WatchRule& initialRu
         return c;
     };
 
-    int pad = S(22), lblW = S(122), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, y = S(16), rowH = S(37);
-    auto addEditRow = [&](const char* lblKey, const std::string& val, const wchar_t* cue, int id) {
+    int pad = S(22), lblW = S(146), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, y = S(16), rowH = S(37);
+    auto addEditRow = [&](const char* lblKey, const std::string& val, const std::wstring& cue, int id) {
         mkCtrl(L"STATIC", Localization::TW(lblKey).c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(30), 0);
         HWND e = CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(val).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(30), id);
-        if (cue) SendMessageW(e, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
+        if (!cue.empty()) SendMessageW(e, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue.c_str()));
         y += rowH;
         return e;
     };
 
-    st.edtName     = addEditRow("WatchDlg.Name",     initialRule.name,                 L"e.g. API Gateway",            IDC_W_NAME);
-    st.edtIp       = addEditRow("WatchDlg.Ip",       initialRule.ipOrCidr,             L"198.51.100.0/24, 10.0.0.1",   IDC_W_IP);
-    st.edtPort     = addEditRow("WatchDlg.Port",     initialRule.portSpec,             L"443, 8000-9000",              IDC_W_PORT);
+    st.edtName     = addEditRow("WatchDlg.Name",     initialRule.name,                 Localization::TW("WatchDlg.CueName"),     IDC_W_NAME);
+    st.edtIp       = addEditRow("WatchDlg.Ip",       initialRule.ipOrCidr,             L"198.51.100.0/24, 10.0.0.1",             IDC_W_IP);
+    st.edtPort     = addEditRow("WatchDlg.Port",     initialRule.portSpec,             L"443, 8000-9000",                        IDC_W_PORT);
 
     mkCtrl(L"STATIC", Localization::TW("WatchDlg.Protocol").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(24), 0);
     st.cmbProto = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ctrlX, y, S(130), S(120), IDC_W_PROTO);
@@ -1211,24 +1236,19 @@ bool ShowWatchRuleDialog(HINSTANCE hInst, HWND owner, const WatchRule& initialRu
     SendMessageW(st.cmbProto, CB_SETCURSEL, EqualsIgnoreCase(initialRule.protocol, "TCP") ? 1 : (EqualsIgnoreCase(initialRule.protocol, "UDP") ? 2 : 0), 0);
     y += rowH;
 
-    st.edtProc     = addEditRow("WatchDlg.Process",  initialRule.processFilter,        L"chrome.exe, node.exe",        IDC_W_PROC);
-    st.edtHost     = addEditRow("WatchDlg.Host",     initialRule.hostFilter,           L"github.com, api.example.com", IDC_W_HOST);
-    st.edtOutbound = addEditRow("WatchDlg.Outbound", initialRule.outboundFilter,       L"DIRECT, Node-JP",             IDC_W_OUTBOUND);
-    st.edtExclProc = addEditRow("WatchDlg.ExclProc", initialRule.excludeProcessFilter, L"Optional exclude process",    IDC_W_EXCL_PROC);
-    st.edtExclHost = addEditRow("WatchDlg.ExclHost", initialRule.excludeHostFilter,    L"Optional exclude host",       IDC_W_EXCL_HOST);
+    st.edtProc     = addEditRow("WatchDlg.Process",  initialRule.processFilter,        L"chrome.exe, node.exe",                  IDC_W_PROC);
+    st.edtHost     = addEditRow("WatchDlg.Host",     initialRule.hostFilter,           L"github.com, api.example.com",           IDC_W_HOST);
+    st.edtOutbound = addEditRow("WatchDlg.Outbound", initialRule.outboundFilter,       L"DIRECT, Node-JP",                       IDC_W_OUTBOUND);
+    st.edtExclProc = addEditRow("WatchDlg.ExclProc", initialRule.excludeProcessFilter, Localization::TW("WatchDlg.CueExclProc"), IDC_W_EXCL_PROC);
+    st.edtExclHost = addEditRow("WatchDlg.ExclHost", initialRule.excludeHostFilter,    Localization::TW("WatchDlg.CueExclHost"), IDC_W_EXCL_HOST);
 
-    // 告警双列（单日 MB + 瞬时 MB/s）
     char qBuf[32]{}, rBuf[32]{};
     if (initialRule.dailyQuotaBytes > 0) std::snprintf(qBuf, sizeof(qBuf), "%.0f", initialRule.dailyQuotaBytes / (1024.0 * 1024.0));
     if (initialRule.rateAlertBps > 0) std::snprintf(rBuf, sizeof(rBuf), "%.1f", initialRule.rateAlertBps / (1024.0 * 1024.0));
 
-    int halfW = (ctrlW - S(10)) / 2;
-    mkCtrl(L"STATIC", Localization::TW("WatchDlg.QuotaMb").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(30), 0);
-    st.edtQuotaMb = CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(qBuf).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, halfW, S(30), IDC_W_QUOTA);
-    SendMessageW(st.edtQuotaMb, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"0 = Off"));
-    st.edtRateMbps = CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(rBuf).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX + halfW + S(10), y, ctrlW - halfW - S(10), S(30), IDC_W_RATE);
-    SendMessageW(st.edtRateMbps, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"MB/s (0 = Off)"));
-    y += rowH;
+    std::wstring cueOff = Localization::TW("WatchDlg.CueOff");
+    st.edtQuotaMb  = addEditRow("WatchDlg.QuotaMb",  qBuf, cueOff, IDC_W_QUOTA);
+    st.edtRateMbps = addEditRow("WatchDlg.RateMbps", rBuf, cueOff, IDC_W_RATE);
 
     st.chkEnabled = mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Enabled").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, S(190), S(26), IDC_W_ENABLED);
     SendMessageW(st.chkEnabled, BM_SETCHECK, initialRule.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1238,7 +1258,7 @@ bool ShowWatchRuleDialog(HINSTANCE hInst, HWND owner, const WatchRule& initialRu
     mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Save").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(92), y, S(92), S(34), IDC_W_SAVE);
 
     CenterDlgOnOwner(dlg, owner, wndSz.cx, wndSz.cy);
-    RunModal(owner, dlg, st.done);
+    if (!RunModal(owner, dlg, st.done)) return false;
     if (st.accepted) { outRule = std::move(st.result); return true; }
     return false;
 }
@@ -1293,7 +1313,7 @@ bool ShowExportDialog(HINSTANCE hInst, HWND owner, ProbeMode probeMode, const Ex
     RECT crc{}; GetClientRect(dlg, &crc);
     st.BuildLayout(crc.right - crc.left, crc.bottom - crc.top);
     CenterDlgOnOwner(dlg, owner, wndSz.cx, wndSz.cy);
-    RunModal(owner, dlg, st.done);
+    if (!RunModal(owner, dlg, st.done)) return false;
     if (st.accepted) { outOptions = st.opts; return true; }
     return false;
 }
@@ -1336,11 +1356,24 @@ HealthPopupAction ShowProbeHealthPopup(HINSTANCE hInst, HWND owner, const RECT& 
     UpdateWindow(popup);
 
     MSG msg{};
-    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    bool gotQuit = false;
+    int quitCode = 0;
+    while (!st.done) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            gotQuit = true;
+            quitCode = static_cast<int>(msg.wParam);
+            break;
+        }
+        if (gm < 0) break;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     if (IsWindow(popup)) DestroyWindow(popup);
+    if (gotQuit) {
+        PostQuitMessage(quitCode);
+        return HealthPopupAction::None;
+    }
     return st.action;
 }
 
@@ -1382,8 +1415,7 @@ std::wstring BuildClashListenerYamlSnippetW(const std::string& groupName, int po
     std::string listenerName = "TrafficLens-" + SanitizeClashListenerSlug(groupName);
     int usePort = (port >= 1 && port <= 65535) ? port : 7895;
     std::string targetGrp = TrimAscii(clashProxyGroup);
-    std::string yaml = Localization::T(targetGrp.empty() ? "Redirect.ListenerYamlHeaderDefault" : "Redirect.ListenerYamlHeaderBound");
-    yaml +=
+    std::string yaml =
         "listeners:\r\n"
         "  - name: " + listenerName + "\r\n"
         "    type: socks\r\n"
@@ -1391,13 +1423,7 @@ std::wstring BuildClashListenerYamlSnippetW(const std::string& groupName, int po
         "    listen: 127.0.0.1\r\n"
         "    udp: true\r\n";
     if (!targetGrp.empty()) {
-        yaml += "    proxy: " + targetGrp + "\r\n\r\n"
-                "# rules:\r\n"
-                "#   - IN-NAME," + listenerName + "," + targetGrp + "\r\n";
-    } else {
-        yaml += "    # proxy: Proxies\r\n\r\n"
-                "# rules:\r\n"
-                "#   - IN-NAME," + listenerName + ",Proxies\r\n";
+        yaml += "    proxy: " + targetGrp + "\r\n";
     }
     return Utf8ToWide(yaml);
 }
@@ -1430,7 +1456,6 @@ struct PpGroupDlgState {
     HWND edtName = nullptr;
     HWND edtPort = nullptr;
     HWND cmbClashGroup = nullptr;
-    HWND lblHint = nullptr;
     HWND lblListeners = nullptr;
     HWND chkEnabled = nullptr;
     HWND edtNote = nullptr;
@@ -1488,7 +1513,7 @@ LRESULT CALLBACK PpGroupDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             HDC hdc = reinterpret_cast<HDC>(wParam);
             HWND ctl = reinterpret_cast<HWND>(lParam);
             SetBkColor(hdc, th.bgCanvas);
-            SetTextColor(hdc, (ctl && (ctl == st->lblHint || ctl == st->lblListeners)) ? th.textSecondary : th.textPrimary);
+            SetTextColor(hdc, (ctl && ctl == st->lblListeners) ? th.textSecondary : th.textPrimary);
             return reinterpret_cast<LRESULT>(st->res.brCanvas);
         }
         case WM_COMMAND: {
@@ -1801,7 +1826,7 @@ bool ShowRunningProcessPickerDialog(
     st.res.Init(dpi, th.bgCanvas, th.bgSurface, th.bgSurfaceAlt, th.bgMuted);
     auto S = [&](int px) { return st.res.S(px); };
 
-    int clientW = S(660);
+    int clientW = S(680);
     int clientH = S(460);
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
@@ -1849,70 +1874,41 @@ bool ShowRunningProcessPickerDialog(
     };
     addCol(0, "ProcPickerDlg.ColName", S(176), LVCFMT_LEFT);
     addCol(1, "ProcPickerDlg.ColPid",  S(68),  LVCFMT_RIGHT);
-    addCol(2, "ProcPickerDlg.ColPath", S(356), LVCFMT_LEFT);
+    addCol(2, "ProcPickerDlg.ColPath", S(376), LVCFMT_LEFT);
 
     int by = clientH - pad - btnH;
-    int bw1 = S(124), bw2 = S(124), bw3 = S(124), bcW = S(84);
-    mkCtrl(L"BUTTON", Localization::TW("ProcPickerDlg.UseName").c_str(), BS_OWNERDRAW | WS_TABSTOP, pad, by, bw1, btnH, IDC_RP_USE_NAME);
-    mkCtrl(L"BUTTON", Localization::TW("ProcPickerDlg.UsePath").c_str(), BS_OWNERDRAW | WS_TABSTOP, pad + bw1 + S(8), by, bw2, btnH, IDC_RP_USE_PATH);
-    mkCtrl(L"BUTTON", Localization::TW("ProcPickerDlg.UseDir").c_str(),  BS_OWNERDRAW | WS_TABSTOP, pad + bw1 + bw2 + S(16), by, bw3, btnH, IDC_RP_USE_DIR);
-    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Cancel").c_str(),       BS_OWNERDRAW | WS_TABSTOP, clientW - pad - bcW, by, bcW, btnH, IDC_RP_CANCEL);
+    std::wstring txtUseName = Localization::TW("ProcPickerDlg.UseName");
+    std::wstring txtUsePath = Localization::TW("ProcPickerDlg.UsePath");
+    std::wstring txtUseDir  = Localization::TW("ProcPickerDlg.UseDir");
+    std::wstring txtCancel  = Localization::TW("WatchDlg.Cancel");
+    HDC btnDc = GetDC(dlg);
+    HGDIOBJ btnOldF = btnDc ? SelectObject(btnDc, st.res.fontSmall) : nullptr;
+    auto measureSmallBtn = [&](const std::wstring& s, int minW) {
+        SIZE sz{ minW, S(16) };
+        if (btnDc) GetTextExtentPoint32W(btnDc, s.c_str(), static_cast<int>(s.size()), &sz);
+        return std::max<int>(minW, static_cast<int>(sz.cx) + S(26));
+    };
+    int bw1 = measureSmallBtn(txtUseName, S(136));
+    int bw2 = measureSmallBtn(txtUsePath, S(124));
+    int bw3 = measureSmallBtn(txtUseDir,  S(124));
+    int bcW = measureSmallBtn(txtCancel,  S(84));
+    if (btnDc) {
+        if (btnOldF) SelectObject(btnDc, btnOldF);
+        ReleaseDC(dlg, btnDc);
+    }
+    mkCtrl(L"BUTTON", txtUseName.c_str(), BS_OWNERDRAW | WS_TABSTOP, pad, by, bw1, btnH, IDC_RP_USE_NAME);
+    mkCtrl(L"BUTTON", txtUsePath.c_str(), BS_OWNERDRAW | WS_TABSTOP, pad + bw1 + S(8), by, bw2, btnH, IDC_RP_USE_PATH);
+    mkCtrl(L"BUTTON", txtUseDir.c_str(),  BS_OWNERDRAW | WS_TABSTOP, pad + bw1 + bw2 + S(16), by, bw3, btnH, IDC_RP_USE_DIR);
+    mkCtrl(L"BUTTON", txtCancel.c_str(),  BS_OWNERDRAW | WS_TABSTOP, clientW - pad - bcW, by, bcW, btnH, IDC_RP_CANCEL);
 
     st.ReloadProcesses();
     SetFocus(st.edtSearch);
     CenterDlgOnOwner(dlg, owner, wndSz.cx, wndSz.cy);
-    RunModal(owner, dlg, st.done);
+    if (!RunModal(owner, dlg, st.done)) return false;
     if (st.accepted) {
         outMode = st.chosenMode;
         outTarget = std::move(st.chosenTarget);
         return true;
-    }
-    return false;
-}
-
-bool IsVersionedOrVolatilePath(const std::string& rawPath, ProcessProxyMatchMode mode) {
-    if (mode == ProcessProxyMatchMode::ProcessName) return false;
-    std::string p = ToLowerAscii(TrimAscii(rawPath));
-    if (p.empty()) return false;
-    for (char& ch : p) {
-        if (ch == '/') ch = '\\';
-    }
-    if (p.find("\\windowsapps\\") != std::string::npos ||
-        p.find("\\temp\\") != std::string::npos ||
-        p.find("\\_mei") != std::string::npos) {
-        return true;
-    }
-    size_t pos = p.find("\\app-");
-    if (pos != std::string::npos && pos + 5 < p.size() && std::isdigit(static_cast<unsigned char>(p[pos + 5]))) {
-        return true;
-    }
-    // 识别形如 \134.0.6998.89\ 或 \2.3.1\ 的多段版本号目录
-    size_t start = 0;
-    while (start < p.size()) {
-        size_t sep = p.find('\\', start);
-        std::string_view seg = (sep == std::string::npos)
-            ? std::string_view(p).substr(start)
-            : std::string_view(p).substr(start, sep - start);
-        if (seg.size() >= 5 && std::isdigit(static_cast<unsigned char>(seg.front()))) {
-            int dots = 0;
-            bool validVer = true;
-            bool prevDot = false;
-            for (char c : seg) {
-                if (c == '.') {
-                    if (prevDot) { validVer = false; break; }
-                    ++dots;
-                    prevDot = true;
-                } else if (std::isdigit(static_cast<unsigned char>(c))) {
-                    prevDot = false;
-                } else {
-                    validVer = false;
-                    break;
-                }
-            }
-            if (validVer && !prevDot && dots >= 2) return true;
-        }
-        if (sep == std::string::npos) break;
-        start = sep + 1;
     }
     return false;
 }
@@ -1945,7 +1941,6 @@ struct PpRuleDlgState {
     HWND cmbAction = nullptr;
     HWND cmbMode = nullptr;
     HWND edtTarget = nullptr;
-    HWND lblPathWarn = nullptr;
     HWND chkTcp = nullptr;
     HWND chkUdp = nullptr;
     HWND chkDns = nullptr;
@@ -1960,17 +1955,6 @@ struct PpRuleDlgState {
         if (chkTcp) EnableWindow(chkTcp, isProxy ? TRUE : FALSE);
         if (chkUdp) EnableWindow(chkUdp, isProxy ? TRUE : FALSE);
         if (chkDns) EnableWindow(chkDns, isProxy ? TRUE : FALSE);
-    }
-
-    void UpdatePathAdvisory() {
-        if (!lblPathWarn) return;
-        int m = cmbMode ? static_cast<int>(SendMessageW(cmbMode, CB_GETCURSEL, 0, 0)) : 0;
-        auto mode = static_cast<ProcessProxyMatchMode>(std::clamp(m, 0, 2));
-        std::string target = edtTarget ? TrimAscii(WideToUtf8(GetCtrlTextW(edtTarget))) : std::string{};
-        bool warn = IsVersionedOrVolatilePath(target, mode);
-        SetWindowTextW(lblPathWarn, warn ? Localization::TW("RedirectDlg.VersionedPathWarn").c_str() : L"");
-        ShowWindow(lblPathWarn, warn ? SW_SHOW : SW_HIDE);
-        InvalidateRect(lblPathWarn, nullptr, TRUE);
     }
 };
 
@@ -2047,9 +2031,8 @@ LRESULT CALLBACK PpRuleDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         case WM_CTLCOLORBTN:
         case WM_CTLCOLORDLG: {
             HDC hdc = reinterpret_cast<HDC>(wParam);
-            HWND ctl = reinterpret_cast<HWND>(lParam);
             SetBkColor(hdc, th.bgCanvas);
-            SetTextColor(hdc, (ctl && ctl == st->lblPathWarn) ? th.warnFg : th.textPrimary);
+            SetTextColor(hdc, th.textPrimary);
             return reinterpret_cast<LRESULT>(st->res.brCanvas);
         }
         case WM_COMMAND: {
@@ -2058,11 +2041,6 @@ LRESULT CALLBACK PpRuleDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             if (HandleModernDlgEditFocus(hwnd, code, reinterpret_cast<HWND>(lParam), st->inputs)) return 0;
             if (id == IDC_PP_ACTION && code == CBN_SELCHANGE) {
                 st->SyncActionEnableState();
-                return 0;
-            }
-            if ((id == IDC_PP_MODE && code == CBN_SELCHANGE) ||
-                (id == IDC_PP_TARGET && code == EN_CHANGE)) {
-                st->UpdatePathAdvisory();
                 return 0;
             }
             if (id == IDC_PP_BROWSE_EXE) {
@@ -2084,7 +2062,6 @@ LRESULT CALLBACK PpRuleDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         SendMessageW(st->cmbMode, CB_SETCURSEL, 1, 0);
                         SetWindowTextW(st->edtTarget, fileBuf);
                     }
-                    st->UpdatePathAdvisory();
                 }
                 return 0;
             }
@@ -2093,7 +2070,6 @@ LRESULT CALLBACK PpRuleDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 if (PickFolderPathModern(hwnd, folder) && !folder.empty()) {
                     SendMessageW(st->cmbMode, CB_SETCURSEL, 2, 0);
                     SetWindowTextW(st->edtTarget, folder.c_str());
-                    st->UpdatePathAdvisory();
                 }
                 return 0;
             }
@@ -2105,7 +2081,6 @@ LRESULT CALLBACK PpRuleDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     if (ShowRunningProcessPickerDialog(st->hInst, hwnd, coord, pickedMode, pickedTarget)) {
                         SendMessageW(st->cmbMode, CB_SETCURSEL, static_cast<WPARAM>(pickedMode), 0);
                         SetWindowTextW(st->edtTarget, Utf8ToWide(pickedTarget).c_str());
-                        st->UpdatePathAdvisory();
                     }
                 }
                 return 0;
@@ -2188,8 +2163,8 @@ bool ShowProcessProxyGroupDialog(
     auto S = [&](int px) { return st.res.S(px); };
 
     bool hasListeners = !clashListeners.empty();
-    int clientW = S(516);
-    int clientH = S(hasListeners ? 352 : 328);
+    int clientW = S(548);
+    int clientH = S(hasListeners ? 302 : 278);
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
     SIZE wndSz = CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
@@ -2206,7 +2181,7 @@ bool ShowProcessProxyGroupDialog(
         return c;
     };
 
-    int pad = S(22), lblW = S(96), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, y = S(20);
+    int pad = S(22), lblW = S(124), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, y = S(20);
 
     std::wstring initName = (initialGroup.name.empty() && initialGroup.id == ProcessProxyConfig::kDefaultGroupId)
         ? Localization::TW("Redirect.DefaultGroup")
@@ -2222,10 +2197,7 @@ bool ShowProcessProxyGroupDialog(
     mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.SocksPort").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(30), 0);
     st.edtPort = CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, initPort.c_str(), ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP, ctrlX, y, ctrlW, S(30), IDC_PPG_PORT);
     SendMessageW(st.edtPort, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("RedirectGroupDlg.SocksPortCue").c_str()));
-    y += S(32);
-
-    st.lblHint = mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.SocksPortHint").c_str(), SS_LEFT | SS_CENTERIMAGE, ctrlX, y, ctrlW, S(20), 0, st.res.fontSmall);
-    y += S(26);
+    y += S(40);
 
     mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.ClashGroup").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
     st.cmbClashGroup = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(160), IDC_PPG_CLASH_GROUP);
@@ -2273,7 +2245,7 @@ bool ShowProcessProxyGroupDialog(
     SendMessageW(st.edtName, EM_SETSEL, 0, -1);
 
     CenterDlgOnOwner(dlg, owner, wndSz.cx, wndSz.cy);
-    RunModal(owner, dlg, st.done);
+    if (!RunModal(owner, dlg, st.done)) return false;
     if (st.accepted) {
         outGroup = std::move(st.result);
         return true;
@@ -2312,8 +2284,8 @@ bool ShowProcessProxyRuleDialog(
     auto S = [&](int px) { return st.res.S(px); };
 
     bool showGroupRow = !st.groups.empty();
-    int clientW = S(580);
-    int clientH = S(showGroupRow ? 486 : 448);
+    int clientW = S(612);
+    int clientH = S(showGroupRow ? 434 : 396);
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
     SIZE wndSz = CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
@@ -2330,7 +2302,7 @@ bool ShowProcessProxyRuleDialog(
         return c;
     };
 
-    int pad = S(22), lblW = S(96), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, y = S(18);
+    int pad = S(22), lblW = S(124), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, y = S(18);
 
     if (showGroupRow) {
         mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Group").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
@@ -2369,7 +2341,7 @@ bool ShowProcessProxyRuleDialog(
     y += S(36);
 
     int bx = ctrlX;
-    int bExeW = S(106), bDirW = S(110), bRunW = S(132), bGap = S(8);
+    int bExeW = S(106), bDirW = S(114), bRunW = S(148), bGap = S(8);
     mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.BrowseExe").c_str(), BS_OWNERDRAW | WS_TABSTOP, bx, y, bExeW, S(28), IDC_PP_BROWSE_EXE);
     bx += bExeW + bGap;
     mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.BrowseDir").c_str(), BS_OWNERDRAW | WS_TABSTOP, bx, y, bDirW, S(28), IDC_PP_BROWSE_DIR);
@@ -2377,9 +2349,6 @@ bool ShowProcessProxyRuleDialog(
     if (st.coordinator) {
         mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.PickRunning").c_str(), BS_OWNERDRAW | WS_TABSTOP, bx, y, bRunW, S(28), IDC_PP_PICK_RUNNING);
     }
-    y += S(34);
-
-    st.lblPathWarn = mkCtrl(L"STATIC", L"", SS_LEFT, ctrlX, y, ctrlW, S(34), 0, st.res.fontSmall);
     y += S(38);
 
     mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Protocols").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(24), 0);
@@ -2410,10 +2379,9 @@ bool ShowProcessProxyRuleDialog(
     mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Save").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(92), y, S(92), S(34), IDC_PP_SAVE);
 
     st.SyncActionEnableState();
-    st.UpdatePathAdvisory();
 
     CenterDlgOnOwner(dlg, owner, wndSz.cx, wndSz.cy);
-    RunModal(owner, dlg, st.done);
+    if (!RunModal(owner, dlg, st.done)) return false;
     if (st.accepted) {
         outRule = std::move(st.result);
         return true;

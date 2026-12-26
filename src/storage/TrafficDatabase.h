@@ -35,7 +35,8 @@ public:
         const std::string& scope,
         const std::string& searchKeyword = {},
         const DrillFilter& drill = {},
-        int limit = 50) const;
+        int limit = 50,
+        const std::string& levelFilter = {}) const;
 
     // 针对尚未留存秒级事件明细的历史小时桶，返回按小时倒序的活跃时段回退记录
     std::vector<ConnectionEventRow> QueryHourlyFallbackEventsEpoch(
@@ -163,8 +164,9 @@ private:
     mutable std::unordered_map<std::string, int64_t> dimInTypeCache_;
 
     void OpenAndInitializeLocked();
-    bool CheckIntegrityLocked();
+    int CheckIntegrityLocked(); // 1=ok, 0=corrupt, -1=transient error/busy
     void QuarantineCorruptDbLocked();
+    void PruneOrphanDimensionsLocked();
     void CreateV3TablesLocked();
     void MigrateFromV1IfNeededLocked();
     void MigrateFromV2IfNeededLocked();

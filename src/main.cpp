@@ -113,15 +113,27 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     // 若已启用进程透明代理但手动以标准用户启动，自动请求管理员提权重启（登录自启则由最高权限计划任务静默完成，无 UAC 弹窗）
     if (!selfTestSmoke && !noAutoElevate && initialConfig.processProxy.enabled && !EtwNetworkProbe::IsAdministrator()) {
-        wchar_t exePath[MAX_PATH]{};
-        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+        std::wstring exePath;
+        DWORD cap = 512;
+        while (cap <= 32768) {
+            std::wstring buf(cap, L'\0');
+            DWORD len = GetModuleFileNameW(nullptr, buf.data(), cap);
+            if (len == 0) break;
+            if (len < cap - 1) {
+                buf.resize(len);
+                exePath = std::move(buf);
+                break;
+            }
+            cap *= 2;
+        }
+        if (!exePath.empty()) {
             std::wstring params = L"--wait-mutex --no-auto-elevate";
             if (startMinimized) params += L" --minimized";
             if (!dataDirOverride.empty()) params += L" --data-dir \"" + dataDirOverride + L"\"";
             SHELLEXECUTEINFOW sei{};
             sei.cbSize = sizeof(sei);
             sei.lpVerb = L"runas";
-            sei.lpFile = exePath;
+            sei.lpFile = exePath.c_str();
             sei.lpParameters = params.c_str();
             sei.nShow = SW_SHOWNORMAL;
             if (ShellExecuteExW(&sei)) {
@@ -153,7 +165,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     ProcessIconService iconService(taskRunner);
 
     Logger::InstallCrashHandler([&]() {
-        coordinator.EmergencyFlushOnShutdown();
+        coordinator.EmergencyStopOnCrash();
     });
 
     UiSessionState uiState;
@@ -171,7 +183,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
         coordinator.SetUiActive(true);
         if (jumpNav >= 0) uiState.activeNav = jumpNav;
-        if (!mainWin) {
+        if (!mainWin || !mainWin->Hwnd() || !IsWindow(mainWin->Hwnd())) {
+            mainWin.reset();
             mainWin = std::make_unique<MainWindow>(
                 hInst,
                 coordinator,
@@ -212,10 +225,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         [&]() { ensureAndShowMainWindow(); },
         [&]() {
             explicitExit = true;
-            if (mainWin) {
-                mainWin->ForceClose();
-                mainWin.reset();
-            }
             PostQuitMessage(0);
         },
         [&]() { ensureAndShowMainWindow(5); },
@@ -275,9 +284,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
     iconService.ClearCache();
     taskRunner.Stop();
+    coordinator.SetAlertCallback({});
+    coordinator.Stop();
     tray->Shutdown();
     tray.reset();
-    coordinator.Stop();
     database.CheckpointWal(true);
     Logger::Shutdown();
 

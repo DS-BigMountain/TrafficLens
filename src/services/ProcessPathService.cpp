@@ -37,13 +37,13 @@ struct PathCacheEntry {
 
 std::mutex g_pathCacheMutex;
 std::unordered_map<std::string, PathCacheEntry> g_pathCache;
+std::unordered_map<std::string, std::chrono::steady_clock::time_point> g_negPathCache;
 std::unordered_map<std::string, std::string> g_dirtyPaths;
 std::chrono::steady_clock::time_point g_lastSnapshotTime{};
 uint64_t g_lruSeq = 0;
 std::atomic<uint64_t> g_cacheVersion{ 1 };
 
-std::mutex g_regIndexMutex;
-bool g_regIndexLoaded = false;
+std::once_flag g_regIndexOnce;
 std::unordered_map<std::string, std::wstring> g_regPathIndex;
 
 void EvictLruLocked() {
@@ -106,11 +106,26 @@ std::wstring CleanExeCommandLine(const std::wstring& rawInput) {
     for (wchar_t& ch : lower) {
         if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
     }
-    size_t exePos = lower.find(L".exe");
+    size_t exePos = std::wstring::npos;
+    size_t searchFrom = 0;
+    while (true) {
+        size_t p = lower.find(L".exe", searchFrom);
+        if (p == std::wstring::npos) break;
+        size_t after = p + 4;
+        if (after >= lower.size() || lower[after] == L' ' || lower[after] == L'\t' ||
+            lower[after] == L'"' || lower[after] == L',' || lower[after] == L'\'') {
+            exePos = p;
+            break;
+        }
+        searchFrom = after;
+    }
     if (exePos == std::wstring::npos) return {};
     s.resize(exePos + 4);
+    for (wchar_t& ch : s) {
+        if (ch == L'/') ch = L'\\';
+    }
 
-    if (s.size() < 7 || s[1] != L':' || (s[2] != L'\\' && s[2] != L'/')) return {};
+    if (s.size() < 7 || s[1] != L':' || s[2] != L'\\') return {};
     return s;
 }
 
@@ -181,10 +196,11 @@ void IndexServicesImagePaths(std::unordered_map<std::string, std::wstring>& out)
         HKEY hSvc = nullptr;
         if (RegOpenKeyExW(hRoot, subName, 0, KEY_READ, &hSvc) == ERROR_SUCCESS) {
             wchar_t valBuf[1024]{};
-            DWORD valBytes = sizeof(valBuf);
+            DWORD valBytes = sizeof(valBuf) - sizeof(wchar_t);
             DWORD type = 0;
             if (RegQueryValueExW(hSvc, L"ImagePath", nullptr, &type, reinterpret_cast<BYTE*>(valBuf), &valBytes) == ERROR_SUCCESS &&
                 (type == REG_SZ || type == REG_EXPAND_SZ)) {
+                valBuf[std::min<size_t>(valBytes / sizeof(wchar_t), 1023)] = L'\0';
                 std::wstring cleaned = CleanExeCommandLine(valBuf);
                 if (!cleaned.empty()) {
                     std::string key = ExtractExeKeyFromPathW(cleaned);
@@ -211,10 +227,11 @@ void IndexUninstallDisplayIcons(HKEY root, const wchar_t* subKey, std::unordered
         HKEY hApp = nullptr;
         if (RegOpenKeyExW(hRoot, subName, 0, KEY_READ, &hApp) == ERROR_SUCCESS) {
             wchar_t valBuf[1024]{};
-            DWORD valBytes = sizeof(valBuf);
+            DWORD valBytes = sizeof(valBuf) - sizeof(wchar_t);
             DWORD type = 0;
             if (RegQueryValueExW(hApp, L"DisplayIcon", nullptr, &type, reinterpret_cast<BYTE*>(valBuf), &valBytes) == ERROR_SUCCESS &&
                 (type == REG_SZ || type == REG_EXPAND_SZ)) {
+                valBuf[std::min<size_t>(valBytes / sizeof(wchar_t), 1023)] = L'\0';
                 std::wstring cleaned = CleanExeCommandLine(valBuf);
                 if (!cleaned.empty()) {
                     std::string key = ExtractExeKeyFromPathW(cleaned);
@@ -230,29 +247,16 @@ void IndexUninstallDisplayIcons(HKEY root, const wchar_t* subKey, std::unordered
 }
 
 void EnsureRegistryIndexLoaded() {
-    {
-        std::lock_guard<std::mutex> lock(g_regIndexMutex);
-        if (g_regIndexLoaded) return;
-    }
-
-    std::unordered_map<std::string, std::wstring> built;
-    built.reserve(1024);
-
-    IndexRegistryValueNamesAsExe(HKEY_CURRENT_USER, L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache", built);
-    IndexRegistryValueNamesAsExe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Compatibility Assistant\\Store", built);
-    IndexRegistryValueNamesAsExe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FeatureUsage\\AppSwitched", built);
-    IndexServicesImagePaths(built);
-    IndexUninstallDisplayIcons(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", built);
-    IndexUninstallDisplayIcons(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", built);
-    IndexUninstallDisplayIcons(HKEY_CURRENT_USER,  L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", built);
-
-    {
-        std::lock_guard<std::mutex> lock(g_regIndexMutex);
-        if (!g_regIndexLoaded) {
-            g_regPathIndex = std::move(built);
-            g_regIndexLoaded = true;
-        }
-    }
+    std::call_once(g_regIndexOnce, []() {
+        g_regPathIndex.reserve(1024);
+        IndexRegistryValueNamesAsExe(HKEY_CURRENT_USER, L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache", g_regPathIndex);
+        IndexRegistryValueNamesAsExe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Compatibility Assistant\\Store", g_regPathIndex);
+        IndexRegistryValueNamesAsExe(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FeatureUsage\\AppSwitched", g_regPathIndex);
+        IndexServicesImagePaths(g_regPathIndex);
+        IndexUninstallDisplayIcons(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", g_regPathIndex);
+        IndexUninstallDisplayIcons(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall", g_regPathIndex);
+        IndexUninstallDisplayIcons(HKEY_CURRENT_USER,  L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", g_regPathIndex);
+    });
 }
 
 std::wstring QueryAppPathsRegistry(HKEY rootKey, const std::wstring& exeName) {
@@ -260,11 +264,12 @@ std::wstring QueryAppPathsRegistry(HKEY rootKey, const std::wstring& exeName) {
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(rootKey, subKey.c_str(), 0, KEY_READ, &hKey) != ERROR_SUCCESS) return {};
     wchar_t buf[MAX_PATH * 2]{};
-    DWORD sz = sizeof(buf);
+    DWORD sz = sizeof(buf) - sizeof(wchar_t);
     DWORD type = 0;
     std::wstring result;
     if (RegQueryValueExW(hKey, nullptr, nullptr, &type, reinterpret_cast<BYTE*>(buf), &sz) == ERROR_SUCCESS &&
         (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        buf[std::min<size_t>(sz / sizeof(wchar_t), MAX_PATH * 2 - 1)] = L'\0';
         std::wstring cand = CleanExeCommandLine(buf);
         if (FileExistsFast(cand)) result = std::move(cand);
     }
@@ -322,6 +327,17 @@ void ProcessPathService::LoadPersistedPaths(const std::unordered_map<std::string
         EvictLruLocked();
     }
     if (changed) g_cacheVersion.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ProcessPathService::ClearCacheAndDirtyPaths() {
+    {
+        std::lock_guard<std::mutex> lock(g_pathCacheMutex);
+        g_pathCache.clear();
+        g_negPathCache.clear();
+        g_dirtyPaths.clear();
+        g_lastSnapshotTime = {};
+    }
+    g_cacheVersion.fetch_add(1, std::memory_order_relaxed);
 }
 
 std::unordered_map<std::string, std::string> ProcessPathService::DrainDirtyPaths() {
@@ -447,24 +463,46 @@ void ProcessPathService::RefreshRunningProcessCache() {
     }
 }
 
+std::wstring ProcessPathService::LookupCachedPathOnly(const std::string& processName) {
+    std::string trimmed = TrimAscii(processName);
+    if (trimmed.empty() || trimmed[0] == '<') return {};
+    std::string targetKey = NormalizeProcKey(trimmed);
+    if (targetKey.empty() || targetKey == "system" || targetKey.rfind("pid:", 0) == 0) return {};
+    std::lock_guard<std::mutex> lock(g_pathCacheMutex);
+    auto it = g_pathCache.find(targetKey);
+    if (it != g_pathCache.end()) {
+        it->second.seq = ++g_lruSeq;
+        return it->second.path;
+    }
+    return {};
+}
+
 std::wstring ProcessPathService::ResolveProcessPath(const std::string& processName) {
     std::string trimmed = TrimAscii(processName);
     if (trimmed.empty() || trimmed[0] == '<') return {};
 
     if (trimmed.find('\\') != std::string::npos || trimmed.find('/') != std::string::npos) {
         std::wstring direct = Utf8ToWide(trimmed);
+        for (wchar_t& ch : direct) {
+            if (ch == L'/') ch = L'\\';
+        }
         if (FileExistsFast(direct)) return direct;
     }
 
     std::string targetKey = NormalizeProcKey(trimmed);
     if (targetKey.empty() || targetKey == "system" || targetKey.rfind("pid:", 0) == 0) return {};
 
+    auto now = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lock(g_pathCacheMutex);
         auto it = g_pathCache.find(targetKey);
         if (it != g_pathCache.end() && FileExistsFast(it->second.path)) {
             it->second.seq = ++g_lruSeq;
             return it->second.path;
+        }
+        auto negIt = g_negPathCache.find(targetKey);
+        if (negIt != g_negPathCache.end() && negIt->second > now) {
+            return {};
         }
     }
 
@@ -505,7 +543,6 @@ std::wstring ProcessPathService::ResolveProcessPath(const std::string& processNa
 
     EnsureRegistryIndexLoaded();
     {
-        std::lock_guard<std::mutex> lock(g_regIndexMutex);
         auto it = g_regPathIndex.find(targetKey);
         if (it != g_regPathIndex.end() && FileExistsFast(it->second)) {
             std::wstring found = it->second;
@@ -556,6 +593,11 @@ std::wstring ProcessPathService::ResolveProcessPath(const std::string& processNa
         }
     }
 
+    {
+        std::lock_guard<std::mutex> lock(g_pathCacheMutex);
+        if (g_negPathCache.size() > 1024) g_negPathCache.clear();
+        g_negPathCache[targetKey] = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    }
     return {};
 }
 
@@ -573,20 +615,18 @@ void ProcessPathService::OpenProcessDirectory(HWND owner, const std::string& pro
     ShellExecuteW(owner, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
-void ProcessPathService::OpenProcessDirectoryAsync(AsyncTaskRunner& runner, HWND owner, const std::string& processName) {
-    runner.Post(TaskLane::Maintenance, [owner, processName]() {
+void ProcessPathService::OpenProcessDirectoryAsync(AsyncTaskRunner& runner, HWND /*owner*/, const std::string& processName) {
+    runner.Post(TaskLane::Maintenance, [processName]() {
         std::wstring fullPath = ResolveProcessPath(processName);
-        if (fullPath.empty()) {
-            HWND target = (owner && IsWindow(owner)) ? owner : nullptr;
-            MessageBoxW(
-                target,
-                Localization::F1W("Ctx.ProcessDirNotFound", Utf8ToWide(processName)).c_str(),
-                Localization::TW("Common.Prompt").c_str(),
-                MB_OK | MB_ICONINFORMATION);
-            return;
+        if (fullPath.empty()) return;
+        std::wstring cmdLine = L"explorer.exe /select,\"" + fullPath + L"\"";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
         }
-        std::wstring args = L"/select,\"" + fullPath + L"\"";
-        ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
     });
 }
 

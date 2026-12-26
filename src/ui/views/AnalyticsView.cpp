@@ -419,12 +419,13 @@ void AnalyticsView::CommitSearchToFilterChip(bool forceRefresh) {
     bool added = false;
     if (!next.empty()) {
         added = host_.state->drill.AddKeyword(next);
-        // 固化至可叠加筛选标签后清空输入框，便于继续叠加下一个搜索关键词
-        host_.state->analyticsSearch.clear();
-        hoveredSearchClear_ = false;
-        suppressSearchChange_ = true;
-        if (editSearch_) SetWindowTextW(editSearch_, L"");
-        suppressSearchChange_ = false;
+        if (added) {
+            host_.state->analyticsSearch.clear();
+            hoveredSearchClear_ = false;
+            suppressSearchChange_ = true;
+            if (editSearch_) SetWindowTextW(editSearch_, L"");
+            suppressSearchChange_ = false;
+        }
     }
     ResetSearchAutoExpandForQuery(next);
     if (added || forceRefresh) {
@@ -479,6 +480,7 @@ void AnalyticsView::CreateControls() {
         { Localization::TW("Col.Download"), res.S(86), LVCFMT_RIGHT },
         { Localization::TW("Col.Upload"), res.S(84), LVCFMT_RIGHT }
     });
+    hasSavedCols_ = host_.coordinator && host_.coordinator->GetConfig().columnWidths.count("analytics_v3") > 0;
     if (host_.onApplySavedColumnWidths) host_.onApplySavedColumnWidths("analytics_v3", lv_);
     if (host_.state->analyticsSort.column > 5 || host_.state->analyticsSort.column < 0) {
         host_.state->analyticsSort = { 2, false };
@@ -502,6 +504,15 @@ void AnalyticsView::CreateControls() {
 
 void AnalyticsView::SetVisible(bool visible) {
     visible_ = visible;
+    if (!visible) {
+        if (draggingLogThumb_ || draggingLogText_) {
+            draggingLogThumb_ = false;
+            draggingLogText_ = false;
+            if (GetCapture() == host_.hwnd) {
+                ReleaseCapture();
+            }
+        }
+    }
     bool logs = IsLogsMode();
     if (lv_) ShowWindow(lv_, (visible && !logs) ? SW_SHOW : SW_HIDE);
     if (lvRoute_) ShowWindow(lvRoute_, (visible && !logs) ? SW_SHOW : SW_HIDE);
@@ -770,7 +781,9 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
 
         // 日志操作按钮组（暂停/继续、最新/最早、显示历史[清空后出现]、清除），尽量贴靠首行右侧
         int pauseW = measurePillW(Localization::TW(host_.state->analyticsLogsPaused ? "Live.Resume" : "Live.Pause"), res.S(68), res.S(28));
-        int orderW = measurePillW(Localization::TW(host_.state->analyticsLogsNewestFirst ? "Audit.Logs.OrderNewest" : "Audit.Logs.OrderOldest"), res.S(82), res.S(22));
+        std::wstring orderLbl = (host_.state->analyticsLogsNewestFirst ? L"↓ " : L"↑ ")
+            + Localization::TW(host_.state->analyticsLogsNewestFirst ? "Audit.Logs.OrderNewest" : "Audit.Logs.OrderOldest");
+        int orderW = measurePillW(orderLbl, res.S(82), res.S(22));
         bool showRestore = (host_.state->analyticsLogsMinSeq > 0 || host_.state->analyticsLogsMinEpoch > 0);
         int restoreW = showRestore ? measurePillW(Localization::TW("Audit.Logs.Restore"), res.S(72), res.S(20)) : 0;
         int clearW = measurePillW(Localization::TW("Audit.Logs.Clear"), res.S(62), res.S(22));
@@ -1001,7 +1014,7 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
                 { 0.16, res.S(62),  res.S(84) }
             }, rlvW, res.dpi);
         }
-        if (lv_) {
+        if (lv_ && !hasSavedCols_) {
             VirtualListView::FitColumnsToWidth(lv_, {
                 { 0.24, res.S(132), 0 },          // Entity name
                 { 0.18, res.S(106), res.S(210) }, // Route / Direct vs Proxy
@@ -1032,7 +1045,7 @@ void AnalyticsView::RebuildBreadcrumbChips(HDC hdc) {
     int gap = res.S(8);
     int closeSz = res.S(22);
     int closePadR = res.S(5);
-    int firstRowRight = rcBreadcrumbBar_.right - clearW - res.S(10);
+    int firstRowRight = std::max<int>(rcBreadcrumbBar_.left + res.S(60), rcBreadcrumbBar_.right - clearW - res.S(10));
     int maxRight = rcBreadcrumbBar_.right;
     int rowIndex = 0;
 
@@ -1048,7 +1061,7 @@ void AnalyticsView::RebuildBreadcrumbChips(HDC hdc) {
             y += ch + rowGap;
             curLimit = maxRight;
         }
-        if (x + w > curLimit && rowIndex > 0) {
+        if (x + w > curLimit) {
             w = std::max(res.S(60), curLimit - x);
             bodyW = std::max(res.S(24), w - closeSz - closePadR);
         }
@@ -1270,22 +1283,32 @@ void AnalyticsView::RequestLogsRefresh(bool preserveScroll, bool isLiveAutoPoll)
     if (latestGen) latestGen->store(reqGen, std::memory_order_relaxed);
     auto token = host_.lifecycleToken;
 
-    host_.runner->PostLatest(TaskLane::Query, [this, reqGen, latestGen, preserveScroll, isLiveAutoPoll,
-        startEp, endEp, scope, level, search, drill, minSeq, minEpoch, newestFirst, token]() {
-        auto isStale = [&]() {
-            return !token || !token->IsAlive() || (latestGen && latestGen->load(std::memory_order_relaxed) != reqGen);
-        };
-        if (isStale()) return;
+    struct LogsPayload {
+        bool valid = false;
+        uint64_t latestSeq = 0;
+        std::vector<ProxyLogEntry> entries;
+    };
 
-        uint64_t latestSeq = host_.coordinator->GetLatestLogSeq();
-        auto entries = host_.coordinator->QueryUnifiedLogsMerged(
-            startEp, endEp, scope, level, search, drill, minSeq, minEpoch, newestFirst, 1500);
-        if (isStale()) return;
+    host_.RunGuarded(
+        TaskLane::Query,
+        true,
+        [reqGen, latestGen, startEp, endEp, scope, level, search, drill, minSeq, minEpoch, newestFirst, token](TelemetryCoordinator& coord) -> LogsPayload {
+            LogsPayload out;
+            auto isStale = [&]() {
+                return !token || !token->IsAlive() || (latestGen && latestGen->load(std::memory_order_relaxed) != reqGen);
+            };
+            if (isStale()) return out;
 
-        host_.postToUi([this, reqGen, preserveScroll, isLiveAutoPoll, latestSeq, newestFirst, entries = std::move(entries)]() mutable {
-            if (reqGen != refreshGen_ || !IsLogsMode()) return;
+            out.latestSeq = coord.GetLatestLogSeq();
+            out.entries = coord.QueryUnifiedLogsMerged(
+                startEp, endEp, scope, level, search, drill, minSeq, minEpoch, newestFirst, 1500);
+            if (isStale()) return out;
+            out.valid = true;
+            return out;
+        },
+        [this, reqGen, preserveScroll, isLiveAutoPoll, newestFirst](LogsPayload payload) mutable {
+            if (!payload.valid || reqGen != refreshGen_ || !IsLogsMode()) return;
 
-            // 若后台轮询回包时用户已下滑或点选日志项，则丢弃本次自动刷新，保持当前画面纹丝不动
             if (isLiveAutoPoll && IsLogsAutoUpdateHeld()) {
                 if (!logsHasPendingUpdates_) {
                     logsHasPendingUpdates_ = true;
@@ -1300,7 +1323,6 @@ void AnalyticsView::RequestLogsRefresh(bool preserveScroll, bool isLiveAutoPoll)
             int oldVpH = std::max(0, static_cast<int>(rcLogsViewport_.bottom - rcLogsViewport_.top));
             bool wasAtBottom = (!newestFirst && logsContentH_ > 0 && (logsScrollY_ + oldVpH >= logsContentH_ - host_.res->S(28)));
 
-            // 尝试保留已选中日志项
             uint64_t prevSelSeq = 0;
             std::string prevSelPayload;
             if (selectedLogRow_ >= 0 && selectedLogRow_ < static_cast<int>(logEntries_.size())) {
@@ -1308,8 +1330,8 @@ void AnalyticsView::RequestLogsRefresh(bool preserveScroll, bool isLiveAutoPoll)
                 prevSelPayload = logEntries_[selectedLogRow_].payload;
             }
 
-            lastFetchedLogSeq_ = latestSeq;
-            logEntries_ = std::move(entries);
+            lastFetchedLogSeq_ = payload.latestSeq;
+            logEntries_ = std::move(payload.entries);
 
             selectedLogRow_ = -1;
             if (!isLiveAutoPoll && (prevSelSeq > 0 || !prevSelPayload.empty())) {
@@ -1343,7 +1365,6 @@ void AnalyticsView::RequestLogsRefresh(bool preserveScroll, bool isLiveAutoPoll)
                 }
             }
         });
-    });
 }
 
 void AnalyticsView::RebuildLogRowLayout() {
@@ -1634,17 +1655,20 @@ RowActionTarget AnalyticsView::BuildLogRowTarget(int idx) const {
     return t;
 }
 
-void AnalyticsView::CopyLogRowToClipboard(int idx) {
-    if (idx < 0 || idx >= static_cast<int>(logEntries_.size())) return;
-    const auto& e = logEntries_[idx];
+void AnalyticsView::CopyLogEntryToClipboard(const ProxyLogEntry& e) {
     std::wstring line = FormatEventTimeShortW(e.timestampEpoch, false) + L" " + Utf8ToWide(e.level) + L"\r\n" + Utf8ToWide(e.payload);
     CopyTextToClipboard(host_.hwnd, line);
     if (host_.onShowToast) host_.onShowToast(Localization::TW("Ctx.TextCopied"), false);
 }
 
+void AnalyticsView::CopyLogRowToClipboard(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(logEntries_.size())) return;
+    CopyLogEntryToClipboard(logEntries_[idx]);
+}
+
 void AnalyticsView::ShowLogRowContextMenu(int idx, POINT screenPt) {
     if (idx < 0 || idx >= static_cast<int>(logEntries_.size())) return;
-    const auto& e = logEntries_[idx];
+    ProxyLogEntry entryCopy = logEntries_[idx];
     RowActionTarget target = BuildLogRowTarget(idx);
 
     HMENU menu = CreatePopupMenu();
@@ -1656,7 +1680,7 @@ void AnalyticsView::ShowLogRowContextMenu(int idx, POINT screenPt) {
     }
     AppendMenuW(menu, MF_STRING, kCopyLog, Localization::TW("Audit.Logs.CopyLine").c_str());
 
-    bool hasProc = !e.process.empty() && ProxyRuleGenerator::IsUsableValue(e.process) && !LanDeviceService::IsRemoteProcessTag(e.process);
+    bool hasProc = !entryCopy.process.empty() && ProxyRuleGenerator::IsUsableValue(entryCopy.process) && !LanDeviceService::IsRemoteProcessTag(entryCopy.process);
     RuleCandidateContext rctx;
     rctx.process = target.process;
     rctx.host = target.host;
@@ -1677,7 +1701,7 @@ void AnalyticsView::ShowLogRowContextMenu(int idx, POINT screenPt) {
 
     switch (cmd) {
         case kCopySel: CopyLogSelectionToClipboard(); break;
-        case kCopyLog: CopyLogRowToClipboard(idx); break;
+        case kCopyLog: CopyLogEntryToClipboard(entryCopy); break;
         case kBuildRule:
             if (host_.onOpenRuleBuilder) host_.onOpenRuleBuilder(target);
             break;
@@ -1685,7 +1709,7 @@ void AnalyticsView::ShowLogRowContextMenu(int idx, POINT screenPt) {
             if (host_.onAddToWatchlist) host_.onAddToWatchlist(target);
             break;
         case kOpenDir:
-            if (host_.onOpenProcessFolder) host_.onOpenProcessFolder(e.process);
+            if (host_.onOpenProcessFolder) host_.onOpenProcessFolder(entryCopy.process);
             break;
         default: break;
     }
@@ -1757,94 +1781,107 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
     std::string inspChildHost = inspector_.childHost;
     auto token = host_.lifecycleToken;
 
-    host_.runner->PostLatest(TaskLane::Query, [this, reqGen, latestGen, includeSidePanels, startEp, endEp, scope, search, drill, dim, treeMode, dimKey, limit,
-        hasInsp, inspKey, inspDim, inspRelDim, inspSelOb, inspFromChip, inspDrill, inspSkipOb, inspChildHost, token]() {
-        auto isStale = [&]() {
-            return !token || !token->IsAlive() || (latestGen && latestGen->load(std::memory_order_relaxed) != reqGen);
-        };
-        if (isStale()) return;
-
-        std::vector<AggregateRow> outbounds, hosts;
+    struct DbRefreshPayload {
+        bool valid = false;
+        std::vector<ProcessTreeNode> nodes;
+        std::vector<AggregateRow> rows;
+        std::vector<AggregateRow> outbounds;
+        std::vector<AggregateRow> hosts;
         std::optional<AggregateRow> inspSummary;
         double inspShare = 0.0;
-        std::vector<AggregateRow> inspIn, inspOb, inspRel;
+        std::vector<AggregateRow> inspIn;
+        std::vector<AggregateRow> inspOb;
+        std::vector<AggregateRow> inspRel;
         std::vector<ConnectionEventRow> inspEvents;
+    };
 
-        if (includeSidePanels) {
-            // 去向与策略分布：有被检视/选中实体时同步展示该实体的出站策略与目标域名分布
-            DrillFilter routeDrill = hasInsp ? inspDrill : drill;
-            std::string routeSearch = hasInsp ? std::string{} : search;
-            outbounds = host_.coordinator->QueryTopByDimensionMerged("outbound", startEp, endEp, scope, routeSearch, routeDrill, 50);
-            if (isStale()) return;
-            hosts = host_.coordinator->QueryTopByDimensionMerged("host", startEp, endEp, scope, routeSearch, routeDrill, 50);
-            if (isStale()) return;
+    host_.RunGuarded(
+        TaskLane::Query,
+        true,
+        [reqGen, latestGen, includeSidePanels, startEp, endEp, scope, search, drill, treeMode, dimKey, limit,
+         hasInsp, inspDim, inspRelDim, inspSelOb, inspFromChip, inspDrill, inspSkipOb, inspChildHost, token](TelemetryCoordinator& coord) -> DbRefreshPayload {
+            DbRefreshPayload out;
+            auto isStale = [&]() {
+                return !token || !token->IsAlive() || (latestGen && latestGen->load(std::memory_order_relaxed) != reqGen);
+            };
+            if (isStale()) return out;
 
-            // 同步刷新当前已锁定取证检视实体的实时读数与关联明细（不改变检视目标！）
-            if (hasInsp) {
-                std::string sumDim = (inspDim == "tree_child")
-                    ? (inspChildHost.empty() ? "dest_ip" : "host")
-                    : (inspDim == "inbound_port" ? "outbound" : inspDim);
-                auto sumRows = host_.coordinator->QueryTopByDimensionMerged(sumDim, startEp, endEp, scope, {}, inspDrill, 200);
-                if (isStale()) return;
-                if (!sumRows.empty()) {
-                    AggregateRow agg{};
-                    for (const auto& sr : sumRows) {
-                        agg.uploadBytes += sr.uploadBytes;
-                        agg.downloadBytes += sr.downloadBytes;
-                        agg.proxyBytes += sr.proxyBytes;
-                        agg.directBytes += sr.directBytes;
-                        agg.systemBytes += sr.systemBytes;
-                        agg.rejectBytes += sr.rejectBytes;
-                        agg.connCount += sr.connCount;
-                        agg.failCount += sr.failCount;
+            if (includeSidePanels) {
+                DrillFilter routeDrill = hasInsp ? inspDrill : drill;
+                std::string routeSearch = hasInsp ? std::string{} : search;
+                out.outbounds = coord.QueryTopByDimensionMerged("outbound", startEp, endEp, scope, routeSearch, routeDrill, 50);
+                if (isStale()) return out;
+                out.hosts = coord.QueryTopByDimensionMerged("host", startEp, endEp, scope, routeSearch, routeDrill, 50);
+                if (isStale()) return out;
+
+                if (hasInsp) {
+                    std::string sumDim = (inspDim == "tree_child")
+                        ? (inspChildHost.empty() ? "dest_ip" : "host")
+                        : (inspDim == "inbound_port" ? "outbound" : inspDim);
+                    auto sumRows = coord.QueryTopByDimensionMerged(sumDim, startEp, endEp, scope, {}, inspDrill, 200);
+                    if (isStale()) return out;
+                    if (!sumRows.empty()) {
+                        AggregateRow agg{};
+                        for (const auto& sr : sumRows) {
+                            agg.uploadBytes += sr.uploadBytes;
+                            agg.downloadBytes += sr.downloadBytes;
+                            agg.proxyBytes += sr.proxyBytes;
+                            agg.directBytes += sr.directBytes;
+                            agg.systemBytes += sr.systemBytes;
+                            agg.rejectBytes += sr.rejectBytes;
+                            agg.connCount += sr.connCount;
+                            agg.failCount += sr.failCount;
+                        }
+                        int64_t denom = 0;
+                        if (inspFromChip || drill.IsEmpty()) {
+                            OverviewStats ov = coord.QueryOverviewMerged(startEp, endEp);
+                            if (EqualsIgnoreCase(scope, "PROXY")) denom = ov.ProxyTotalBytes();
+                            else if (EqualsIgnoreCase(scope, "DIRECT")) denom = ov.DirectTotalBytes();
+                            else if (EqualsIgnoreCase(scope, "SYSTEM")) denom = ov.SystemTotalBytes();
+                            else if (EqualsIgnoreCase(scope, "REJECT")) denom = ov.RejectTotalBytes();
+                            else denom = ov.AllTotalBytes();
+                        } else {
+                            auto baseObs = coord.QueryTopByDimensionMerged("outbound", startEp, endEp, scope, {}, drill, 200);
+                            for (const auto& bo : baseObs) denom += bo.TotalBytes();
+                        }
+                        out.inspShare = denom > 0 ? (static_cast<double>(agg.TotalBytes()) * 100.0 / static_cast<double>(denom)) : 0.0;
+                        out.inspSummary = agg;
                     }
-                    int64_t denom = 0;
-                    if (inspFromChip || drill.IsEmpty()) {
-                        OverviewStats ov = host_.coordinator->QueryOverviewMerged(startEp, endEp);
-                        if (EqualsIgnoreCase(scope, "PROXY")) denom = ov.ProxyTotalBytes();
-                        else if (EqualsIgnoreCase(scope, "DIRECT")) denom = ov.DirectTotalBytes();
-                        else if (EqualsIgnoreCase(scope, "SYSTEM")) denom = ov.SystemTotalBytes();
-                        else if (EqualsIgnoreCase(scope, "REJECT")) denom = ov.RejectTotalBytes();
-                        else denom = ov.AllTotalBytes();
-                    } else {
-                        auto baseObs = host_.coordinator->QueryTopByDimensionMerged("outbound", startEp, endEp, scope, {}, drill, 200);
-                        for (const auto& bo : baseObs) denom += bo.TotalBytes();
+                    if (isStale()) return out;
+                    if (!inspSkipOb) {
+                        out.inspOb = out.outbounds;
                     }
-                    inspShare = denom > 0 ? (static_cast<double>(agg.TotalBytes()) * 100.0 / static_cast<double>(denom)) : 0.0;
-                    inspSummary = agg;
+                    out.inspIn = coord.QueryInboundBreakdownMerged(startEp, endEp, scope, inspDrill, 12);
+                    if (isStale()) return out;
+                    DrillFilter relDrill = inspDrill;
+                    if (!inspSelOb.empty()) relDrill.outbound = inspSelOb;
+                    out.inspRel = coord.QueryTopByDimensionMerged(inspRelDim, startEp, endEp, scope, {}, relDrill, 20);
+                    if (isStale()) return out;
+                    out.inspEvents = coord.QueryConnectionEventsMerged(startEp, endEp, scope, {}, relDrill, 30);
+                    if (isStale()) return out;
                 }
-                if (isStale()) return;
-                if (!inspSkipOb) {
-                    inspOb = outbounds;
-                }
-                inspIn = host_.coordinator->QueryInboundBreakdownMerged(startEp, endEp, scope, inspDrill, 12);
-                if (isStale()) return;
-                DrillFilter relDrill = inspDrill;
-                if (!inspSelOb.empty()) relDrill.outbound = inspSelOb;
-                inspRel = host_.coordinator->QueryTopByDimensionMerged(inspRelDim, startEp, endEp, scope, {}, relDrill, 20);
-                if (isStale()) return;
-                inspEvents = host_.coordinator->QueryConnectionEventsMerged(startEp, endEp, scope, {}, relDrill, 30);
-                if (isStale()) return;
             }
-        }
 
-        if (treeMode) {
-            auto nodes = host_.coordinator->QueryProcessTreeMerged(startEp, endEp, scope, search, drill, limit);
-            if (isStale()) return;
-            host_.postToUi([this, reqGen, includeSidePanels, dim, treeMode, nodes = std::move(nodes),
-                outbounds = std::move(outbounds), hosts = std::move(hosts),
-                search, drillKeywords = drill.keywords, hasInsp, inspKey, inspSummary, inspShare,
-                inspIn = std::move(inspIn), inspOb = std::move(inspOb), inspRel = std::move(inspRel), inspEvents = std::move(inspEvents)]() mutable {
-                if (reqGen != refreshGen_) return;
-                if (treeMode != IsTreeActive() || dim != std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1)) return;
-                if (ToLowerAscii(TrimAscii(search)) != ToLowerAscii(TrimAscii(host_.state->analyticsSearch))) return;
+            if (treeMode) {
+                out.nodes = coord.QueryProcessTreeMerged(startEp, endEp, scope, search, drill, limit);
+            } else {
+                out.rows = coord.QueryTopByDimensionMerged(dimKey, startEp, endEp, scope, search, drill, limit);
+            }
+            if (isStale()) return out;
+            out.valid = true;
+            return out;
+        },
+        [this, reqGen, includeSidePanels, dim, treeMode, search, drillKeywords = drill.keywords, hasInsp, inspKey](DbRefreshPayload p) mutable {
+            if (!p.valid || reqGen != refreshGen_) return;
+            if (treeMode != IsTreeActive() || dim != std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1)) return;
+            if (ToLowerAscii(TrimAscii(search)) != ToLowerAscii(TrimAscii(host_.state->analyticsSearch))) return;
 
-                dataIsTree_ = true;
-                dataDim_ = dim;
-                treeNodes_ = std::move(nodes);
+            dataIsTree_ = treeMode;
+            dataDim_ = dim;
+            if (treeMode) {
+                treeNodes_ = std::move(p.nodes);
                 flatRows_.clear();
 
-                // 仅在搜索词或关键词标签发生变更、或节点首次命中时执行默认展开，保留周期刷新期间用户的显式收起/展开选择
                 std::vector<std::string> activeKws = drillKeywords;
                 if (!TrimAscii(search).empty()) activeKws.push_back(TrimAscii(search));
                 std::string normSearch;
@@ -1880,70 +1917,8 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
 
                 SortCurrentData();
                 RebuildVisibleTreeItems();
-                UpdateColumnHeadersForCurrentDim();
-                SyncListView();
-                if (lv_) InvalidateRect(lv_, nullptr, FALSE);
-                // 仅同步左表已有选中态至底部操作栏，绝不自动强制选中首行或篡改取证检视
-                SyncLeftSelectionFromList();
-
-                if (includeSidePanels) {
-                    pendingSidePanelRefresh_ = false;
-                    topOutbounds_ = std::move(outbounds);
-                    topHosts_ = std::move(hosts);
-                    SyncRouteList();
-                    if (lvRoute_) InvalidateRect(lvRoute_, nullptr, FALSE);
-                    if (hasInsp && inspector_.valid && inspector_.key == inspKey) {
-                        pendingInspectorFetch_ = false;
-                        if (inspSummary.has_value()) {
-                            inspector_.totalBytes = inspSummary->TotalBytes();
-                            inspector_.downloadBytes = inspSummary->downloadBytes;
-                            inspector_.uploadBytes = inspSummary->uploadBytes;
-                            inspector_.proxyBytes = inspSummary->proxyBytes;
-                            inspector_.directBytes = inspSummary->directBytes;
-                            inspector_.systemBytes = inspSummary->systemBytes;
-                            inspector_.rejectBytes = inspSummary->rejectBytes;
-                            inspector_.connCount = inspSummary->connCount;
-                            inspector_.failCount = inspSummary->failCount;
-                            inspector_.sharePercent = inspShare;
-                        } else {
-                            inspector_.totalBytes = inspector_.downloadBytes = inspector_.uploadBytes = 0;
-                            inspector_.proxyBytes = inspector_.directBytes = inspector_.systemBytes = inspector_.rejectBytes = 0;
-                            inspector_.connCount = inspector_.failCount = 0;
-                            inspector_.sharePercent = 0.0;
-                        }
-                        inspector_.inboundRows = std::move(inspIn);
-                        inspector_.outboundRows = std::move(inspOb);
-                        inspector_.relatedRows = std::move(inspRel);
-                        inspector_.recentEvents = std::move(inspEvents);
-                        if (selectedInspRelated_ >= static_cast<int>(inspector_.relatedRows.size())) selectedInspRelated_ = -1;
-                        ClampInspectorScroll();
-                    }
-                }
-                if (visible_) {
-                    bool filterBarMismatch = HasActiveFilterBar() != (rcBreadcrumbBar_.bottom > rcBreadcrumbBar_.top);
-                    if (filterBarMismatch) {
-                        RelayoutAndRepaintMaster(false, false);
-                    }
-                    if (includeSidePanels) {
-                        InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
-                        InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
-                    }
-                }
-            });
-        } else {
-            auto rows = host_.coordinator->QueryTopByDimensionMerged(dimKey, startEp, endEp, scope, search, drill, limit);
-            if (isStale()) return;
-            host_.postToUi([this, reqGen, includeSidePanels, dim, treeMode, search, rows = std::move(rows),
-                outbounds = std::move(outbounds), hosts = std::move(hosts),
-                hasInsp, inspKey, inspSummary, inspShare,
-                inspIn = std::move(inspIn), inspOb = std::move(inspOb), inspRel = std::move(inspRel), inspEvents = std::move(inspEvents)]() mutable {
-                if (reqGen != refreshGen_) return;
-                if (treeMode != IsTreeActive() || dim != std::clamp(host_.state->analyticsDim, 0, kDimBtnCount - 1)) return;
-                if (ToLowerAscii(TrimAscii(search)) != ToLowerAscii(TrimAscii(host_.state->analyticsSearch))) return;
-
-                dataIsTree_ = false;
-                dataDim_ = dim;
-                flatRows_ = std::move(rows);
+            } else {
+                flatRows_ = std::move(p.rows);
                 flatMaxTotalBytes_ = 1;
                 flatMaxEventCount_ = 1;
                 for (const auto& r : flatRows_) {
@@ -1952,60 +1927,58 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                 }
                 treeNodes_.clear();
                 visibleTreeItems_.clear();
-
                 SortCurrentData();
-                UpdateColumnHeadersForCurrentDim();
-                SyncListView();
-                if (lv_) InvalidateRect(lv_, nullptr, FALSE);
-                // 仅同步左表已有选中态至底部操作栏，绝不自动强制选中首行或篡改取证检视
-                SyncLeftSelectionFromList();
+            }
 
+            UpdateColumnHeadersForCurrentDim();
+            SyncListView();
+            if (lv_) InvalidateRect(lv_, nullptr, FALSE);
+            SyncLeftSelectionFromList();
+
+            if (includeSidePanels) {
+                pendingSidePanelRefresh_ = false;
+                topOutbounds_ = std::move(p.outbounds);
+                topHosts_ = std::move(p.hosts);
+                SyncRouteList();
+                if (lvRoute_) InvalidateRect(lvRoute_, nullptr, FALSE);
+                if (hasInsp && inspector_.valid && inspector_.key == inspKey) {
+                    pendingInspectorFetch_ = false;
+                    if (p.inspSummary.has_value()) {
+                        inspector_.totalBytes = p.inspSummary->TotalBytes();
+                        inspector_.downloadBytes = p.inspSummary->downloadBytes;
+                        inspector_.uploadBytes = p.inspSummary->uploadBytes;
+                        inspector_.proxyBytes = p.inspSummary->proxyBytes;
+                        inspector_.directBytes = p.inspSummary->directBytes;
+                        inspector_.systemBytes = p.inspSummary->systemBytes;
+                        inspector_.rejectBytes = p.inspSummary->rejectBytes;
+                        inspector_.connCount = p.inspSummary->connCount;
+                        inspector_.failCount = p.inspSummary->failCount;
+                        inspector_.sharePercent = p.inspShare;
+                    } else {
+                        inspector_.totalBytes = inspector_.downloadBytes = inspector_.uploadBytes = 0;
+                        inspector_.proxyBytes = inspector_.directBytes = inspector_.systemBytes = inspector_.rejectBytes = 0;
+                        inspector_.connCount = inspector_.failCount = 0;
+                        inspector_.sharePercent = 0.0;
+                    }
+                    inspector_.inboundRows = std::move(p.inspIn);
+                    inspector_.outboundRows = std::move(p.inspOb);
+                    inspector_.relatedRows = std::move(p.inspRel);
+                    inspector_.recentEvents = std::move(p.inspEvents);
+                    if (selectedInspRelated_ >= static_cast<int>(inspector_.relatedRows.size())) selectedInspRelated_ = -1;
+                    ClampInspectorScroll();
+                }
+            }
+            if (visible_) {
+                bool filterBarMismatch = HasActiveFilterBar() != (rcBreadcrumbBar_.bottom > rcBreadcrumbBar_.top);
+                if (filterBarMismatch) {
+                    RelayoutAndRepaintMaster(false, false);
+                }
                 if (includeSidePanels) {
-                    pendingSidePanelRefresh_ = false;
-                    topOutbounds_ = std::move(outbounds);
-                    topHosts_ = std::move(hosts);
-                    SyncRouteList();
-                    if (lvRoute_) InvalidateRect(lvRoute_, nullptr, FALSE);
-                    if (hasInsp && inspector_.valid && inspector_.key == inspKey) {
-                        pendingInspectorFetch_ = false;
-                        if (inspSummary.has_value()) {
-                            inspector_.totalBytes = inspSummary->TotalBytes();
-                            inspector_.downloadBytes = inspSummary->downloadBytes;
-                            inspector_.uploadBytes = inspSummary->uploadBytes;
-                            inspector_.proxyBytes = inspSummary->proxyBytes;
-                            inspector_.directBytes = inspSummary->directBytes;
-                            inspector_.systemBytes = inspSummary->systemBytes;
-                            inspector_.rejectBytes = inspSummary->rejectBytes;
-                            inspector_.connCount = inspSummary->connCount;
-                            inspector_.failCount = inspSummary->failCount;
-                            inspector_.sharePercent = inspShare;
-                        } else {
-                            inspector_.totalBytes = inspector_.downloadBytes = inspector_.uploadBytes = 0;
-                            inspector_.proxyBytes = inspector_.directBytes = inspector_.systemBytes = inspector_.rejectBytes = 0;
-                            inspector_.connCount = inspector_.failCount = 0;
-                            inspector_.sharePercent = 0.0;
-                        }
-                        inspector_.inboundRows = std::move(inspIn);
-                        inspector_.outboundRows = std::move(inspOb);
-                        inspector_.relatedRows = std::move(inspRel);
-                        inspector_.recentEvents = std::move(inspEvents);
-                        if (selectedInspRelated_ >= static_cast<int>(inspector_.relatedRows.size())) selectedInspRelated_ = -1;
-                        ClampInspectorScroll();
-                    }
+                    InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+                    InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
                 }
-                if (visible_) {
-                    bool filterBarMismatch = HasActiveFilterBar() != (rcBreadcrumbBar_.bottom > rcBreadcrumbBar_.top);
-                    if (filterBarMismatch) {
-                        RelayoutAndRepaintMaster(false, false);
-                    }
-                    if (includeSidePanels) {
-                        InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
-                        InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
-                    }
-                }
-            });
-        }
-    });
+            }
+        });
 }
 
 bool AnalyticsView::IsChipInspected(const FilterChip& chip) const {
@@ -2303,75 +2276,92 @@ void AnalyticsView::FetchInspectorAndRouteAsync(bool needSummary) {
     auto token = host_.lifecycleToken;
     pendingInspectorFetch_ = true;
 
-    host_.runner->Post(TaskLane::Query, [this, startEp, endEp, scope, expectKey, dimKey, entityDrill, globalDrill,
-        fromChip, relDim, selOb, skipOutboundList, childHost, needSummary, token]() {
-        if (!token || !token->IsAlive()) return;
-
-        auto routeOutbounds = host_.coordinator->QueryTopByDimensionMerged("outbound", startEp, endEp, scope, {}, entityDrill, 50);
-        auto routeHosts = host_.coordinator->QueryTopByDimensionMerged("host", startEp, endEp, scope, {}, entityDrill, 50);
-
+    struct InspRoutePayload {
+        bool valid = false;
+        std::vector<AggregateRow> routeOutbounds;
+        std::vector<AggregateRow> routeHosts;
         std::optional<AggregateRow> summaryRow;
         double sharePct = 0.0;
-        if (needSummary) {
-            std::string sumDim = (dimKey == "tree_child")
-                ? (childHost.empty() ? "dest_ip" : "host")
-                : (dimKey == "inbound_port" ? "outbound" : dimKey);
-            auto sumRows = host_.coordinator->QueryTopByDimensionMerged(sumDim, startEp, endEp, scope, {}, entityDrill, 200);
-            if (!sumRows.empty()) {
-                AggregateRow agg{};
-                for (const auto& sr : sumRows) {
-                    agg.uploadBytes += sr.uploadBytes;
-                    agg.downloadBytes += sr.downloadBytes;
-                    agg.proxyBytes += sr.proxyBytes;
-                    agg.directBytes += sr.directBytes;
-                    agg.systemBytes += sr.systemBytes;
-                    agg.rejectBytes += sr.rejectBytes;
-                    agg.connCount += sr.connCount;
-                    agg.failCount += sr.failCount;
-                }
-                int64_t denom = 0;
-                if (fromChip || globalDrill.IsEmpty()) {
-                    OverviewStats ov = host_.coordinator->QueryOverviewMerged(startEp, endEp);
-                    if (EqualsIgnoreCase(scope, "PROXY")) denom = ov.ProxyTotalBytes();
-                    else if (EqualsIgnoreCase(scope, "DIRECT")) denom = ov.DirectTotalBytes();
-                    else if (EqualsIgnoreCase(scope, "SYSTEM")) denom = ov.SystemTotalBytes();
-                    else if (EqualsIgnoreCase(scope, "REJECT")) denom = ov.RejectTotalBytes();
-                    else denom = ov.AllTotalBytes();
-                } else {
-                    auto baseObs = host_.coordinator->QueryTopByDimensionMerged("outbound", startEp, endEp, scope, {}, globalDrill, 200);
-                    for (const auto& bo : baseObs) denom += bo.TotalBytes();
-                }
-                sharePct = denom > 0 ? (static_cast<double>(agg.TotalBytes()) * 100.0 / static_cast<double>(denom)) : 0.0;
-                summaryRow = agg;
-            }
-        }
-
         std::vector<AggregateRow> obRows;
-        if (!skipOutboundList) obRows = routeOutbounds;
-        auto inRows = host_.coordinator->QueryInboundBreakdownMerged(startEp, endEp, scope, entityDrill, 12);
+        std::vector<AggregateRow> inRows;
+        std::vector<AggregateRow> relRows;
+        std::vector<ConnectionEventRow> evRows;
+    };
 
-        DrillFilter relDrill = entityDrill;
-        if (!selOb.empty()) relDrill.outbound = selOb;
-        auto relRows = host_.coordinator->QueryTopByDimensionMerged(relDim, startEp, endEp, scope, {}, relDrill, 20);
-        auto evRows = host_.coordinator->QueryConnectionEventsMerged(startEp, endEp, scope, {}, relDrill, 30);
+    host_.RunGuarded(
+        TaskLane::Query,
+        false,
+        [startEp, endEp, scope, dimKey, entityDrill, globalDrill, fromChip, relDim, selOb, skipOutboundList, childHost, needSummary, token](TelemetryCoordinator& coord) -> InspRoutePayload {
+            InspRoutePayload out;
+            if (!token || !token->IsAlive()) return out;
 
-        host_.postToUi([this, expectKey, needSummary, summaryRow, sharePct,
-            routeOutbounds = std::move(routeOutbounds), routeHosts = std::move(routeHosts),
-            obRows = std::move(obRows), inRows = std::move(inRows), relRows = std::move(relRows), evRows = std::move(evRows)]() mutable {
-            if (!inspector_.valid || inspector_.key != expectKey) return;
+            out.routeOutbounds = coord.QueryTopByDimensionMerged("outbound", startEp, endEp, scope, {}, entityDrill, 50);
+            if (!token->IsAlive()) return out;
+            out.routeHosts = coord.QueryTopByDimensionMerged("host", startEp, endEp, scope, {}, entityDrill, 50);
+            if (!token->IsAlive()) return out;
+
+            if (needSummary) {
+                std::string sumDim = (dimKey == "tree_child")
+                    ? (childHost.empty() ? "dest_ip" : "host")
+                    : (dimKey == "inbound_port" ? "outbound" : dimKey);
+                auto sumRows = coord.QueryTopByDimensionMerged(sumDim, startEp, endEp, scope, {}, entityDrill, 200);
+                if (!token->IsAlive()) return out;
+                if (!sumRows.empty()) {
+                    AggregateRow agg{};
+                    for (const auto& sr : sumRows) {
+                        agg.uploadBytes += sr.uploadBytes;
+                        agg.downloadBytes += sr.downloadBytes;
+                        agg.proxyBytes += sr.proxyBytes;
+                        agg.directBytes += sr.directBytes;
+                        agg.systemBytes += sr.systemBytes;
+                        agg.rejectBytes += sr.rejectBytes;
+                        agg.connCount += sr.connCount;
+                        agg.failCount += sr.failCount;
+                    }
+                    int64_t denom = 0;
+                    if (fromChip || globalDrill.IsEmpty()) {
+                        OverviewStats ov = coord.QueryOverviewMerged(startEp, endEp);
+                        if (EqualsIgnoreCase(scope, "PROXY")) denom = ov.ProxyTotalBytes();
+                        else if (EqualsIgnoreCase(scope, "DIRECT")) denom = ov.DirectTotalBytes();
+                        else if (EqualsIgnoreCase(scope, "SYSTEM")) denom = ov.SystemTotalBytes();
+                        else if (EqualsIgnoreCase(scope, "REJECT")) denom = ov.RejectTotalBytes();
+                        else denom = ov.AllTotalBytes();
+                    } else {
+                        auto baseObs = coord.QueryTopByDimensionMerged("outbound", startEp, endEp, scope, {}, globalDrill, 200);
+                        for (const auto& bo : baseObs) denom += bo.TotalBytes();
+                    }
+                    out.sharePct = denom > 0 ? (static_cast<double>(agg.TotalBytes()) * 100.0 / static_cast<double>(denom)) : 0.0;
+                    out.summaryRow = agg;
+                }
+            }
+
+            if (!skipOutboundList) out.obRows = out.routeOutbounds;
+            out.inRows = coord.QueryInboundBreakdownMerged(startEp, endEp, scope, entityDrill, 12);
+            if (!token->IsAlive()) return out;
+
+            DrillFilter relDrill = entityDrill;
+            if (!selOb.empty()) relDrill.outbound = selOb;
+            out.relRows = coord.QueryTopByDimensionMerged(relDim, startEp, endEp, scope, {}, relDrill, 20);
+            if (!token->IsAlive()) return out;
+            out.evRows = coord.QueryConnectionEventsMerged(startEp, endEp, scope, {}, relDrill, 30);
+            out.valid = token->IsAlive();
+            return out;
+        },
+        [this, expectKey, needSummary](InspRoutePayload p) mutable {
+            if (!p.valid || !inspector_.valid || inspector_.key != expectKey) return;
             pendingInspectorFetch_ = false;
             if (needSummary) {
-                if (summaryRow.has_value()) {
-                    inspector_.totalBytes = summaryRow->TotalBytes();
-                    inspector_.downloadBytes = summaryRow->downloadBytes;
-                    inspector_.uploadBytes = summaryRow->uploadBytes;
-                    inspector_.proxyBytes = summaryRow->proxyBytes;
-                    inspector_.directBytes = summaryRow->directBytes;
-                    inspector_.systemBytes = summaryRow->systemBytes;
-                    inspector_.rejectBytes = summaryRow->rejectBytes;
-                    inspector_.connCount = summaryRow->connCount;
-                    inspector_.failCount = summaryRow->failCount;
-                    inspector_.sharePercent = sharePct;
+                if (p.summaryRow.has_value()) {
+                    inspector_.totalBytes = p.summaryRow->TotalBytes();
+                    inspector_.downloadBytes = p.summaryRow->downloadBytes;
+                    inspector_.uploadBytes = p.summaryRow->uploadBytes;
+                    inspector_.proxyBytes = p.summaryRow->proxyBytes;
+                    inspector_.directBytes = p.summaryRow->directBytes;
+                    inspector_.systemBytes = p.summaryRow->systemBytes;
+                    inspector_.rejectBytes = p.summaryRow->rejectBytes;
+                    inspector_.connCount = p.summaryRow->connCount;
+                    inspector_.failCount = p.summaryRow->failCount;
+                    inspector_.sharePercent = p.sharePct;
                 } else {
                     inspector_.totalBytes = inspector_.downloadBytes = inspector_.uploadBytes = 0;
                     inspector_.proxyBytes = inspector_.directBytes = inspector_.systemBytes = inspector_.rejectBytes = 0;
@@ -2379,23 +2369,21 @@ void AnalyticsView::FetchInspectorAndRouteAsync(bool needSummary) {
                     inspector_.sharePercent = 0.0;
                 }
             }
-            inspector_.outboundRows = std::move(obRows);
-            inspector_.inboundRows = std::move(inRows);
-            inspector_.relatedRows = std::move(relRows);
-            inspector_.recentEvents = std::move(evRows);
+            inspector_.outboundRows = std::move(p.obRows);
+            inspector_.inboundRows = std::move(p.inRows);
+            inspector_.relatedRows = std::move(p.relRows);
+            inspector_.recentEvents = std::move(p.evRows);
             if (selectedInspRelated_ >= static_cast<int>(inspector_.relatedRows.size())) selectedInspRelated_ = -1;
             ClampInspectorScroll();
 
-            // 同步更新右上「去向与策略分布」卡片
-            topOutbounds_ = std::move(routeOutbounds);
-            topHosts_ = std::move(routeHosts);
+            topOutbounds_ = std::move(p.routeOutbounds);
+            topHosts_ = std::move(p.routeHosts);
             SyncRouteList();
             if (visible_) {
                 InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
                 InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
             }
         });
-    });
 }
 
 void AnalyticsView::FetchInspectorRelatedAsync() {
@@ -2412,20 +2400,33 @@ void AnalyticsView::FetchInspectorRelatedAsync() {
     auto token = host_.lifecycleToken;
     pendingInspectorFetch_ = true;
 
-    host_.runner->Post(TaskLane::Query, [this, startEp, endEp, scope, expectKey, relDrill, relDim, token]() {
-        if (!token || !token->IsAlive()) return;
-        auto relRows = host_.coordinator->QueryTopByDimensionMerged(relDim, startEp, endEp, scope, {}, relDrill, 20);
-        auto evRows = host_.coordinator->QueryConnectionEventsMerged(startEp, endEp, scope, {}, relDrill, 30);
-        host_.postToUi([this, expectKey, relRows = std::move(relRows), evRows = std::move(evRows)]() mutable {
-            if (!inspector_.valid || inspector_.key != expectKey) return;
+    struct InspRelPayload {
+        bool valid = false;
+        std::vector<AggregateRow> relRows;
+        std::vector<ConnectionEventRow> evRows;
+    };
+
+    host_.RunGuarded(
+        TaskLane::Query,
+        false,
+        [startEp, endEp, scope, relDrill, relDim, token](TelemetryCoordinator& coord) -> InspRelPayload {
+            InspRelPayload out;
+            if (!token || !token->IsAlive()) return out;
+            out.relRows = coord.QueryTopByDimensionMerged(relDim, startEp, endEp, scope, {}, relDrill, 20);
+            if (!token->IsAlive()) return out;
+            out.evRows = coord.QueryConnectionEventsMerged(startEp, endEp, scope, {}, relDrill, 30);
+            out.valid = token->IsAlive();
+            return out;
+        },
+        [this, expectKey](InspRelPayload p) mutable {
+            if (!p.valid || !inspector_.valid || inspector_.key != expectKey) return;
             pendingInspectorFetch_ = false;
-            inspector_.relatedRows = std::move(relRows);
-            inspector_.recentEvents = std::move(evRows);
+            inspector_.relatedRows = std::move(p.relRows);
+            inspector_.recentEvents = std::move(p.evRows);
             selectedInspRelated_ = -1;
             ClampInspectorScroll();
             if (visible_) InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
         });
-    });
 }
 
 void AnalyticsView::ClampInspectorScroll() {
@@ -3325,10 +3326,6 @@ void AnalyticsView::PaintActionBar(HDC hdc, Gdiplus::Graphics& g) {
             SetTextColor(hdc, pal.textPrimary);
             RECT trc = { leftX, rcActionBar_.top, maxTextR, rcActionBar_.bottom };
             DrawTextW(hdc, leftSel_.title.c_str(), -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        } else {
-            SetTextColor(hdc, pal.textMuted);
-            RECT erc = { leftX, rcActionBar_.top, maxTextR, rcActionBar_.bottom };
-            DrawTextW(hdc, Localization::TW("Audit.NoSelection").c_str(), -1, &erc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
     }
 
@@ -3420,10 +3417,6 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
     if (!inspector_.valid) {
         rcInspScrollArea_ = {};
         inspContentH_ = 0;
-        SelectObject(hdc, res.fontSmall);
-        SetTextColor(hdc, pal.textSecondary);
-        RECT emp = { x, y + res.S(16), r, rcInspectorCard_.bottom - pad };
-        DrawTextW(hdc, Localization::TW("Inspector.Empty").c_str(), -1, &emp, DT_LEFT | DT_WORDBREAK);
         SelectObject(hdc, oldF);
         return;
     }
@@ -3688,22 +3681,28 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                         }
                     }
 
+                    std::wstring protoTxt = L"[" + Utf8ToWide(ev.protocol.empty() ? "TCP" : ev.protocol) + L"]";
+                    SelectObject(hdc, res.fontSmall);
+                    SIZE psz{};
+                    GetTextExtentPoint32W(hdc, protoTxt.c_str(), static_cast<int>(protoTxt.size()), &psz);
+                    int protoW = std::max(res.S(40), static_cast<int>(psz.cx) + res.S(4));
+                    RECT pRc = { innerR - protoW, cy + res.S(6), innerR, cy + res.S(26) };
+
                     SelectObject(hdc, res.fontBadge);
                     SIZE ksz{};
                     GetTextExtentPoint32W(hdc, kindTxt.c_str(), static_cast<int>(kindTxt.size()), &ksz);
                     int badgeW = static_cast<int>(ksz.cx) + res.S(16);
                     int badgeL = tsRc.right + res.S(6);
-                    RECT bRc = { badgeL, cy + res.S(6), std::min<int>(innerR - res.S(34), badgeL + badgeW), cy + res.S(26) };
+                    int badgeMaxR = pRc.left - res.S(6);
+                    RECT bRc = { badgeL, cy + res.S(6), std::min<int>(badgeMaxR, badgeL + badgeW), cy + res.S(26) };
                     if (bRc.right > bRc.left + res.S(16)) {
                         DrawRoundRectAA(g, bRc, res.Sf(4.0f), Gdiplus::Color(0, 0, 0, 0), ToGpColor(badgeBd), 1.0f);
                         SetTextColor(hdc, badgeFg);
                         DrawTextW(hdc, kindTxt.c_str(), -1, &bRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     }
 
-                    std::wstring protoTxt = L"[" + Utf8ToWide(ev.protocol.empty() ? "TCP" : ev.protocol) + L"]";
                     SelectObject(hdc, res.fontSmall);
                     SetTextColor(hdc, pal.textMuted);
-                    RECT pRc = { innerR - res.S(46), cy + res.S(6), innerR, cy + res.S(26) };
                     DrawTextW(hdc, protoTxt.c_str(), -1, &pRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                     // 第 2 行：来源进程/设备 → 目标域名:端口 (解析 IP)
@@ -4380,7 +4379,11 @@ bool AnalyticsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
         int idx = nm->iItem;
         if (dataIsTree_ && nm->iSubItem == 0 && idx >= 0 && idx < static_cast<int>(visibleTreeItems_.size())) {
             const auto& it = visibleTreeItems_[idx];
-            if (it.isParent && it.childCount > 0 && nm->ptAction.x <= host_.res->S(32)) {
+            RECT cellRc{};
+            if (it.isParent && it.childCount > 0 &&
+                VirtualListView::GetSubItemRectFixed(lv_, idx, 0, cellRc) &&
+                nm->ptAction.x >= cellRc.left &&
+                nm->ptAction.x <= cellRc.left + host_.res->S(32)) {
                 ToggleTreeNodeExpanded(it.process);
                 outResult = 0;
                 return true;

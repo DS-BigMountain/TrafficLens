@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace tl {
 
@@ -28,6 +29,7 @@ public:
     // 查表返回已缓存 HICON；若未命中则入队异步提取并返回 nullptr
     HICON LookupOrQueue(const std::string& processName);
 
+    void DrainRetiredIcons();
     void ClearCache();
 
 private:
@@ -44,13 +46,15 @@ private:
     mutable std::mutex mutex_;
     int iconPx_ = 16;
     uint64_t lruSeq_ = 0;
+    uint64_t generation_ = 0;
     bool workerScheduled_ = false;
     std::function<void()> onReady_;
     std::unordered_map<std::string, Entry> cache_;
     std::unordered_set<std::string> pending_;
+    std::vector<HICON> retiredIcons_;
 
     void ScheduleBatchLocked();
-    void RunBatch(int targetPx, std::shared_ptr<LifecycleGuard::Token> token);
+    void RunBatch(std::shared_ptr<LifecycleGuard::Token> token);
     void EvictIfNeededLocked();
 };
 

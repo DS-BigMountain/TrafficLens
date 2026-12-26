@@ -9,7 +9,7 @@ class Localization {
 public:
     static std::string DetectSystemDefaultLanguage();
     static void SetLanguage(const std::string& langCode);
-    static const std::string& CurrentLanguage();
+    static std::string CurrentLanguage();
 
     static std::string T(std::string_view key);
     static std::wstring TW(std::string_view key);

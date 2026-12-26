@@ -59,9 +59,12 @@ private:
     HWND editDetailSearch_ = nullptr;
     bool suppressSearchChange_ = false;
     bool suppressLvNotify_ = false;
+    bool hasSavedRulesCols_ = false;
+    bool hasSavedDetailCols_ = false;
 
-    // 几何缓存
+    // 几何缓存（Layout 单一真相源，Paint 直接复用）
     RECT rcRulesCard_{};
+    RECT rcBtnAdd_{};
     RECT rcDetailCard_{};
     RECT rcModeHist_{};
     RECT rcModeLive_{};

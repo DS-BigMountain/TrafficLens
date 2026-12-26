@@ -34,6 +34,8 @@ UINT TrayService::ShowExistingWindowMessage() {
 }
 
 bool TrayService::Init() {
+    if (msgHwnd_ && IsWindow(msgHwnd_)) return true;
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &TrayService::WndProc;
@@ -49,6 +51,7 @@ bool TrayService::Init() {
         0, wc.lpszClassName, L"TrafficLensTray", 0,
         0, 0, 0, 0, nullptr, nullptr, hInst_, this);
     if (!msgHwnd_) return false;
+    atomicHwnd_.store(msgHwnd_, std::memory_order_release);
 
     // 显式放行 UIPI 过滤，确保高权限常驻态可接收普通权限双击图标发送的唤醒消息
     ChangeWindowMessageFilterEx(msgHwnd_, showExistingMsg_, MSGFLT_ALLOW, nullptr);
@@ -57,6 +60,7 @@ bool TrayService::Init() {
     hIcon_ = static_cast<HICON>(LoadImageW(
         hInst_, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    ownsIcon_ = (hIcon_ != nullptr);
     if (!hIcon_) hIcon_ = LoadIconW(nullptr, IDI_APPLICATION);
 
     AddTrayIcon();
@@ -91,7 +95,7 @@ void TrayService::UpdateTooltip(const std::wstring& tip) {
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-void TrayService::ShowNotification(const std::wstring& title, const std::wstring& body, bool isWarning) {
+void TrayService::ShowNotificationOnUiThread(const std::wstring& title, const std::wstring& body, bool isWarning) {
     if (!iconAdded_ || !msgHwnd_) return;
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
@@ -104,6 +108,19 @@ void TrayService::ShowNotification(const std::wstring& title, const std::wstring
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+void TrayService::ShowNotification(const std::wstring& title, const std::wstring& body, bool isWarning) {
+    HWND target = atomicHwnd_.load(std::memory_order_acquire);
+    if (!target || !IsWindow(target)) return;
+    if (GetWindowThreadProcessId(target, nullptr) == GetCurrentThreadId()) {
+        ShowNotificationOnUiThread(title, body, isWarning);
+        return;
+    }
+    auto* payload = new NotifyPayload{ title, body, isWarning };
+    if (!PostMessageW(target, WM_SHOW_NOTIFY, 0, reinterpret_cast<LPARAM>(payload))) {
+        delete payload;
+    }
+}
+
 void TrayService::PostDeferredMainWindowCleanup() {
     if (msgHwnd_ && IsWindow(msgHwnd_)) {
         PostMessageW(msgHwnd_, WM_DEFERRED_CLEANUP, 0, 0);
@@ -113,6 +130,7 @@ void TrayService::PostDeferredMainWindowCleanup() {
 }
 
 void TrayService::Shutdown() {
+    atomicHwnd_.store(nullptr, std::memory_order_release);
     if (iconAdded_ && msgHwnd_) {
         NOTIFYICONDATAW nid{};
         nid.cbSize = sizeof(nid);
@@ -122,12 +140,17 @@ void TrayService::Shutdown() {
         iconAdded_ = false;
     }
     if (msgHwnd_) {
+        MSG m{};
+        while (PeekMessageW(&m, msgHwnd_, WM_SHOW_NOTIFY, WM_SHOW_NOTIFY, PM_REMOVE)) {
+            delete reinterpret_cast<NotifyPayload*>(m.lParam);
+        }
         DestroyWindow(msgHwnd_);
         msgHwnd_ = nullptr;
     }
     if (hIcon_) {
-        DestroyIcon(hIcon_);
+        if (ownsIcon_) DestroyIcon(hIcon_);
         hIcon_ = nullptr;
+        ownsIcon_ = false;
     }
 }
 
@@ -172,9 +195,15 @@ LRESULT CALLBACK TrayService::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (self->onDeferredMainWindowCleanup_) self->onDeferredMainWindowCleanup_();
             return 0;
         }
+        if (msg == WM_SHOW_NOTIFY) {
+            auto* p = reinterpret_cast<NotifyPayload*>(lParam);
+            if (p) {
+                self->ShowNotificationOnUiThread(p->title, p->body, p->isWarning);
+                delete p;
+            }
+            return 0;
+        }
         if (msg == WM_QUERYENDSESSION) {
-            Logger::Info("TrayService", "Received WM_QUERYENDSESSION; flushing buffered telemetry.");
-            if (self->onSystemShutdown_) self->onSystemShutdown_();
             return TRUE;
         }
         if (msg == WM_ENDSESSION) {
@@ -189,8 +218,13 @@ LRESULT CALLBACK TrayService::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 Logger::Info("TrayService", "System entering suspend state.");
                 if (self->onPowerEvent_) self->onPowerEvent_(false);
             } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
-                Logger::Info("TrayService", "System resumed from sleep/hibernate.");
-                if (self->onPowerEvent_) self->onPowerEvent_(true);
+                auto now = std::chrono::steady_clock::now();
+                if (self->lastResumeTime_.time_since_epoch().count() == 0 ||
+                    (now - self->lastResumeTime_) >= std::chrono::seconds(3)) {
+                    self->lastResumeTime_ = now;
+                    Logger::Info("TrayService", "System resumed from sleep/hibernate.");
+                    if (self->onPowerEvent_) self->onPowerEvent_(true);
+                }
             }
             return TRUE;
         }

@@ -111,18 +111,16 @@ MainWindow::MainWindow(
       onRequestAppExit_(std::move(onRequestAppExit)),
       onLiveSpeed_(std::move(onLiveSpeed)) {
     isAdmin_ = IsProcessElevated();
+    uiBridge_ = std::make_shared<UiDispatchBridge>(lifecycle_.GetToken());
     state_.EnsureValidCustomDates();
     SetAppDialogsCoordinator(&coordinator_);
 }
 
 MainWindow::~MainWindow() {
     SetAppDialogsCoordinator(nullptr);
+    if (uiBridge_) uiBridge_->Detach();
     lifecycle_.Invalidate();
     iconService_.SetReadyCallback({});
-    {
-        std::lock_guard<std::mutex> lock(uiQueueMutex_);
-        uiQueue_.clear();
-    }
     if (hwnd_ && IsWindow(hwnd_)) {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
@@ -171,27 +169,11 @@ void MainWindow::ReleaseBackBuffer() {
 }
 
 void MainWindow::PostToUi(std::function<void()> fn) {
-    auto tok = lifecycle_.GetToken();
-    tok->WithAlive([this, f = std::move(fn)]() mutable {
-        {
-            std::lock_guard<std::mutex> lock(uiQueueMutex_);
-            uiQueue_.push_back(std::move(f));
-        }
-        if (hwnd_ && IsWindow(hwnd_)) {
-            PostMessageW(hwnd_, WM_UI_DISPATCH, 0, 0);
-        }
-    });
+    if (uiBridge_) uiBridge_->Post(std::move(fn));
 }
 
 void MainWindow::DrainUiQueue() {
-    std::deque<std::function<void()>> batch;
-    {
-        std::lock_guard<std::mutex> lock(uiQueueMutex_);
-        batch.swap(uiQueue_);
-    }
-    for (auto& fn : batch) {
-        if (fn) fn();
-    }
+    if (uiBridge_) uiBridge_->Drain();
 }
 
 void MainWindow::RebuildRowHeightImageList() {
@@ -335,6 +317,7 @@ bool MainWindow::CreateAndShow() {
         x, y, w, h,
         nullptr, nullptr, hInst_, this);
     if (!hwnd_) return false;
+    if (uiBridge_) uiBridge_->Attach(hwnd_);
 
     ThemeManager::ApplyWindowFrame(hwnd_, false);
 
@@ -365,8 +348,9 @@ bool MainWindow::CreateAndShow() {
     LayoutAll();
     SwitchNav(state_.activeNav);
 
-    iconService_.SetReadyCallback([this]() {
-        PostToUi([this]() {
+    iconService_.SetReadyCallback([bridge = uiBridge_, this]() {
+        if (!bridge) return;
+        bridge->Post([this]() {
             if (overviewView_) overviewView_->InvalidateIcons();
             if (liveView_) liveView_->InvalidateIcons();
             if (analyticsView_) analyticsView_->InvalidateIcons();
@@ -399,9 +383,12 @@ void MainWindow::InitViews() {
     host_.iconService = &iconService_;
     host_.state = &state_;
     host_.lifecycleToken = lifecycle_.GetToken();
+    host_.uiBridge = uiBridge_;
     host_.isAdmin = isAdmin_;
 
-    host_.postToUi = [this](std::function<void()> fn) { PostToUi(std::move(fn)); };
+    host_.postToUi = [bridge = uiBridge_](std::function<void()> fn) {
+        if (bridge) bridge->Post(std::move(fn));
+    };
     host_.onNavigate = [this](int nav) { SwitchNav(nav); };
     host_.onScopeChanged = [this](const std::string& scope) { SetGlobalScope(scope); };
     host_.onDrillIntoAnalytics = [this](int dim, const DrillFilter& drill) {
@@ -432,7 +419,7 @@ void MainWindow::InitViews() {
     host_.onShowRowContextMenu = [this](const RowActionTarget& target, POINT screenPt) { ShowRowContextMenu(target, screenPt); };
     host_.onOpenRuleBuilder = [this](const RowActionTarget& target) { OpenRuleBuilderForTarget(target); };
     host_.onAddToWatchlist = [this](const RowActionTarget& target) { OpenAddWatchForTarget(target); };
-    host_.onOpenProcessFolder = [this](const std::string& proc) { ProcessPathService::OpenProcessDirectoryAsync(runner_, hwnd_, proc); };
+    host_.onOpenProcessFolder = [this](const std::string& proc) { OpenProcessFolderGuarded(proc); };
     host_.onRequestDbRefresh = [this]() { RequestActiveViewDbRefresh(); };
     host_.onAppearanceChanged = [this](bool langChanged, bool themeChanged) { RefreshAppearance(langChanged, themeChanged); };
     host_.onElevateRestart = [this]() { RestartElevated(); };
@@ -595,42 +582,56 @@ void MainWindow::LayoutAll() {
     HDC hdc = GetDC(hwnd_);
     HGDIOBJ oldF = hdc ? SelectObject(hdc, res_.fontSmall) : nullptr;
 
+    // 测量标题实际宽度以确定右侧分段槽的安全左边界，杜绝 980px 窄窗或英文双探针模式下标题与分段槽重叠
+    int titleNaturalW = res_.S(100);
+    if (hdc) {
+        SelectObject(hdc, res_.fontTitle);
+        std::wstring titleTxt = Localization::TW(kNavKeys[std::clamp(state_.activeNav, 0, 5)]);
+        SIZE tsz{};
+        if (GetTextExtentPoint32W(hdc, titleTxt.c_str(), static_cast<int>(titleTxt.size()), &tsz)) {
+            titleNaturalW = static_cast<int>(tsz.cx);
+        }
+        SelectObject(hdc, res_.fontSmall);
+    }
+    int minDockLeft = rcHeader_.left + padX + std::min<int>(titleNaturalW + res_.S(12), res_.S(136));
+    if (minDockLeft < rcHeader_.left + padX + res_.S(72)) {
+        minDockLeft = rcHeader_.left + padX + res_.S(72);
+    }
+
+    int dockH = res_.S(36);
+    int dockY = (hdrH - dockH) / 2;
+    int dockPad = res_.S(3);
+    int segGap = res_.S(3);
+    int dockBetweenGap = res_.S(10);
+
+    // 预构建时间与口径分段项文本宽度，若总宽超出可用页头空间则统一压缩内边距与宽度，严格限制在 minDockLeft 右侧
+    int rangeTextW[5]{};
+    int rangeW[5]{};
+    int rangeTotalW = 0;
     if (showRange) {
-        int dockH = res_.S(36);
-        int dockY = (hdrH - dockH) / 2;
-        int dockPad = res_.S(3);
-        int segGap = res_.S(3);
-        int widths[5]{};
-        int totalW = dockPad * 2;
+        rangeTotalW = dockPad * 2;
         for (int i = 0; i < 5; ++i) {
             std::wstring lbl = Localization::TW(kRangeKeys[i]);
             if (i == 4 && state_.rangeIndex == 4) {
                 lbl = FormatShortDateW(state_.customStart) + L"-" + FormatShortDateW(state_.customEnd);
             }
-            SIZE sz{ res_.S(52), res_.S(18) };
+            SIZE sz{ res_.S(44), res_.S(18) };
             if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
-            widths[i] = std::max(res_.S(52), static_cast<int>(sz.cx) + res_.S(24));
-            totalW += widths[i] + (i > 0 ? segGap : 0);
+            rangeTextW[i] = static_cast<int>(sz.cx);
+            rangeW[i] = std::max(res_.S(48), rangeTextW[i] + res_.S(22));
+            rangeTotalW += rangeW[i] + (i > 0 ? segGap : 0);
         }
-        rcRangeDock_ = { rx - totalW, dockY, rx, dockY + dockH };
-        int bx = rcRangeDock_.left + dockPad;
-        for (int i = 0; i < 5; ++i) {
-            rcRangeBtns_[i] = { bx, dockY + dockPad, bx + widths[i], dockY + dockH - dockPad };
-            bx += widths[i] + segGap;
-        }
-        rx = rcRangeDock_.left - res_.S(10);
-    } else {
-        rcRangeDock_ = {};
-        for (auto& r : rcRangeBtns_) r = {};
     }
 
-    scopeBtns_.clear();
+    std::vector<std::pair<const char*, const char*>> scopeDefs;
+    std::vector<int> scopeTextW;
+    std::vector<int> scopeW;
+    int scopeTotalW = 0;
     if (showScope) {
-        std::vector<std::pair<const char*, const char*>> defs;
         if (cachedProbeMode_ == ProbeMode::EtwOnly) {
-            defs = { { "SYSTEM", "Toolbar.Scope.System" } };
+            scopeDefs = { { "SYSTEM", "Toolbar.Scope.System" } };
         } else if (cachedProbeMode_ == ProbeMode::ProxyOnly) {
-            defs = {
+            scopeDefs = {
                 { "ALL", "Toolbar.Scope.All" },
                 { "PROXY", "Toolbar.Scope.Proxy" },
                 { "DIRECT", "Toolbar.Scope.Direct" },
@@ -638,7 +639,7 @@ void MainWindow::LayoutAll() {
                 { "ERROR", "Toolbar.Scope.Error" }
             };
         } else {
-            defs = {
+            scopeDefs = {
                 { "ALL", "Toolbar.Scope.All" },
                 { "PROXY", "Toolbar.Scope.Proxy" },
                 { "DIRECT", "Toolbar.Scope.Direct" },
@@ -647,32 +648,90 @@ void MainWindow::LayoutAll() {
                 { "ERROR", "Toolbar.Scope.Error" }
             };
         }
-
-        int dockH = res_.S(36);
-        int dockY = (hdrH - dockH) / 2;
-        int dockPad = res_.S(3);
-        int segGap = res_.S(3);
-        std::vector<int> ws(defs.size(), res_.S(52));
-        int totalW = dockPad * 2;
-        for (size_t i = 0; i < defs.size(); ++i) {
-            std::wstring lbl = Localization::TW(defs[i].second);
-            SIZE ssz{ res_.S(50), res_.S(18) };
+        scopeTextW.resize(scopeDefs.size(), res_.S(40));
+        scopeW.resize(scopeDefs.size(), res_.S(48));
+        scopeTotalW = dockPad * 2;
+        for (size_t i = 0; i < scopeDefs.size(); ++i) {
+            std::wstring lbl = Localization::TW(scopeDefs[i].second);
+            SIZE ssz{ res_.S(40), res_.S(18) };
             if (hdc) {
                 SelectObject(hdc, res_.fontSmall);
                 GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &ssz);
             }
-            ws[i] = std::max(res_.S(52), static_cast<int>(ssz.cx) + res_.S(24));
-            totalW += ws[i] + (i > 0 ? segGap : 0);
+            scopeTextW[i] = static_cast<int>(ssz.cx);
+            scopeW[i] = std::max(res_.S(48), scopeTextW[i] + res_.S(22));
+            scopeTotalW += scopeW[i] + (i > 0 ? segGap : 0);
         }
-        rcScopeDock_ = { rx - totalW, dockY, rx, dockY + dockH };
+    }
+
+    int availDocksW = std::max(res_.S(120), rx - minDockLeft);
+    int combinedW = rangeTotalW + scopeTotalW + ((showRange && showScope) ? dockBetweenGap : 0);
+    if (combinedW > availDocksW) {
+        segGap = res_.S(2);
+        dockBetweenGap = res_.S(6);
+        int compactPad = res_.S(10);
+        if (showRange) {
+            rangeTotalW = dockPad * 2;
+            for (int i = 0; i < 5; ++i) {
+                rangeW[i] = std::max(res_.S(34), rangeTextW[i] + compactPad);
+                rangeTotalW += rangeW[i] + (i > 0 ? segGap : 0);
+            }
+        }
+        if (showScope) {
+            scopeTotalW = dockPad * 2;
+            for (size_t i = 0; i < scopeDefs.size(); ++i) {
+                scopeW[i] = std::max(res_.S(34), scopeTextW[i] + compactPad);
+                scopeTotalW += scopeW[i] + (i > 0 ? segGap : 0);
+            }
+        }
+        combinedW = rangeTotalW + scopeTotalW + ((showRange && showScope) ? dockBetweenGap : 0);
+        if (combinedW > availDocksW && combinedW > 0) {
+            int fixedOverhead = (showRange ? (dockPad * 2 + 4 * segGap) : 0)
+                              + (showScope ? (dockPad * 2 + static_cast<int>(scopeDefs.size() > 0 ? scopeDefs.size() - 1 : 0) * segGap) : 0)
+                              + ((showRange && showScope) ? dockBetweenGap : 0);
+            int targetBtnSum = std::max(res_.S(100), availDocksW - fixedOverhead);
+            int curBtnSum = std::max(1, combinedW - fixedOverhead);
+            if (showRange) {
+                rangeTotalW = dockPad * 2;
+                for (int i = 0; i < 5; ++i) {
+                    rangeW[i] = std::max(res_.S(26), MulDiv(rangeW[i], targetBtnSum, curBtnSum));
+                    rangeTotalW += rangeW[i] + (i > 0 ? segGap : 0);
+                }
+            }
+            if (showScope) {
+                scopeTotalW = dockPad * 2;
+                for (size_t i = 0; i < scopeDefs.size(); ++i) {
+                    scopeW[i] = std::max(res_.S(26), MulDiv(scopeW[i], targetBtnSum, curBtnSum));
+                    scopeTotalW += scopeW[i] + (i > 0 ? segGap : 0);
+                }
+            }
+        }
+    }
+
+    if (showRange) {
+        rcRangeDock_ = { rx - rangeTotalW, dockY, rx, dockY + dockH };
+        int bx = rcRangeDock_.left + dockPad;
+        for (int i = 0; i < 5; ++i) {
+            rcRangeBtns_[i] = { bx, dockY + dockPad, bx + rangeW[i], dockY + dockH - dockPad };
+            bx += rangeW[i] + segGap;
+        }
+        rx = rcRangeDock_.left - dockBetweenGap;
+    } else {
+        rcRangeDock_ = {};
+        for (auto& r : rcRangeBtns_) r = {};
+    }
+
+    scopeBtns_.clear();
+    if (showScope) {
+        rcScopeDock_ = { rx - scopeTotalW, dockY, rx, dockY + dockH };
         int bx = rcScopeDock_.left + dockPad;
-        for (size_t i = 0; i < defs.size(); ++i) {
+        for (size_t i = 0; i < scopeDefs.size(); ++i) {
             ScopeBtn sb;
-            sb.rect = { bx, dockY + dockPad, bx + ws[i], dockY + dockH - dockPad };
-            sb.scope = defs[i].first;
-            sb.locKey = defs[i].second;
+            sb.rect = { bx, dockY + dockPad, bx + scopeW[i], dockY + dockH - dockPad };
+            sb.scope = scopeDefs[i].first;
+            sb.locKey = scopeDefs[i].second;
             scopeBtns_.push_back(std::move(sb));
-            bx += ws[i] + segGap;
+            bx += scopeW[i] + segGap;
         }
     } else {
         rcScopeDock_ = {};
@@ -740,6 +799,7 @@ void MainWindow::RequestActiveViewDbRefresh(bool isPeriodicPoll) {
 }
 
 void MainWindow::RefreshLiveTick() {
+    iconService_.DrainRetiredIcons();
     liveSummary_ = coordinator_.GetLiveSummary("ALL");
     processProxyStats_ = coordinator_.GetProcessProxyStats();
     if (liveSummary_.proxyConnected && !proxyGroupsLoaded_) {
@@ -769,15 +829,17 @@ void MainWindow::RefreshLiveTick() {
 }
 
 void MainWindow::FetchProxyGroupsAsync() {
-    auto token = lifecycle_.GetToken();
-    runner_.Post(TaskLane::Maintenance, [this, token]() {
-        if (!token || !token->IsAlive()) return;
-        auto groups = coordinator_.FetchProxyGroups();
-        if (groups.empty()) return;
-        PostToUi([this, groups = std::move(groups)]() mutable {
-            cachedProxyGroups_ = std::move(groups);
+    host_.RunGuarded(
+        TaskLane::Maintenance,
+        false,
+        [](TelemetryCoordinator& coord) {
+            return coord.FetchProxyGroups();
+        },
+        [this](std::vector<std::string> groups) {
+            if (!groups.empty()) {
+                cachedProxyGroups_ = std::move(groups);
+            }
         });
-    });
 }
 
 void MainWindow::RefreshAppearance(bool langChanged, bool themeChanged) {
@@ -998,11 +1060,22 @@ void MainWindow::PaintContextHeader(HDC hdc, Gdiplus::Graphics& g) {
     SetBkMode(hdc, TRANSPARENT);
 
     int padX = res_.S(14);
+    int titleRight = rcHeader_.right - padX;
+    auto clampRight = [&](const RECT& r) {
+        if (r.right > r.left) {
+            titleRight = std::min<int>(titleRight, static_cast<int>(r.left) - res_.S(10));
+        }
+    };
+    clampRight(rcBtnExport_);
+    clampRight(rcBtnRefresh_);
+    clampRight(rcRangeDock_);
+    clampRight(rcScopeDock_);
+
     HGDIOBJ oldF = SelectObject(hdc, res_.fontTitle);
     SetTextColor(hdc, pal.textPrimary);
     std::wstring title = Localization::TW(kNavKeys[std::clamp(state_.activeNav, 0, 5)]);
-    RECT tr = { rcHeader_.left + padX, rcHeader_.top + res_.S(4), rcHeader_.left + padX + res_.S(240), rcHeader_.bottom };
-    DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT tr = { rcHeader_.left + padX, rcHeader_.top + res_.S(4), std::max<int>(rcHeader_.left + padX, titleRight), rcHeader_.bottom };
+    DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     // 显式直连/代理/全部/系统/拦截分段口径切换槽（审计 / 监控规则页）
     if (rcScopeDock_.right > rcScopeDock_.left && !scopeBtns_.empty()) {
@@ -1026,7 +1099,7 @@ void MainWindow::PaintContextHeader(HDC hdc, Gdiplus::Graphics& g) {
             SelectObject(hdc, active ? res_.fontSmallBold : res_.fontSmall);
             SetTextColor(hdc, active ? activeFg : pal.textSecondary);
             RECT sr = sb.rect;
-            DrawTextW(hdc, Localization::TW(sb.locKey).c_str(), -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, Localization::TW(sb.locKey).c_str(), -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
     }
 
@@ -1048,7 +1121,7 @@ void MainWindow::PaintContextHeader(HDC hdc, Gdiplus::Graphics& g) {
                 lbl = FormatShortDateW(state_.customStart) + L"-" + FormatShortDateW(state_.customEnd);
             }
             RECT rr = rcRangeBtns_[i];
-            DrawTextW(hdc, lbl.c_str(), -1, &rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawTextW(hdc, lbl.c_str(), -1, &rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
     }
 
@@ -1142,16 +1215,18 @@ void MainWindow::OpenExportFlow() {
     req.extraProcessPaths = ProcessPathService::SnapshotCachedPathsUtf8();
 
     ShowToast(Localization::TW("Export.Running"), false);
-    auto token = lifecycle_.GetToken();
-    runner_.Post(TaskLane::Maintenance, [this, req = std::move(req), token]() {
-        if (!token || !token->IsAlive()) return;
-        coordinator_.FlushNow();
-        bool ok = DataExporter::Export(coordinator_.Database(), req);
-        PostToUi([this, ok, path = req.filePath]() {
+    std::wstring outPath = req.filePath;
+    host_.RunGuarded(
+        TaskLane::Maintenance,
+        false,
+        [req = std::move(req)](TelemetryCoordinator& coord) {
+            coord.FlushNow();
+            return DataExporter::Export(coord.Database(), req);
+        },
+        [this, path = std::move(outPath)](bool ok) {
             if (ok) ShowToast(Localization::F1W("Export.Done", path), false);
             else ShowToast(Localization::TW("Export.Failed"), true);
         });
-    });
 }
 
 void MainWindow::OpenRuleBuilderForTarget(const RowActionTarget& target) {
@@ -1188,6 +1263,24 @@ void MainWindow::OpenAddWatchForTarget(const RowActionTarget& target) {
     pre.name = !target.primaryName.empty() ? target.primaryName : target.process;
     pre.enabled = true;
     if (watchlistView_) watchlistView_->OpenNewRuleDialog(pre);
+}
+
+void MainWindow::OpenProcessFolderGuarded(const std::string& processName) {
+    if (processName.empty()) return;
+    host_.RunGuarded(
+        TaskLane::Maintenance,
+        false,
+        [proc = processName](TelemetryCoordinator&) {
+            return ProcessPathService::ResolveProcessPath(proc);
+        },
+        [this](std::wstring fullPath) {
+            if (fullPath.empty()) {
+                ShowToast(Localization::TW("Common.ProcessPathNotFound"), true);
+                return;
+            }
+            std::wstring param = L"/select,\"" + fullPath + L"\"";
+            ShellExecuteW(hwnd_, L"open", L"explorer.exe", param.c_str(), nullptr, SW_SHOWNORMAL);
+        });
 }
 
 void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenPt) {
@@ -1262,7 +1355,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
     std::string resolvedProcPathUtf8;
     if (!target.process.empty() && ProxyRuleGenerator::IsUsableValue(target.process) &&
         target.process.rfind("[Hotspot] ", 0) != 0 && target.process.rfind("[LAN] ", 0) != 0) {
-        std::wstring resolvedPathW = ProcessPathService::ResolveProcessPath(target.process);
+        std::wstring resolvedPathW = ProcessPathService::LookupCachedPathOnly(target.process);
         if (!resolvedPathW.empty()) resolvedProcPathUtf8 = WideToUtf8(resolvedPathW);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         HMENU ppSub = CreatePopupMenu();
@@ -1304,29 +1397,32 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
     switch (cmd) {
         case kCmdCloseConn: {
             std::string cid = target.connectionId;
-            auto token = lifecycle_.GetToken();
-            runner_.Post(TaskLane::Maintenance, [this, cid, token]() {
-                if (!token || !token->IsAlive()) return;
-                auto [ok, err] = coordinator_.CloseProxyConnection(cid);
-                PostToUi([this, ok, err]() {
-                    if (ok) {
+            host_.RunGuarded(
+                TaskLane::Maintenance,
+                false,
+                [cid](TelemetryCoordinator& coord) {
+                    return coord.CloseProxyConnection(cid);
+                },
+                [this](std::pair<bool, std::string> res) {
+                    if (res.first) {
                         ShowToast(Localization::TW("Live.ConnClosed"), false);
                         if (overviewView_ && state_.activeNav == 0) overviewView_->RefreshLive();
                         if (liveView_) liveView_->RefreshLive(true);
                     } else {
-                        ShowToast(Localization::F1W("Live.ConnCloseFail", Utf8ToWide(err)), true);
+                        ShowToast(Localization::F1W("Live.ConnCloseFail", Utf8ToWide(res.second)), true);
                     }
                 });
-            });
             break;
         }
         case kCmdCloseProcConns: {
             std::string proc = target.process;
-            auto token = lifecycle_.GetToken();
-            runner_.Post(TaskLane::Maintenance, [this, proc, token]() {
-                if (!token || !token->IsAlive()) return;
-                int closed = coordinator_.CloseProxyConnectionsByProcess(proc);
-                PostToUi([this, closed]() {
+            host_.RunGuarded(
+                TaskLane::Maintenance,
+                false,
+                [proc](TelemetryCoordinator& coord) {
+                    return coord.CloseProxyConnectionsByProcess(proc);
+                },
+                [this](int closed) {
                     if (closed > 0) {
                         ShowToast(Localization::TW("Live.ConnClosed"), false);
                         if (overviewView_ && state_.activeNav == 0) overviewView_->RefreshLive();
@@ -1335,7 +1431,6 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
                         ShowToast(Localization::F1W("Live.ConnCloseFail", L"0"), true);
                     }
                 });
-            });
             break;
         }
         case kCmdDrillDown: {
@@ -1438,7 +1533,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
             break;
         }
         case kCmdOpenProcDir:
-            ProcessPathService::OpenProcessDirectoryAsync(runner_, hwnd_, target.process);
+            OpenProcessFolderGuarded(target.process);
             break;
         case kCmdCopyName:
             CopyTextToClipboard(hwnd_, Utf8ToWide(target.primaryName));
@@ -1489,12 +1584,24 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
 
 void MainWindow::RestartElevated() {
     SaveWindowGeometry(true);
-    wchar_t exePath[MAX_PATH]{};
-    if (!GetModuleFileNameW(nullptr, exePath, MAX_PATH)) return;
+    std::wstring exePath;
+    DWORD cap = 512;
+    while (cap <= 32768) {
+        std::wstring buf(cap, L'\0');
+        DWORD len = GetModuleFileNameW(nullptr, buf.data(), cap);
+        if (len == 0) return;
+        if (len < cap - 1) {
+            buf.resize(len);
+            exePath = std::move(buf);
+            break;
+        }
+        cap *= 2;
+    }
+    if (exePath.empty()) return;
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.lpVerb = L"runas";
-    sei.lpFile = exePath;
+    sei.lpFile = exePath.c_str();
     sei.lpParameters = L"--wait-mutex";
     sei.nShow = SW_SHOWNORMAL;
     if (ShellExecuteExW(&sei)) {
@@ -1993,6 +2100,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             KillTimer(hwnd_, kTimerSaveGeomId);
             toast_.Destroy();
             ReleaseBackBuffer();
+            if (uiBridge_) uiBridge_->Detach();
             lifecycle_.Invalidate();
             hwnd_ = nullptr;
             if (!forceClose_ && (!isExitingProvider_ || !isExitingProvider_())) {

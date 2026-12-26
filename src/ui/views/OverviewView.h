@@ -68,7 +68,9 @@ private:
     RECT rcTrendCard_{};
     RECT rcTrendPlot_{};
     RECT rcProcCard_{};
+    RECT rcBtnViewAllProc_{};
     RECT rcLiveListCard_{};
+    RECT rcBtnViewAllLive_{};
 
     // 数据缓存
     OverviewStats stats_{};

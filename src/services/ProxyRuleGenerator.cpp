@@ -11,10 +11,25 @@ namespace {
 std::string EscapeJsonStr(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
-    for (char c : s) {
-        if (c == '\\') out += "\\\\";
-        else if (c == '"') out += "\\\"";
-        else out.push_back(c);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
     }
     return out;
 }
@@ -172,8 +187,15 @@ std::pair<RuleMatchKind, std::string> ProxyRuleGenerator::InferDefaultRule(
     if (IsUsableValue(ctx.sourceIp) && ctx.sourceIp != "127.0.0.1" && ctx.sourceIp != "::1")
         return { RuleMatchKind::SrcIpCidr, NormalizeValue(RuleMatchKind::SrcIpCidr, ctx.sourceIp) };
 
-    if (IsUsableValue(ctx.process))
-        return { RuleMatchKind::ProcessName, TrimAscii(ctx.process) };
+    if (IsUsableValue(ctx.process)) {
+        if (ctx.process.rfind("[Hotspot] ", 0) == 0 || ctx.process.rfind("[LAN] ", 0) == 0) {
+            std::string ip = ctx.process.rfind("[Hotspot] ", 0) == 0 ? ctx.process.substr(10) : ctx.process.substr(6);
+            if (CompiledWatchRule::IsValidIpAddress(ip))
+                return { RuleMatchKind::SrcIpCidr, NormalizeValue(RuleMatchKind::SrcIpCidr, ip) };
+        } else {
+            return { RuleMatchKind::ProcessName, TrimAscii(ctx.process) };
+        }
+    }
 
     if (ctx.destPort > 0)
         return { RuleMatchKind::DestPort, std::to_string(ctx.destPort) };
@@ -191,28 +213,10 @@ bool ProxyRuleGenerator::CanBuildRule(
 }
 
 std::string ProxyRuleGenerator::BuildProcessProxyCaveat(
-    ProxyKernelType kernel,
-    RuleMatchKind kind,
-    bool processProxyActive) {
-    if (!processProxyActive) return {};
-    if (kind != RuleMatchKind::ProcessName && kind != RuleMatchKind::ProcessPath) return {};
-
-    switch (kernel) {
-        case ProxyKernelType::ClashMihomo:
-        case ProxyKernelType::SurgeLoon:
-            return "# 提示：进程透明代理激活期间，代理内核入站侧观测到的宿主进程为 TrafficLens.exe，"
-                   "按原应用生成的 PROCESS-NAME / PROCESS-PATH 规则将无法匹配。"
-                   "建议在 TrafficLens 中为策略分组配置专属端口并配合 IN-NAME / IN-PORT 规则，或采用域名/IP 规则分流。";
-        case ProxyKernelType::SingBox:
-            return "// 提示：进程透明代理激活期间，代理内核入站侧观测到的宿主进程为 TrafficLens.exe，"
-                   "按原应用生成的 process_name / process_path 规则将无法匹配。"
-                   "建议在 TrafficLens 中为策略分组配置专属端口并改用 inbound 入站分流，或采用域名/IP 规则分流。";
-        case ProxyKernelType::V2RayXray:
-            return "// 提示：进程透明代理激活期间，代理内核入站侧观测到的宿主进程为 TrafficLens.exe，"
-                   "且 V2Ray / Xray 路由不支持进程名/路径匹配；请改用域名、IP 或专属入站端口（inboundTag）规则分流。";
-        default:
-            return {};
-    }
+    ProxyKernelType /*kernel*/,
+    RuleMatchKind /*kind*/,
+    bool /*processProxyActive*/) {
+    return {};
 }
 
 std::string ProxyRuleGenerator::Generate(
@@ -253,7 +257,7 @@ std::string ProxyRuleGenerator::Generate(
                 case RuleMatchKind::IpCidr: ruleBody = std::string(value.find(':') != std::string::npos ? "IP-CIDR6," : "IP-CIDR,") + value + "," + outbound + ",no-resolve"; break;
                 case RuleMatchKind::DestPort: ruleBody = "DEST-PORT," + value + "," + outbound; break;
                 case RuleMatchKind::SrcIpCidr: ruleBody = "SRC-IP," + value + "," + outbound; break;
-                case RuleMatchKind::InboundPort: ruleBody = "IN-PORT," + value + "," + outbound; break;
+                case RuleMatchKind::InboundPort: ruleBody = {}; break;
             }
             break;
 
@@ -270,10 +274,14 @@ std::string ProxyRuleGenerator::Generate(
                 case RuleMatchKind::DestPort: {
                     char* ep = nullptr;
                     long p = std::strtol(value.c_str(), &ep, 10);
-                    if (ep && *ep == '\0' && p > 0)
+                    if (ep && *ep == '\0' && p >= 1 && p <= 65535) {
                         ruleBody = "{\"port\": [" + std::to_string(p) + "], \"outbound\": \"" + eo + "\"}";
-                    else
-                        ruleBody = "{\"port_range\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}";
+                    } else {
+                        std::string rng = value;
+                        size_t dash = rng.find('-');
+                        if (dash != std::string::npos) rng[dash] = ':';
+                        ruleBody = "{\"port_range\": [\"" + EscapeJsonStr(rng) + "\"], \"outbound\": \"" + eo + "\"}";
+                    }
                     break;
                 }
                 case RuleMatchKind::SrcIpCidr: ruleBody = "{\"source_ip_cidr\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}"; break;
@@ -295,7 +303,7 @@ std::string ProxyRuleGenerator::Generate(
                 case RuleMatchKind::InboundPort: ruleBody = "{\"type\": \"field\", \"inboundTag\": [\"in-" + ev + "\"], \"outboundTag\": \"" + eo + "\"}"; break;
                 case RuleMatchKind::ProcessName:
                 case RuleMatchKind::ProcessPath:
-                    ruleBody = "// V2Ray / Xray routing does not match process names/paths (" + ev + "); use domain or IP rules.";
+                    ruleBody = {};
                     break;
             }
             break;
