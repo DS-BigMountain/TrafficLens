@@ -64,12 +64,25 @@ bool IsEditControlFocused() {
 
 const char* kNavKeys[6] = {
     "Nav.Overview",
-    "Nav.Live",
     "Nav.Audit",
     "Nav.Watchlist",
+    "Nav.Live",
     "Nav.ProcessProxy",
     "Nav.Settings"
 };
+
+std::string NormalizeScope(const std::string& scope, ProbeMode mode) {
+    if (mode == ProbeMode::EtwOnly) {
+        if (EqualsIgnoreCase(scope, "ALL")) return "ALL";
+        return "SYSTEM";
+    }
+    if (EqualsIgnoreCase(scope, "PROXY")) return "PROXY";
+    if (EqualsIgnoreCase(scope, "DIRECT")) return "DIRECT";
+    if (EqualsIgnoreCase(scope, "SYSTEM")) {
+        return (mode == ProbeMode::ProxyOnly) ? "ALL" : "SYSTEM";
+    }
+    return "ALL";
+}
 
 const char* kRangeKeys[5] = {
     "Toolbar.Range.Today",
@@ -117,6 +130,7 @@ MainWindow::MainWindow(
 }
 
 MainWindow::~MainWindow() {
+    hoverTooltip_.Detach();
     SetAppDialogsCoordinator(nullptr);
     if (uiBridge_) uiBridge_->Detach();
     lifecycle_.Invalidate();
@@ -202,6 +216,8 @@ bool MainWindow::CreateAndShow() {
 
     auto cfg = coordinator_.GetConfig();
     cachedProbeMode_ = cfg.probeMode;
+    state_.scope = NormalizeScope(state_.scope, cachedProbeMode_);
+    kpiStrip_.SetStats(state_.cachedOverviewStats, cachedProbeMode_);
     ThemeManager::SetMode(cfg.themeMode);
     const auto& pal = ThemeManager::Colors();
 
@@ -344,6 +360,8 @@ bool MainWindow::CreateAndShow() {
     }
 
     SetAppDialogsCoordinator(&coordinator_);
+    hoverTooltip_.Attach(hwnd_, hInst_, res_.dpi);
+    hoverTooltip_.ApplyTheme(ThemeManager::IsDark(), res_.dpi);
     InitViews();
     LayoutAll();
     SwitchNav(state_.activeNav);
@@ -377,6 +395,7 @@ void MainWindow::InitViews() {
     host_.hwnd = hwnd_;
     host_.hInst = hInst_;
     host_.res = &res_;
+    host_.tooltip = &hoverTooltip_;
     host_.rowHeightImgList = rowHeightImgList_;
     host_.coordinator = &coordinator_;
     host_.runner = &runner_;
@@ -391,6 +410,13 @@ void MainWindow::InitViews() {
     };
     host_.onNavigate = [this](int nav) { SwitchNav(nav); };
     host_.onScopeChanged = [this](const std::string& scope) { SetGlobalScope(scope); };
+    host_.onOverviewStatsUpdated = [this](const OverviewStats& st) {
+        state_.cachedOverviewStats = st;
+        kpiStrip_.SetStats(state_.cachedOverviewStats, cachedProbeMode_);
+        if (ShowHeroBand() && hwnd_ && IsWindow(hwnd_)) {
+            InvalidateRect(hwnd_, &kpiStrip_.Bounds(), FALSE);
+        }
+    };
     host_.onDrillIntoAnalytics = [this](int dim, const DrillFilter& drill) {
         if (dim >= 0) {
             state_.analyticsDim = std::clamp(dim, 0, 7);
@@ -401,13 +427,13 @@ void MainWindow::InitViews() {
         if (analyticsView_ && !drill.IsEmpty()) {
             analyticsView_->InspectExternalDrill(drill);
         }
-        SwitchNav(2);
+        SwitchNav(NavIndex::Audit);
     };
     host_.onZoomTimeInterval = [this](int64_t startEp, int64_t endEp, const std::wstring& label) {
         state_.exactStartEpoch = startEp;
         state_.exactEndEpoch = endEp;
         state_.exactRangeLabel = label;
-        SwitchNav(2);
+        SwitchNav(NavIndex::Audit);
     };
     host_.onClearExactTime = [this]() {
         state_.exactStartEpoch.reset();
@@ -425,10 +451,17 @@ void MainWindow::InitViews() {
     host_.onElevateRestart = [this]() { RestartElevated(); };
     host_.onConfigUpdated = [this]() {
         auto cfg = coordinator_.GetConfig();
+        bool modeChanged = (cachedProbeMode_ != cfg.probeMode);
         cachedProbeMode_ = cfg.probeMode;
-        if (cfg.probeMode == ProbeMode::EtwOnly) state_.scope = "SYSTEM";
-        else if (cfg.probeMode == ProbeMode::ProxyOnly && EqualsIgnoreCase(state_.scope, "SYSTEM")) state_.scope = "ALL";
+        if (modeChanged && cfg.probeMode == ProbeMode::EtwOnly) {
+            state_.scope = "SYSTEM";
+        } else {
+            state_.scope = NormalizeScope(state_.scope, cachedProbeMode_);
+        }
+        kpiStrip_.SetStats(state_.cachedOverviewStats, cachedProbeMode_);
         if (overviewView_) overviewView_->OnConfigUpdated();
+        if (analyticsView_) analyticsView_->OnConfigUpdated();
+        if (watchlistView_) watchlistView_->OnConfigUpdated();
         if (cfg.rememberWindowPlacement && windowReady_) SaveWindowGeometry(false);
         LayoutAll();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -486,10 +519,10 @@ bool MainWindow::HandleAcceleratorMessage(const MSG& msg) {
             return true;
         }
         if (ctrl && (msg.wParam == 'F' || msg.wParam == 'f')) {
-            if (state_.activeNav == 0) SwitchNav(2);
-            if (state_.activeNav == 1 && liveView_) { liveView_->FocusSearch(); return true; }
-            if (state_.activeNav == 2 && analyticsView_) { analyticsView_->FocusSearch(); return true; }
-            if (state_.activeNav == 3 && watchlistView_) { watchlistView_->FocusSearch(); return true; }
+            if (state_.activeNav == NavIndex::Overview) SwitchNav(NavIndex::Audit);
+            if (state_.activeNav == NavIndex::Audit && analyticsView_) { analyticsView_->FocusSearch(); return true; }
+            if (state_.activeNav == NavIndex::Watchlist && watchlistView_) { watchlistView_->FocusSearch(); return true; }
+            if (state_.activeNav == NavIndex::Live && liveView_) { liveView_->FocusSearch(); return true; }
             return false;
         }
         if (msg.wParam == VK_F5) {
@@ -498,29 +531,35 @@ bool MainWindow::HandleAcceleratorMessage(const MSG& msg) {
             ShowToast(Localization::TW("Toolbar.Refresh"), false);
             return true;
         }
-        if (msg.wParam == VK_SPACE && !IsEditControlFocused() && state_.activeNav == 1 && liveView_) {
+        if (msg.wParam == VK_SPACE && !IsEditControlFocused() && state_.activeNav == NavIndex::Live && liveView_) {
             liveView_->TogglePause();
             return true;
         }
-        if (msg.wParam == VK_RETURN && state_.activeNav == 2 && analyticsView_) {
+        if (msg.wParam == VK_RETURN && state_.activeNav == NavIndex::Audit && analyticsView_) {
             if (analyticsView_->HandleReturnKey()) return true;
         }
-        if (ctrl && (msg.wParam == 'C' || msg.wParam == 'c') && !IsEditControlFocused() && state_.activeNav == 2 && analyticsView_) {
+        if (ctrl && (msg.wParam == 'C' || msg.wParam == 'c') && !IsEditControlFocused() && state_.activeNav == NavIndex::Audit && analyticsView_) {
             if (analyticsView_->HandleCopyKey()) return true;
         }
         if (msg.wParam == VK_ESCAPE) {
-            if (state_.activeNav == 1 && liveView_ && liveView_->HandleEscape()) return true;
-            if (state_.activeNav == 2 && analyticsView_ && analyticsView_->HandleEscape()) return true;
-            if (state_.activeNav == 3 && watchlistView_ && watchlistView_->HandleEscape()) return true;
+            if (state_.activeNav == NavIndex::Audit && analyticsView_ && analyticsView_->HandleEscape()) return true;
+            if (state_.activeNav == NavIndex::Watchlist && watchlistView_ && watchlistView_->HandleEscape()) return true;
+            if (state_.activeNav == NavIndex::Live && liveView_ && liveView_->HandleEscape()) return true;
         }
-        if (msg.wParam == VK_DELETE && !IsEditControlFocused() && state_.activeNav == 3 && watchlistView_) {
+        if (msg.wParam == VK_DELETE && !IsEditControlFocused() && state_.activeNav == NavIndex::Watchlist && watchlistView_) {
             if (watchlistView_->HandleDeleteKey()) return true;
         }
-        if (msg.wParam == VK_DELETE && !IsEditControlFocused() && state_.activeNav == 4 && processProxyView_) {
+        if (msg.wParam == VK_DELETE && !IsEditControlFocused() && state_.activeNav == NavIndex::ProcessProxy && processProxyView_) {
             if (processProxyView_->HandleDeleteKey()) return true;
         }
     }
     return false;
+}
+
+bool MainWindow::ShowHeroBand() const {
+    return state_.activeNav == NavIndex::Overview
+        || state_.activeNav == NavIndex::Audit
+        || state_.activeNav == NavIndex::Watchlist;
 }
 
 void MainWindow::LayoutAll() {
@@ -548,7 +587,7 @@ void MainWindow::LayoutAll() {
     int footPad = res_.S(10);
     rcProbeFooter_ = { footPad, H - footPad - probeH, sideW - footPad, H - footPad };
     rcLiveFooter_  = { footPad, rcProbeFooter_.top - res_.S(8) - liveH, sideW - footPad, rcProbeFooter_.top - res_.S(8) };
-    rcNavItems_[5] = { navPad, rcLiveFooter_.top - res_.S(12) - itemH, sideW - navPad, rcLiveFooter_.top - res_.S(12) };
+    rcNavItems_[NavIndex::Settings] = { navPad, rcLiveFooter_.top - res_.S(12) - itemH, sideW - navPad, rcLiveFooter_.top - res_.S(12) };
 
     // 右侧上下文页头（只承载本页所需的上下文控制）
     int hdrH = res_.S(58);
@@ -559,11 +598,9 @@ void MainWindow::LayoutAll() {
     int toolY = (hdrH - toolSz) / 2;
     int rx = W - padX;
 
-    bool showExport = (state_.activeNav == 0 || state_.activeNav == 2 || state_.activeNav == 3);
-    bool showRefresh = (state_.activeNav != 5);
-    bool showRange = (state_.activeNav == 0 || state_.activeNav == 2 || state_.activeNav == 3);
-    // 总览页的顶部指标带即口径切换器，避免与右上口径下拉框重复；仅审计与规则页显示口径下拉框
-    bool showScope = (state_.activeNav == 2 || state_.activeNav == 3);
+    bool showExport = (state_.activeNav == NavIndex::Overview || state_.activeNav == NavIndex::Audit || state_.activeNav == NavIndex::Watchlist);
+    bool showRefresh = (state_.activeNav != NavIndex::Settings);
+    bool showRange = (state_.activeNav == NavIndex::Overview || state_.activeNav == NavIndex::Audit || state_.activeNav == NavIndex::Watchlist);
 
     if (showExport) {
         rcBtnExport_ = { rx - toolSz, toolY, rx, toolY + toolSz };
@@ -582,11 +619,11 @@ void MainWindow::LayoutAll() {
     HDC hdc = GetDC(hwnd_);
     HGDIOBJ oldF = hdc ? SelectObject(hdc, res_.fontSmall) : nullptr;
 
-    // 测量标题实际宽度以确定右侧分段槽的安全左边界，杜绝 980px 窄窗或英文双探针模式下标题与分段槽重叠
+    // 测量标题实际宽度以确定右侧分段槽的安全左边界，杜绝 980px 窄窗下标题与分段槽重叠
     int titleNaturalW = res_.S(100);
     if (hdc) {
         SelectObject(hdc, res_.fontTitle);
-        std::wstring titleTxt = Localization::TW(kNavKeys[std::clamp(state_.activeNav, 0, 5)]);
+        std::wstring titleTxt = Localization::TW(kNavKeys[std::clamp(state_.activeNav, NavIndex::Overview, NavIndex::Settings)]);
         SIZE tsz{};
         if (GetTextExtentPoint32W(hdc, titleTxt.c_str(), static_cast<int>(titleTxt.size()), &tsz)) {
             titleNaturalW = static_cast<int>(tsz.cx);
@@ -602,9 +639,7 @@ void MainWindow::LayoutAll() {
     int dockY = (hdrH - dockH) / 2;
     int dockPad = res_.S(3);
     int segGap = res_.S(3);
-    int dockBetweenGap = res_.S(10);
 
-    // 预构建时间与口径分段项文本宽度，若总宽超出可用页头空间则统一压缩内边距与宽度，严格限制在 minDockLeft 右侧
     int rangeTextW[5]{};
     int rangeW[5]{};
     int rangeTotalW = 0;
@@ -621,120 +656,37 @@ void MainWindow::LayoutAll() {
             rangeW[i] = std::max(res_.S(48), rangeTextW[i] + res_.S(22));
             rangeTotalW += rangeW[i] + (i > 0 ? segGap : 0);
         }
-    }
 
-    std::vector<std::pair<const char*, const char*>> scopeDefs;
-    std::vector<int> scopeTextW;
-    std::vector<int> scopeW;
-    int scopeTotalW = 0;
-    if (showScope) {
-        if (cachedProbeMode_ == ProbeMode::EtwOnly) {
-            scopeDefs = { { "SYSTEM", "Toolbar.Scope.System" } };
-        } else if (cachedProbeMode_ == ProbeMode::ProxyOnly) {
-            scopeDefs = {
-                { "ALL", "Toolbar.Scope.All" },
-                { "PROXY", "Toolbar.Scope.Proxy" },
-                { "DIRECT", "Toolbar.Scope.Direct" },
-                { "REJECT", "Toolbar.Scope.Reject" },
-                { "ERROR", "Toolbar.Scope.Error" }
-            };
-        } else {
-            scopeDefs = {
-                { "ALL", "Toolbar.Scope.All" },
-                { "PROXY", "Toolbar.Scope.Proxy" },
-                { "DIRECT", "Toolbar.Scope.Direct" },
-                { "SYSTEM", "Toolbar.Scope.System" },
-                { "REJECT", "Toolbar.Scope.Reject" },
-                { "ERROR", "Toolbar.Scope.Error" }
-            };
-        }
-        scopeTextW.resize(scopeDefs.size(), res_.S(40));
-        scopeW.resize(scopeDefs.size(), res_.S(48));
-        scopeTotalW = dockPad * 2;
-        for (size_t i = 0; i < scopeDefs.size(); ++i) {
-            std::wstring lbl = Localization::TW(scopeDefs[i].second);
-            SIZE ssz{ res_.S(40), res_.S(18) };
-            if (hdc) {
-                SelectObject(hdc, res_.fontSmall);
-                GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &ssz);
-            }
-            scopeTextW[i] = static_cast<int>(ssz.cx);
-            scopeW[i] = std::max(res_.S(48), scopeTextW[i] + res_.S(22));
-            scopeTotalW += scopeW[i] + (i > 0 ? segGap : 0);
-        }
-    }
-
-    int availDocksW = std::max(res_.S(120), rx - minDockLeft);
-    int combinedW = rangeTotalW + scopeTotalW + ((showRange && showScope) ? dockBetweenGap : 0);
-    if (combinedW > availDocksW) {
-        segGap = res_.S(2);
-        dockBetweenGap = res_.S(6);
-        int compactPad = res_.S(10);
-        if (showRange) {
+        int availDocksW = std::max(res_.S(120), rx - minDockLeft);
+        if (rangeTotalW > availDocksW) {
+            segGap = res_.S(2);
+            int compactPad = res_.S(10);
             rangeTotalW = dockPad * 2;
             for (int i = 0; i < 5; ++i) {
                 rangeW[i] = std::max(res_.S(34), rangeTextW[i] + compactPad);
                 rangeTotalW += rangeW[i] + (i > 0 ? segGap : 0);
             }
-        }
-        if (showScope) {
-            scopeTotalW = dockPad * 2;
-            for (size_t i = 0; i < scopeDefs.size(); ++i) {
-                scopeW[i] = std::max(res_.S(34), scopeTextW[i] + compactPad);
-                scopeTotalW += scopeW[i] + (i > 0 ? segGap : 0);
-            }
-        }
-        combinedW = rangeTotalW + scopeTotalW + ((showRange && showScope) ? dockBetweenGap : 0);
-        if (combinedW > availDocksW && combinedW > 0) {
-            int fixedOverhead = (showRange ? (dockPad * 2 + 4 * segGap) : 0)
-                              + (showScope ? (dockPad * 2 + static_cast<int>(scopeDefs.size() > 0 ? scopeDefs.size() - 1 : 0) * segGap) : 0)
-                              + ((showRange && showScope) ? dockBetweenGap : 0);
-            int targetBtnSum = std::max(res_.S(100), availDocksW - fixedOverhead);
-            int curBtnSum = std::max(1, combinedW - fixedOverhead);
-            if (showRange) {
+            if (rangeTotalW > availDocksW && rangeTotalW > 0) {
+                int fixedOverhead = dockPad * 2 + 4 * segGap;
+                int targetBtnSum = std::max(res_.S(100), availDocksW - fixedOverhead);
+                int curBtnSum = std::max(1, rangeTotalW - fixedOverhead);
                 rangeTotalW = dockPad * 2;
                 for (int i = 0; i < 5; ++i) {
                     rangeW[i] = std::max(res_.S(26), MulDiv(rangeW[i], targetBtnSum, curBtnSum));
                     rangeTotalW += rangeW[i] + (i > 0 ? segGap : 0);
                 }
             }
-            if (showScope) {
-                scopeTotalW = dockPad * 2;
-                for (size_t i = 0; i < scopeDefs.size(); ++i) {
-                    scopeW[i] = std::max(res_.S(26), MulDiv(scopeW[i], targetBtnSum, curBtnSum));
-                    scopeTotalW += scopeW[i] + (i > 0 ? segGap : 0);
-                }
-            }
         }
-    }
 
-    if (showRange) {
         rcRangeDock_ = { rx - rangeTotalW, dockY, rx, dockY + dockH };
         int bx = rcRangeDock_.left + dockPad;
         for (int i = 0; i < 5; ++i) {
             rcRangeBtns_[i] = { bx, dockY + dockPad, bx + rangeW[i], dockY + dockH - dockPad };
             bx += rangeW[i] + segGap;
         }
-        rx = rcRangeDock_.left - dockBetweenGap;
     } else {
         rcRangeDock_ = {};
         for (auto& r : rcRangeBtns_) r = {};
-    }
-
-    scopeBtns_.clear();
-    if (showScope) {
-        rcScopeDock_ = { rx - scopeTotalW, dockY, rx, dockY + dockH };
-        int bx = rcScopeDock_.left + dockPad;
-        for (size_t i = 0; i < scopeDefs.size(); ++i) {
-            ScopeBtn sb;
-            sb.rect = { bx, dockY + dockPad, bx + scopeW[i], dockY + dockH - dockPad };
-            sb.scope = scopeDefs[i].first;
-            sb.locKey = scopeDefs[i].second;
-            scopeBtns_.push_back(std::move(sb));
-            bx += scopeW[i] + segGap;
-        }
-    } else {
-        rcScopeDock_ = {};
     }
 
     if (hdc) {
@@ -742,35 +694,74 @@ void MainWindow::LayoutAll() {
         ReleaseDC(hwnd_, hdc);
     }
 
-    // 主内容区：仅即时排布当前可见视图，隐藏视图延后至切换时按需排布，大幅降低窗口拉伸开销
-    rcContent_ = { sideW + padX, hdrH + res_.S(4), W - padX, H - res_.S(14) };
+    // 顶部共享双联遥测带（总览 / 流量审计 / 监控规则一致显示）+ 主内容区
+    int contentLeft = sideW + padX;
+    int contentTop = hdrH + res_.S(4);
+    int contentRight = W - padX;
+    int contentBottom = H - res_.S(14);
+    if (ShowHeroBand()) {
+        int heroGap = res_.S(12);
+        int heroH = res_.S(130);
+        int bandW = std::max<int>(0, contentRight - contentLeft);
+        rcHeroBand_ = { contentLeft, contentTop, contentRight, contentTop + heroH };
+
+        int minLiveW = std::min<int>(res_.S(310), std::max<int>(res_.S(220), (bandW - heroGap) * 37 / 100));
+        int kpiW = (bandW - heroGap) * 63 / 100;
+        if (bandW - heroGap - kpiW < minLiveW) kpiW = std::max<int>(res_.S(320), bandW - heroGap - minLiveW);
+
+        RECT rcKpi = { rcHeroBand_.left, rcHeroBand_.top, rcHeroBand_.left + kpiW, rcHeroBand_.bottom };
+        kpiStrip_.Layout(rcKpi);
+        rcLiveHero_ = { rcKpi.right + heroGap, rcHeroBand_.top, rcHeroBand_.right, rcHeroBand_.bottom };
+
+        int liveW = rcLiveHero_.right - rcLiveHero_.left;
+        int rateColW = std::clamp<int>(liveW * 42 / 100, res_.S(116), res_.S(204));
+        rcLiveSpark_ = {
+            rcLiveHero_.left + rateColW + res_.S(12),
+            rcLiveHero_.top + res_.S(38),
+            rcLiveHero_.right - res_.S(12),
+            rcLiveHero_.bottom - res_.S(10)
+        };
+        rcContent_ = { contentLeft, rcHeroBand_.bottom + heroGap, contentRight, contentBottom };
+    } else {
+        rcHeroBand_ = {};
+        rcLiveHero_ = {};
+        rcLiveSpark_ = {};
+        kpiStrip_.Layout({});
+        rcContent_ = { contentLeft, contentTop, contentRight, contentBottom };
+    }
+
     for (bool& d : viewLayoutDirty_) d = true;
+    hoverTooltip_.ClearAll();
     LayoutActiveViewOnly();
 }
 
 void MainWindow::LayoutActiveViewOnly() {
-    int nav = std::clamp(state_.activeNav, 0, 5);
+    int nav = std::clamp(state_.activeNav, NavIndex::Overview, NavIndex::Settings);
     if (!viewLayoutDirty_[nav]) return;
     switch (nav) {
-        case 0: if (overviewView_) overviewView_->Layout(rcContent_); break;
-        case 1: if (liveView_) liveView_->Layout(rcContent_); break;
-        case 2: if (analyticsView_) analyticsView_->Layout(rcContent_); break;
-        case 3: if (watchlistView_) watchlistView_->Layout(rcContent_); break;
-        case 4: if (processProxyView_) processProxyView_->Layout(rcContent_); break;
-        case 5: if (settingsView_) settingsView_->Layout(rcContent_); break;
+        case NavIndex::Overview: if (overviewView_) overviewView_->Layout(rcContent_); break;
+        case NavIndex::Audit: if (analyticsView_) analyticsView_->Layout(rcContent_); break;
+        case NavIndex::Watchlist: if (watchlistView_) watchlistView_->Layout(rcContent_); break;
+        case NavIndex::Live: if (liveView_) liveView_->Layout(rcContent_); break;
+        case NavIndex::ProcessProxy: if (processProxyView_) processProxyView_->Layout(rcContent_); break;
+        case NavIndex::Settings: if (settingsView_) settingsView_->Layout(rcContent_); break;
         default: break;
     }
     viewLayoutDirty_[nav] = false;
 }
 
 void MainWindow::SwitchNav(int nav) {
-    state_.activeNav = std::clamp(nav, 0, 5);
-    if (overviewView_) overviewView_->SetVisible(state_.activeNav == 0);
-    if (liveView_) liveView_->SetVisible(state_.activeNav == 1);
-    if (analyticsView_) analyticsView_->SetVisible(state_.activeNav == 2);
-    if (watchlistView_) watchlistView_->SetVisible(state_.activeNav == 3);
-    if (processProxyView_) processProxyView_->SetVisible(state_.activeNav == 4);
-    if (settingsView_) settingsView_->SetVisible(state_.activeNav == 5);
+    state_.activeNav = std::clamp(nav, NavIndex::Overview, NavIndex::Settings);
+    hoverTooltip_.ClearAll();
+    kpiStrip_.HandleMouseLeave();
+    hoveredLiveSpark_ = -1;
+    kpiStrip_.SetStats(state_.cachedOverviewStats, cachedProbeMode_);
+    if (overviewView_) overviewView_->SetVisible(state_.activeNav == NavIndex::Overview);
+    if (analyticsView_) analyticsView_->SetVisible(state_.activeNav == NavIndex::Audit);
+    if (watchlistView_) watchlistView_->SetVisible(state_.activeNav == NavIndex::Watchlist);
+    if (liveView_) liveView_->SetVisible(state_.activeNav == NavIndex::Live);
+    if (processProxyView_) processProxyView_->SetVisible(state_.activeNav == NavIndex::ProcessProxy);
+    if (settingsView_) settingsView_->SetVisible(state_.activeNav == NavIndex::Settings);
 
     LayoutAll();
     RequestActiveViewDbRefresh();
@@ -779,8 +770,9 @@ void MainWindow::SwitchNav(int nav) {
 }
 
 void MainWindow::SetGlobalScope(const std::string& scope) {
-    if (EqualsIgnoreCase(state_.scope, scope)) return;
-    state_.scope = scope;
+    std::string normalized = NormalizeScope(scope, cachedProbeMode_);
+    if (EqualsIgnoreCase(state_.scope, normalized)) return;
+    state_.scope = std::move(normalized);
     LayoutAll();
     RequestActiveViewDbRefresh();
     RefreshLiveTick();
@@ -789,11 +781,11 @@ void MainWindow::SetGlobalScope(const std::string& scope) {
 
 void MainWindow::RequestActiveViewDbRefresh(bool isPeriodicPoll) {
     switch (state_.activeNav) {
-        case 0: if (overviewView_) overviewView_->RequestDbRefresh(); break;
-        case 2: if (analyticsView_) analyticsView_->RequestDbRefresh(isPeriodicPoll); break;
-        case 3: if (watchlistView_) watchlistView_->RequestDbRefresh(); break;
-        case 4: if (processProxyView_) processProxyView_->RefreshLive(); break;
-        case 5: if (settingsView_) settingsView_->RefreshStatsAndLogs(); break;
+        case NavIndex::Overview: if (overviewView_) overviewView_->RequestDbRefresh(); break;
+        case NavIndex::Audit: if (analyticsView_) analyticsView_->RequestDbRefresh(isPeriodicPoll); break;
+        case NavIndex::Watchlist: if (watchlistView_) watchlistView_->RequestDbRefresh(); break;
+        case NavIndex::ProcessProxy: if (processProxyView_) processProxyView_->RefreshLive(); break;
+        case NavIndex::Settings: if (settingsView_) settingsView_->RefreshStatsAndLogs(); break;
         default: break;
     }
 }
@@ -801,6 +793,7 @@ void MainWindow::RequestActiveViewDbRefresh(bool isPeriodicPoll) {
 void MainWindow::RefreshLiveTick() {
     iconService_.DrainRetiredIcons();
     liveSummary_ = coordinator_.GetLiveSummary("ALL");
+    rateHistory_ = coordinator_.GetRateHistory("ALL");
     processProxyStats_ = coordinator_.GetProcessProxyStats();
     if (liveSummary_.proxyConnected && !proxyGroupsLoaded_) {
         proxyGroupsLoaded_ = true;
@@ -815,16 +808,17 @@ void MainWindow::RefreshLiveTick() {
     }
 
     switch (state_.activeNav) {
-        case 0: if (overviewView_) overviewView_->RefreshLive(); break;
-        case 1: if (liveView_) liveView_->RefreshLive(false); break;
-        case 2: if (analyticsView_) analyticsView_->RefreshLive(); break;
-        case 3: if (watchlistView_) watchlistView_->RefreshLive(); break;
-        case 4: if (processProxyView_) processProxyView_->RefreshLive(); break;
-        case 5: if (settingsView_) settingsView_->RefreshStatsAndLogs(); break;
+        case NavIndex::Overview: if (overviewView_) overviewView_->RefreshLive(); break;
+        case NavIndex::Audit: if (analyticsView_) analyticsView_->RefreshLive(); break;
+        case NavIndex::Watchlist: if (watchlistView_) watchlistView_->RefreshLive(); break;
+        case NavIndex::Live: if (liveView_) liveView_->RefreshLive(false); break;
+        case NavIndex::ProcessProxy: if (processProxyView_) processProxyView_->RefreshLive(); break;
+        case NavIndex::Settings: if (settingsView_) settingsView_->RefreshStatsAndLogs(); break;
         default: break;
     }
     if (hwnd_ && IsWindow(hwnd_)) {
         InvalidateRect(hwnd_, &rcSidebar_, FALSE);
+        if (ShowHeroBand()) InvalidateRect(hwnd_, &rcLiveHero_, FALSE);
     }
 }
 
@@ -850,6 +844,7 @@ void MainWindow::RefreshAppearance(bool langChanged, bool themeChanged) {
 
     const auto& pal = ThemeManager::Colors();
     res_.RefreshBrushes(pal.bgCanvas, pal.bgSurface, pal.bgSurfaceAlt, pal.bgMuted);
+    hoverTooltip_.ApplyTheme(ThemeManager::IsDark(), res_.dpi);
     if (hwnd_) ThemeManager::ApplyWindowFrame(hwnd_, false);
 
     if (overviewView_) overviewView_->ApplyThemeAndLanguage();
@@ -858,6 +853,7 @@ void MainWindow::RefreshAppearance(bool langChanged, bool themeChanged) {
     if (watchlistView_) watchlistView_->ApplyThemeAndLanguage();
     if (processProxyView_) processProxyView_->ApplyThemeAndLanguage();
     if (settingsView_) settingsView_->ApplyThemeAndLanguage();
+    kpiStrip_.SetStats(state_.cachedOverviewStats, cachedProbeMode_);
 
     LayoutAll();
     InvalidateRect(hwnd_, nullptr, TRUE);
@@ -881,6 +877,7 @@ void MainWindow::PaintAll(HDC hdc, const RECT& paintRc) {
 
     int savedDc = SaveDC(backDc_);
     IntersectClipRect(backDc_, dirty.left, dirty.top, dirty.right, dirty.bottom);
+    hoverTooltip_.BeginPaintRegion(dirty);
 
     FillRect(backDc_, &dirty, res_.brCanvas);
 
@@ -892,15 +889,23 @@ void MainWindow::PaintAll(HDC hdc, const RECT& paintRc) {
 
         if (RectsIntersect(dirty, rcSidebar_)) PaintSidebar(backDc_, g);
         if (RectsIntersect(dirty, rcHeader_)) PaintContextHeader(backDc_, g);
+        if (ShowHeroBand() && RectsIntersect(dirty, rcHeroBand_)) {
+            if (RectsIntersect(dirty, kpiStrip_.Bounds())) {
+                kpiStrip_.Paint(backDc_, g, res_, state_.scope, &hoverTooltip_);
+            }
+            if (RectsIntersect(dirty, rcLiveHero_)) {
+                PaintLiveHeroCard(backDc_, g);
+            }
+        }
 
         if (RectsIntersect(dirty, rcContent_)) {
             switch (state_.activeNav) {
-                case 0: if (overviewView_) overviewView_->Paint(backDc_, g); break;
-                case 1: if (liveView_) liveView_->Paint(backDc_, g); break;
-                case 2: if (analyticsView_) analyticsView_->Paint(backDc_, g); break;
-                case 3: if (watchlistView_) watchlistView_->Paint(backDc_, g); break;
-                case 4: if (processProxyView_) processProxyView_->Paint(backDc_, g); break;
-                case 5: if (settingsView_) settingsView_->Paint(backDc_, g); break;
+                case NavIndex::Overview: if (overviewView_) overviewView_->Paint(backDc_, g); break;
+                case NavIndex::Audit: if (analyticsView_) analyticsView_->Paint(backDc_, g); break;
+                case NavIndex::Watchlist: if (watchlistView_) watchlistView_->Paint(backDc_, g); break;
+                case NavIndex::Live: if (liveView_) liveView_->Paint(backDc_, g); break;
+                case NavIndex::ProcessProxy: if (processProxyView_) processProxyView_->Paint(backDc_, g); break;
+                case NavIndex::Settings: if (settingsView_) settingsView_->Paint(backDc_, g); break;
                 default: break;
             }
         }
@@ -944,17 +949,19 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
         COLORREF fg = active ? pal.textPrimary : pal.textSecondary;
         SelectObject(hdc, active ? res_.fontMedium : res_.fontRegular);
         SetTextColor(hdc, fg);
+        std::wstring navLbl = Localization::TW(kNavKeys[i]);
         RECT tr = { r.left + res_.S(14), r.top, r.right - res_.S(36), r.bottom };
-        DrawTextW(hdc, Localization::TW(kNavKeys[i]).c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(hdc, navLbl.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        hoverTooltip_.RegisterIfTruncated(hdc, navLbl, tr);
 
         // 实时流量导航项右侧显示当前活跃连接数微标
-        if (i == 1 && liveSummary_.activeConnections > 0) {
+        if (i == NavIndex::Live && liveSummary_.activeConnections > 0) {
             SelectObject(hdc, res_.fontBadge);
             SetTextColor(hdc, active ? acc.base : pal.textMuted);
             std::wstring cnt = std::to_wstring(liveSummary_.activeConnections);
             RECT cr = { r.right - res_.S(36), r.top, r.right - res_.S(10), r.bottom };
             DrawTextW(hdc, cnt.c_str(), -1, &cr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        } else if (i == 4 && processProxyStats_.state != ProcessProxyState::Stopped) {
+        } else if (i == NavIndex::ProcessProxy && processProxyStats_.state != ProcessProxyState::Stopped) {
             SelectObject(hdc, res_.fontBadge);
             int totalAct = processProxyStats_.activeTcpFlows + processProxyStats_.activeUdpSessions;
             COLORREF badgeCol = pal.successFg;
@@ -994,7 +1001,7 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
     }
 
     // 底部细分隔线
-    float div1Y = static_cast<float>(rcNavItems_[5].top - res_.S(7));
+    float div1Y = static_cast<float>(rcNavItems_[NavIndex::Settings].top - res_.S(7));
     g.DrawLine(&sepPen, static_cast<float>(res_.S(12)), div1Y, static_cast<float>(rcSidebar_.right - res_.S(12)), div1Y);
     float div2Y = static_cast<float>(rcLiveFooter_.top - res_.S(5));
     g.DrawLine(&sepPen, static_cast<float>(res_.S(12)), div2Y, static_cast<float>(rcSidebar_.right - res_.S(12)), div2Y);
@@ -1007,12 +1014,14 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
     std::wstring dn = L"↓  " + FormatRateW(liveSummary_.liveDownloadBps);
     RECT drc = { rcLiveFooter_.left + res_.S(12), rcLiveFooter_.top + res_.S(6), rcLiveFooter_.right - res_.S(12), midLiveY };
     DrawTextW(hdc, dn.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    hoverTooltip_.RegisterIfTruncated(hdc, dn, drc);
 
     SelectObject(hdc, res_.fontRegular);
     SetTextColor(hdc, pal.textSecondary);
     std::wstring up = L"↑  " + FormatRateW(liveSummary_.liveUploadBps);
     RECT urc = { rcLiveFooter_.left + res_.S(12), midLiveY, rcLiveFooter_.right - res_.S(12), rcLiveFooter_.bottom - res_.S(6) };
     DrawTextW(hdc, up.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    hoverTooltip_.RegisterIfTruncated(hdc, up, urc);
 
     // 底部可点击探针状态底座（无彩色圆点，纯克制文字层级）
     DrawRoundRectAA(g, rcProbeFooter_, res_.Sf(6.0f),
@@ -1041,10 +1050,12 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
     SetTextColor(hdc, line1Err ? pal.dangerFg : pal.textPrimary);
     RECT p1 = { rcProbeFooter_.left + res_.S(12), rcProbeFooter_.top + res_.S(6), rcProbeFooter_.right - res_.S(22), midProbeY };
     DrawTextW(hdc, line1.c_str(), -1, &p1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    hoverTooltip_.RegisterIfTruncated(hdc, line1, p1);
 
     SetTextColor(hdc, line2Err ? pal.dangerFg : pal.textSecondary);
     RECT p2 = { rcProbeFooter_.left + res_.S(12), midProbeY, rcProbeFooter_.right - res_.S(22), rcProbeFooter_.bottom - res_.S(6) };
     DrawTextW(hdc, line2.c_str(), -1, &p2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    hoverTooltip_.RegisterIfTruncated(hdc, line2, p2);
 
     DrawVectorIcon(g, VectorIconId::ChevronRight,
         static_cast<float>(rcProbeFooter_.right - res_.S(16)),
@@ -1069,39 +1080,13 @@ void MainWindow::PaintContextHeader(HDC hdc, Gdiplus::Graphics& g) {
     clampRight(rcBtnExport_);
     clampRight(rcBtnRefresh_);
     clampRight(rcRangeDock_);
-    clampRight(rcScopeDock_);
 
     HGDIOBJ oldF = SelectObject(hdc, res_.fontTitle);
     SetTextColor(hdc, pal.textPrimary);
-    std::wstring title = Localization::TW(kNavKeys[std::clamp(state_.activeNav, 0, 5)]);
+    std::wstring title = Localization::TW(kNavKeys[std::clamp(state_.activeNav, NavIndex::Overview, NavIndex::Settings)]);
     RECT tr = { rcHeader_.left + padX, rcHeader_.top + res_.S(4), std::max<int>(rcHeader_.left + padX, titleRight), rcHeader_.bottom };
     DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-    // 显式直连/代理/全部/系统/拦截分段口径切换槽（审计 / 监控规则页）
-    if (rcScopeDock_.right > rcScopeDock_.left && !scopeBtns_.empty()) {
-        DrawRoundRectAA(g, rcScopeDock_, res_.Sf(5.0f), ToGpColor(pal.bgDockTrack), ToGpColor(pal.borderSubtle), 1.0f);
-        for (size_t i = 0; i < scopeBtns_.size(); ++i) {
-            const auto& sb = scopeBtns_[i];
-            bool active = EqualsIgnoreCase(state_.scope, sb.scope);
-            bool hov = (hoveredScopeIdx_ == static_cast<int>(i));
-            if (active) {
-                DrawRoundRectAA(g, sb.rect, res_.Sf(4.0f), ToGpColor(pal.bgSurface), ToGpColor(pal.borderSubtle), 1.0f);
-            } else if (hov) {
-                DrawRoundRectAA(g, sb.rect, res_.Sf(4.0f), ToGpColor(pal.bgHover), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-            }
-            COLORREF activeFg = acc.base;
-            if (EqualsIgnoreCase(sb.scope, "PROXY")) activeFg = pal.seriesProxy;
-            else if (EqualsIgnoreCase(sb.scope, "DIRECT")) activeFg = pal.seriesDirect;
-            else if (EqualsIgnoreCase(sb.scope, "SYSTEM")) activeFg = pal.seriesSystem;
-            else if (EqualsIgnoreCase(sb.scope, "REJECT")) activeFg = pal.seriesReject;
-            else if (EqualsIgnoreCase(sb.scope, "ERROR")) activeFg = pal.dangerFg;
-
-            SelectObject(hdc, active ? res_.fontSmallBold : res_.fontSmall);
-            SetTextColor(hdc, active ? activeFg : pal.textSecondary);
-            RECT sr = sb.rect;
-            DrawTextW(hdc, Localization::TW(sb.locKey).c_str(), -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        }
-    }
+    hoverTooltip_.RegisterIfTruncated(hdc, title, tr);
 
     // 时间分段槽（总览 / 审计 / 监控规则页）
     if (rcRangeDock_.right > rcRangeDock_.left) {
@@ -1122,6 +1107,7 @@ void MainWindow::PaintContextHeader(HDC hdc, Gdiplus::Graphics& g) {
             }
             RECT rr = rcRangeBtns_[i];
             DrawTextW(hdc, lbl.c_str(), -1, &rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            hoverTooltip_.RegisterIfTruncated(hdc, lbl, rr);
         }
     }
 
@@ -1140,6 +1126,53 @@ void MainWindow::PaintContextHeader(HDC hdc, Gdiplus::Graphics& g) {
     drawToolBtn(rcBtnExport_, VectorIconId::Export, hoveredTool_ == 1);
 
     SelectObject(hdc, oldF);
+}
+
+void MainWindow::PaintLiveHeroCard(HDC hdc, Gdiplus::Graphics& g) {
+    if (rcLiveHero_.right <= rcLiveHero_.left || rcLiveHero_.bottom <= rcLiveHero_.top) return;
+    const auto& pal = ThemeManager::Colors();
+    SetBkMode(hdc, TRANSPARENT);
+
+    DrawElevatedCard(g, rcLiveHero_, res_.Sf(6.0f));
+    int pad = res_.S(14);
+    int splitX = rcLiveSpark_.left - res_.S(10);
+
+    HGDIOBJ oldF = SelectObject(hdc, res_.fontSection);
+    SetTextColor(hdc, pal.textPrimary);
+    std::wstring title = Localization::TW("Overview.LiveBandwidth");
+    SIZE tsz{};
+    GetTextExtentPoint32W(hdc, title.c_str(), static_cast<int>(title.size()), &tsz);
+    RECT tr = { rcLiveHero_.left + pad, rcLiveHero_.top + res_.S(10), rcLiveHero_.left + pad + tsz.cx + res_.S(6), rcLiveHero_.top + res_.S(34) };
+    DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    SelectObject(hdc, res_.fontSmall);
+    SetTextColor(hdc, pal.textMuted);
+    std::wstring activeTxt = Localization::F1W("Overview.ActiveBadge", std::to_wstring(liveSummary_.activeConnections));
+    RECT ar = { tr.right + res_.S(6), rcLiveHero_.top + res_.S(11), rcLiveHero_.right - pad, rcLiveHero_.top + res_.S(34) };
+    DrawTextW(hdc, activeTxt.c_str(), -1, &ar, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    hoverTooltip_.RegisterIfTruncated(hdc, activeTxt, ar);
+
+    SelectObject(hdc, res_.fontKpiSm);
+    SetTextColor(hdc, pal.textPrimary);
+    std::wstring dnTxt = L"↓ " + FormatRateW(liveSummary_.liveDownloadBps);
+    RECT drc = { rcLiveHero_.left + pad, rcLiveHero_.top + res_.S(42), splitX - res_.S(4), rcLiveHero_.top + res_.S(78) };
+    DrawTextW(hdc, dnTxt.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    hoverTooltip_.RegisterIfTruncated(hdc, dnTxt, drc);
+
+    SelectObject(hdc, res_.fontRegular);
+    SetTextColor(hdc, pal.textSecondary);
+    std::wstring upTxt = L"↑ " + FormatRateW(liveSummary_.liveUploadBps);
+    RECT urc = { rcLiveHero_.left + pad, rcLiveHero_.top + res_.S(82), splitX - res_.S(4), rcLiveHero_.bottom - res_.S(12) };
+    DrawTextW(hdc, upTxt.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    hoverTooltip_.RegisterIfTruncated(hdc, upTxt, urc);
+
+    Gdiplus::Pen divPen(ToGpColor(pal.hairline), 1.0f);
+    g.DrawLine(&divPen,
+        static_cast<float>(splitX), static_cast<float>(rcLiveHero_.top + res_.S(40)),
+        static_cast<float>(splitX), static_cast<float>(rcLiveHero_.bottom - res_.S(12)));
+
+    SelectObject(hdc, oldF);
+    SparklineChart::Draw(hdc, g, rcLiveSpark_, rateHistory_, res_, hoveredLiveSpark_);
 }
 
 void MainWindow::OpenCustomDateRangePopup() {
@@ -1172,7 +1205,7 @@ void MainWindow::OpenProbeHealthPopup() {
         RestartElevated();
     } else if (act == HealthPopupAction::OpenDiagnostics) {
         if (settingsView_) settingsView_->SelectCategory(3);
-        SwitchNav(5);
+        SwitchNav(NavIndex::Settings);
     }
 }
 
@@ -1406,7 +1439,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
                 [this](std::pair<bool, std::string> res) {
                     if (res.first) {
                         ShowToast(Localization::TW("Live.ConnClosed"), false);
-                        if (overviewView_ && state_.activeNav == 0) overviewView_->RefreshLive();
+                        if (overviewView_ && state_.activeNav == NavIndex::Overview) overviewView_->RefreshLive();
                         if (liveView_) liveView_->RefreshLive(true);
                     } else {
                         ShowToast(Localization::F1W("Live.ConnCloseFail", Utf8ToWide(res.second)), true);
@@ -1425,7 +1458,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
                 [this](int closed) {
                     if (closed > 0) {
                         ShowToast(Localization::TW("Live.ConnClosed"), false);
-                        if (overviewView_ && state_.activeNav == 0) overviewView_->RefreshLive();
+                        if (overviewView_ && state_.activeNav == NavIndex::Overview) overviewView_->RefreshLive();
                         if (liveView_) liveView_->RefreshLive(true);
                     } else {
                         ShowToast(Localization::F1W("Live.ConnCloseFail", L"0"), true);
@@ -1434,7 +1467,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
             break;
         }
         case kCmdDrillDown: {
-            if (state_.activeNav == 2 && analyticsView_) {
+            if (state_.activeNav == NavIndex::Audit && analyticsView_) {
                 // 在流量审计页内执行「按此项筛选流量」时，叠加至当前筛选条并停留在当前维度页，不强制跳转
                 DrillFilter df = state_.drill;
                 if (target.preferredDimension == "client" && !target.sourceIp.empty()) df.sourceIp = target.sourceIp;
@@ -1563,7 +1596,7 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
                 const auto& chosen = ppGroups[cmd - kCmdAddProcessProxyGroupBase];
                 if (coordinator_.IsProcessInProxyWhitelistGroup(target.process, chosen.id, resolvedProcPathUtf8)) {
                     if (processProxyView_) processProxyView_->SelectGroup(chosen.id);
-                    SwitchNav(4);
+                    SwitchNav(NavIndex::ProcessProxy);
                 } else {
                     std::string fullPathUtf8 = !resolvedProcPathUtf8.empty()
                         ? resolvedProcPathUtf8
@@ -1742,12 +1775,6 @@ void MainWindow::OnMouseMove(POINT pt) {
     if (sideDirty) InvalidateRect(hwnd_, &rcSidebar_, FALSE);
 
     bool hdrDirty = false;
-    int ns = -1;
-    for (size_t i = 0; i < scopeBtns_.size(); ++i) {
-        if (PtIn(scopeBtns_[i].rect, pt)) { ns = static_cast<int>(i); break; }
-    }
-    if (ns != hoveredScopeIdx_) { hoveredScopeIdx_ = ns; hdrDirty = true; }
-
     int nr = -1;
     for (int i = 0; i < 5; ++i) if (PtIn(rcRangeBtns_[i], pt)) { nr = i; break; }
     if (nr != hoveredRange_) { hoveredRange_ = nr; hdrDirty = true; }
@@ -1758,28 +1785,54 @@ void MainWindow::OnMouseMove(POINT pt) {
     if (nt != hoveredTool_) { hoveredTool_ = nt; hdrDirty = true; }
     if (hdrDirty) InvalidateRect(hwnd_, &rcHeader_, FALSE);
 
+    if (ShowHeroBand() && GetCapture() != hwnd_) {
+        if (kpiStrip_.HandleMouseMove(pt)) {
+            InvalidateRect(hwnd_, &kpiStrip_.Bounds(), FALSE);
+        }
+        int nls = SparklineChart::HitTestSlot(rcLiveSpark_, pt);
+        if (nls != hoveredLiveSpark_) {
+            hoveredLiveSpark_ = nls;
+            InvalidateRect(hwnd_, &rcLiveHero_, FALSE);
+        }
+    }
+
     switch (state_.activeNav) {
-        case 0: if (overviewView_) overviewView_->HandleMouseMove(pt); break;
-        case 1: if (liveView_) liveView_->HandleMouseMove(pt); break;
-        case 2: if (analyticsView_) analyticsView_->HandleMouseMove(pt); break;
-        case 3: if (watchlistView_) watchlistView_->HandleMouseMove(pt); break;
-        case 4: if (processProxyView_) processProxyView_->HandleMouseMove(pt); break;
-        case 5: if (settingsView_) settingsView_->HandleMouseMove(pt); break;
+        case NavIndex::Overview: if (overviewView_) overviewView_->HandleMouseMove(pt); break;
+        case NavIndex::Audit: if (analyticsView_) analyticsView_->HandleMouseMove(pt); break;
+        case NavIndex::Watchlist: if (watchlistView_) watchlistView_->HandleMouseMove(pt); break;
+        case NavIndex::Live: if (liveView_) liveView_->HandleMouseMove(pt); break;
+        case NavIndex::ProcessProxy: if (processProxyView_) processProxyView_->HandleMouseMove(pt); break;
+        case NavIndex::Settings: if (settingsView_) settingsView_->HandleMouseMove(pt); break;
         default: break;
+    }
+
+    if (GetCapture() != hwnd_) {
+        hoverTooltip_.UpdateMouse(hwnd_, pt);
+    } else {
+        hoverTooltip_.Hide();
     }
 }
 
 void MainWindow::OnMouseLeave() {
     mouseTracked_ = false;
-    bool dirty = (hoveredNav_ != -1 || hoveredProbe_ || hoveredScopeIdx_ != -1 || hoveredRange_ != -1 || hoveredTool_ != -1);
+    hoverTooltip_.Hide();
+    bool dirty = (hoveredNav_ != -1 || hoveredProbe_ || hoveredRange_ != -1 || hoveredTool_ != -1);
     hoveredNav_ = -1;
     hoveredProbe_ = false;
-    hoveredScopeIdx_ = -1;
     hoveredRange_ = -1;
     hoveredTool_ = -1;
     if (dirty) {
         InvalidateRect(hwnd_, &rcSidebar_, FALSE);
         InvalidateRect(hwnd_, &rcHeader_, FALSE);
+    }
+
+    bool heroDirty = kpiStrip_.HandleMouseLeave();
+    if (hoveredLiveSpark_ != -1) {
+        hoveredLiveSpark_ = -1;
+        heroDirty = true;
+    }
+    if (heroDirty && ShowHeroBand()) {
+        InvalidateRect(hwnd_, &rcHeroBand_, FALSE);
     }
 
     if (overviewView_) overviewView_->HandleMouseLeave();
@@ -1791,13 +1844,11 @@ void MainWindow::OnMouseLeave() {
 }
 
 void MainWindow::OnLButtonDown(POINT pt) {
+    hoverTooltip_.Hide();
     for (int i = 0; i < 6; ++i) {
         if (PtIn(rcNavItems_[i], pt)) { SwitchNav(i); return; }
     }
     if (PtIn(rcProbeFooter_, pt)) { OpenProbeHealthPopup(); return; }
-    for (const auto& sb : scopeBtns_) {
-        if (PtIn(sb.rect, pt)) { SetGlobalScope(sb.scope); return; }
-    }
     for (int i = 0; i < 5; ++i) {
         if (PtIn(rcRangeBtns_[i], pt)) {
             if (i == 4) {
@@ -1822,13 +1873,21 @@ void MainWindow::OnLButtonDown(POINT pt) {
     }
     if (PtIn(rcBtnExport_, pt)) { OpenExportFlow(); return; }
 
+    if (ShowHeroBand()) {
+        std::string hitScope;
+        if (kpiStrip_.HitTestScope(pt, hitScope)) {
+            SetGlobalScope(hitScope);
+            return;
+        }
+    }
+
     switch (state_.activeNav) {
-        case 0: if (overviewView_) overviewView_->HandleLButtonDown(pt); break;
-        case 1: if (liveView_) liveView_->HandleLButtonDown(pt); break;
-        case 2: if (analyticsView_) analyticsView_->HandleLButtonDown(pt); break;
-        case 3: if (watchlistView_) watchlistView_->HandleLButtonDown(pt); break;
-        case 4: if (processProxyView_) processProxyView_->HandleLButtonDown(pt); break;
-        case 5: if (settingsView_) settingsView_->HandleLButtonDown(pt); break;
+        case NavIndex::Overview: if (overviewView_) overviewView_->HandleLButtonDown(pt); break;
+        case NavIndex::Audit: if (analyticsView_) analyticsView_->HandleLButtonDown(pt); break;
+        case NavIndex::Watchlist: if (watchlistView_) watchlistView_->HandleLButtonDown(pt); break;
+        case NavIndex::Live: if (liveView_) liveView_->HandleLButtonDown(pt); break;
+        case NavIndex::ProcessProxy: if (processProxyView_) processProxyView_->HandleLButtonDown(pt); break;
+        case NavIndex::Settings: if (settingsView_) settingsView_->HandleLButtonDown(pt); break;
         default: break;
     }
 }
@@ -1839,20 +1898,23 @@ bool MainWindow::OnSetCursor() {
     ScreenToClient(hwnd_, &pt);
 
     for (int i = 0; i < 6; ++i) if (PtIn(rcNavItems_[i], pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
-    for (const auto& sb : scopeBtns_) if (PtIn(sb.rect, pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
     if (PtIn(rcProbeFooter_, pt) || PtIn(rcBtnRefresh_, pt) || PtIn(rcBtnExport_, pt)) {
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
         return true;
     }
     for (int i = 0; i < 5; ++i) if (PtIn(rcRangeBtns_[i], pt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+    if (ShowHeroBand() && kpiStrip_.IsPointClickable(pt)) {
+        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+        return true;
+    }
 
     switch (state_.activeNav) {
-        case 0: return overviewView_ && overviewView_->HandleSetCursor(pt);
-        case 1: return liveView_ && liveView_->HandleSetCursor(pt);
-        case 2: return analyticsView_ && analyticsView_->HandleSetCursor(pt);
-        case 3: return watchlistView_ && watchlistView_->HandleSetCursor(pt);
-        case 4: return processProxyView_ && processProxyView_->HandleSetCursor(pt);
-        case 5: return settingsView_ && settingsView_->HandleSetCursor(pt);
+        case NavIndex::Overview: return overviewView_ && overviewView_->HandleSetCursor(pt);
+        case NavIndex::Audit: return analyticsView_ && analyticsView_->HandleSetCursor(pt);
+        case NavIndex::Watchlist: return watchlistView_ && watchlistView_->HandleSetCursor(pt);
+        case NavIndex::Live: return liveView_ && liveView_->HandleSetCursor(pt);
+        case NavIndex::ProcessProxy: return processProxyView_ && processProxyView_->HandleSetCursor(pt);
+        case NavIndex::Settings: return settingsView_ && settingsView_->HandleSetCursor(pt);
         default: return false;
     }
 }
@@ -1912,6 +1974,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_SIZE:
             if (wParam == SIZE_MINIMIZED) {
                 toast_.Hide();
+                hoverTooltip_.Hide();
             } else {
                 LayoutAll();
                 toast_.Reposition(hwnd_);
@@ -1974,7 +2037,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_LBUTTONUP:
-            if (state_.activeNav == 2 && analyticsView_ && analyticsView_->HandleLButtonUp()) return 0;
+            if (state_.activeNav == NavIndex::Audit && analyticsView_ && analyticsView_->HandleLButtonUp()) return 0;
             return 0;
 
         case WM_CAPTURECHANGED:
@@ -1983,21 +2046,23 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_LBUTTONDBLCLK: {
             POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-            if (state_.activeNav == 2 && analyticsView_ && analyticsView_->HandleLButtonDblClk(pt)) return 0;
+            if (state_.activeNav == NavIndex::Audit && analyticsView_ && analyticsView_->HandleLButtonDblClk(pt)) return 0;
             return 0;
         }
 
         case WM_RBUTTONDOWN: {
+            hoverTooltip_.Hide();
             POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-            if (state_.activeNav == 2 && analyticsView_ && analyticsView_->HandleRButtonDown(pt)) return 0;
+            if (state_.activeNav == NavIndex::Audit && analyticsView_ && analyticsView_->HandleRButtonDown(pt)) return 0;
             return 0;
         }
 
         case WM_MOUSEWHEEL: {
+            hoverTooltip_.Hide();
             POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             ScreenToClient(hwnd_, &pt);
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            if (state_.activeNav == 2 && analyticsView_ && analyticsView_->HandleMouseWheel(pt, delta)) return 0;
+            if (state_.activeNav == NavIndex::Audit && analyticsView_ && analyticsView_->HandleMouseWheel(pt, delta)) return 0;
             break;
         }
 
@@ -2099,6 +2164,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             KillTimer(hwnd_, kTimerToastId);
             KillTimer(hwnd_, kTimerSaveGeomId);
             toast_.Destroy();
+            hoverTooltip_.Detach();
             ReleaseBackBuffer();
             if (uiBridge_) uiBridge_->Detach();
             lifecycle_.Invalidate();

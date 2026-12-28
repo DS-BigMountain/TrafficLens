@@ -6,6 +6,7 @@
 #include "../ThemeManager.h"
 #include "../VectorGraphics.h"
 #include "../dialogs/AppDialogs.h"
+#include "../widgets/HoverTooltip.h"
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shobjidl.h>
@@ -23,6 +24,57 @@ namespace {
 
 bool PtIn(const RECT& r, POINT p) {
     return PtInRect(&r, p) != FALSE;
+}
+
+std::vector<std::wstring> WrapTextLines(HDC hdc, const std::wstring& text, int maxW, int maxLines, bool& outTruncated) {
+    outTruncated = false;
+    std::vector<std::wstring> lines;
+    if (text.empty() || maxW <= 0 || maxLines <= 0) return lines;
+    SIZE fullSz{};
+    if (GetTextExtentPoint32W(hdc, text.c_str(), static_cast<int>(text.size()), &fullSz) && fullSz.cx <= maxW) {
+        lines.push_back(text);
+        return lines;
+    }
+    size_t pos = 0;
+    const size_t len = text.size();
+    for (int lineIdx = 0; lineIdx < maxLines && pos < len; ++lineIdx) {
+        while (pos < len && text[pos] == L' ') ++pos;
+        if (pos >= len) break;
+        if (lineIdx == maxLines - 1) {
+            std::wstring rem = text.substr(pos);
+            SIZE remSz{};
+            if (GetTextExtentPoint32W(hdc, rem.c_str(), static_cast<int>(rem.size()), &remSz) && remSz.cx > maxW) {
+                outTruncated = true;
+            }
+            lines.push_back(std::move(rem));
+            break;
+        }
+        int fit = 0;
+        SIZE sz{};
+        int remLen = static_cast<int>(len - pos);
+        if (!GetTextExtentExPointW(hdc, text.c_str() + pos, remLen, maxW, &fit, nullptr, &sz) || fit <= 0) {
+            fit = 1;
+        }
+        if (pos + static_cast<size_t>(fit) >= len) {
+            lines.push_back(text.substr(pos));
+            pos = len;
+            break;
+        }
+        size_t cut = pos + static_cast<size_t>(fit);
+        size_t minNice = pos + static_cast<size_t>(fit / 2);
+        for (size_t k = cut; k > minNice; --k) {
+            wchar_t ch = text[k - 1];
+            if (ch == L'\\' || ch == L'/' || ch == L' ' || ch == L'|' || ch == L'·' || ch == L',' || ch == L';') {
+                cut = k;
+                break;
+            }
+        }
+        std::wstring seg = text.substr(pos, cut - pos);
+        while (!seg.empty() && seg.back() == L' ') seg.pop_back();
+        lines.push_back(std::move(seg));
+        pos = cut;
+    }
+    return lines;
 }
 
 std::wstring GetEditTextW(HWND hwnd) {
@@ -366,7 +418,7 @@ void ProcessProxyView::SyncTooltips() {
     upsertRectTool(kTipLocalSnif, rcSniffFull,          "Redirect.Tip.LocalSniff");
     upsertRectTool(kTipFailClose, rcFailPolicyBtns_[0], "Redirect.Tip.FailClosed");
     upsertRectTool(kTipFailOpen,  rcFailPolicyBtns_[1], "Redirect.Tip.FailOpen");
-    upsertRectTool(kTipIpv6Meta,  (rcRow2Meta_.right - rcRow2Meta_.left > host_.res->S(84)) ? rcRow2Meta_ : RECT{}, "Redirect.Tip.Ipv6Relay");
+    upsertRectTool(kTipIpv6Meta,  (stats_.relayFailCount == 0 && rcRow2Meta_.right - rcRow2Meta_.left > host_.res->S(84)) ? rcRow2Meta_ : RECT{}, "Redirect.Tip.Ipv6Relay");
 
     upsertRectTool(kTipSocksUser, advancedExpanded_ ? rcSocksUserTip_   : RECT{}, "Redirect.Tip.SocksAuth");
     upsertRectTool(kTipSocksPass, advancedExpanded_ ? rcSocksPassTip_   : RECT{}, "Redirect.Tip.SocksAuth");
@@ -635,11 +687,29 @@ void ProcessProxyView::CreateControls() {
             { L"", res.S(48), LVCFMT_CENTER },
             { L"", res.S(210), LVCFMT_LEFT }
         });
+        VirtualListView::SetCellTooltipProvider(lvGroups_, [this](int row, int col) -> std::wstring {
+            if (col != 1 || row < 0 || row >= static_cast<int>(draft_.groups.size())) return {};
+            const auto& g = draft_.groups[static_cast<size_t>(row)];
+            std::wstring tip = FormatGroupNameW(g);
+            if (g.socksPort >= 1 && g.socksPort <= 65535) {
+                tip += L"  ·  :" + std::to_wstring(g.socksPort);
+            }
+            size_t cnt = CountRulesInGroup(g.id);
+            tip += L"  ·  " + Localization::F1W("Redirect.GroupItemCount", std::to_wstring(cnt));
+            auto git = telemetry_.byGroupId.find(g.id);
+            if (git != telemetry_.byGroupId.end()) {
+                std::wstring tStr = FormatRuleTelemetryCellW(&git->second);
+                if (tStr != L"-") tip += L"  ·  " + tStr;
+            }
+            if (!g.note.empty()) {
+                tip += L"\n" + Utf8ToWide(g.note);
+            }
+            return tip;
+        });
     }
 
     // 右侧当前策略下的进程与目录列表（7 列：开关 | 目标 | 动作 | 匹配方式 | 转发范围 | 命中/活跃 | 备注/最近状态）
     lvRules_ = VirtualListView::Create(host_.hwnd, host_.hInst, kIdRulesList, res, host_.rowHeightImgList);
-    ListView_SetExtendedListViewStyleEx(lvRules_, LVS_EX_INFOTIP | LVS_EX_LABELTIP, LVS_EX_INFOTIP | LVS_EX_LABELTIP);
     VirtualListView::SetColumns(lvRules_, {
         { L"", res.S(48), LVCFMT_CENTER },
         { Localization::TW("Redirect.ColTarget"), res.S(210), LVCFMT_LEFT },
@@ -654,6 +724,45 @@ void ProcessProxyView::CreateControls() {
     if (lvRules_ && ListView_GetColumnWidth(lvRules_, 0) < res.S(48)) {
         ListView_SetColumnWidth(lvRules_, 0, res.S(48));
     }
+    VirtualListView::SetCellTooltipProvider(lvRules_, [this](int row, int col) -> std::wstring {
+        if (row < 0 || row >= static_cast<int>(visibleRuleIndices_.size())) return {};
+        const auto& r = draft_.rules[visibleRuleIndices_[static_cast<size_t>(row)]];
+        auto tit = telemetry_.byRuleId.find(r.id);
+        const ProcessProxyRuleTelemetry* tel = (tit != telemetry_.byRuleId.end()) ? &tit->second : nullptr;
+        switch (col) {
+            case 1: {
+                std::wstring tgt = Utf8ToWide(r.target);
+                if (r.matchMode == ProcessProxyMatchMode::ProcessName) {
+                    std::wstring fullPath = ProcessPathService::LookupCachedPathOnly(r.target);
+                    if (!fullPath.empty() && _wcsicmp(fullPath.c_str(), tgt.c_str()) != 0) {
+                        tgt += L"\n" + fullPath;
+                    }
+                }
+                return tgt;
+            }
+            case 2: return Localization::TW(r.action == ProcessProxyRuleAction::Direct ? "Redirect.Action.Direct" : "Redirect.Action.Proxy");
+            case 3: return FormatRuleModeW(r.matchMode);
+            case 4: return FormatRuleScopeW(r);
+            case 5: {
+                std::wstring t = FormatRuleTelemetryCellW(tel);
+                return (t == L"-") ? std::wstring{} : t;
+            }
+            case 6: {
+                std::wstring out;
+                if (!r.note.empty()) out = Utf8ToWide(r.note);
+                if (tel && !tel->lastProcess.empty()) {
+                    if (!out.empty()) out += L"\n";
+                    out += Localization::F1W("Redirect.TelemetryLastProc", Utf8ToWide(tel->lastProcess));
+                }
+                if (tel && !tel->lastError.empty()) {
+                    if (!out.empty()) out += L"\n";
+                    out += Localization::F1W("Redirect.TelemetryLastErr", Utf8ToWide(tel->lastError));
+                }
+                return out;
+            }
+            default: return {};
+        }
+    });
 
     InitTooltip();
     LoadFromConfig();
@@ -1342,6 +1451,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
                rcEngineCard_.top + res.S(33) };
     SetTextColor(hdc, stFg);
     DrawTextW(hdc, stateText.c_str(), -1, &stRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, stateText, stRc);
 
     // 驱动版本/服务状态紧凑标签（紧接引擎状态后）
     int afterStateX = stRc.right + res.S(8);
@@ -1374,6 +1484,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
                   rcEngineCard_.top + res.S(33) };
         SetTextColor(hdc, drvFg);
         DrawTextW(hdc, drvTag.c_str(), -1, &dRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, drvTag, dRc);
         afterStateX = dRc.right + res.S(10);
     }
 
@@ -1383,6 +1494,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, testResultOk_ ? pal.successFg : pal.dangerFg);
         RECT tr{ afterStateX, rcEngineCard_.top + res.S(11), rcMasterToggle_.left - res.S(14), rcEngineCard_.top + res.S(33) };
         DrawTextW(hdc, testResultText_.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, testResultText_, tr);
     }
 
     // 总开关（左右滑动动效）
@@ -1449,7 +1561,25 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         RECT msgRc{ rcBanner_.left + res.S(30), rcBanner_.top, std::max<int>(rcBanner_.left + res.S(30), msgRight), rcBanner_.bottom };
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, bFg);
-        DrawTextW(hdc, msg.c_str(), -1, &msgRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        int msgW = msgRc.right - msgRc.left;
+        bool msgTrunc = false;
+        auto msgLines = WrapTextLines(hdc, msg, msgW, 2, msgTrunc);
+        if (msgLines.size() <= 1) {
+            DrawTextW(hdc, msg.c_str(), -1, &msgRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, msg, msgRc);
+        } else {
+            int lineH = res.S(16);
+            int totalH = static_cast<int>(msgLines.size()) * lineH;
+            int ly = msgRc.top + std::max(0, (static_cast<int>(msgRc.bottom - msgRc.top) - totalH) / 2);
+            for (size_t li = 0; li < msgLines.size(); ++li) {
+                RECT lr{ msgRc.left, ly, msgRc.right, ly + lineH };
+                UINT fmt = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+                if (li + 1 == msgLines.size() && msgTrunc) fmt |= DT_END_ELLIPSIS;
+                DrawTextW(hdc, msgLines[li].c_str(), -1, &lr, fmt);
+                ly += lineH;
+            }
+            if (msgTrunc && host_.tooltip) host_.tooltip->RegisterRect(msgRc, msg);
+        }
     }
 
     // 3. 网关模式分段按钮 + 输入框外框 + 高级选项展开按钮（空心描边，内部留空）
@@ -1462,7 +1592,9 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, active ? acc.base : pal.textBody);
         RECT tr{ rcGwModeBtns_[i].left + res.S(6), rcGwModeBtns_[i].top, rcGwModeBtns_[i].right - res.S(6), rcGwModeBtns_[i].bottom };
-        DrawTextW(hdc, Localization::TW(i == 0 ? "Redirect.ModeAuto" : "Redirect.ModeManual").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        std::wstring modeTxt = Localization::TW(i == 0 ? "Redirect.ModeAuto" : "Redirect.ModeManual");
+        DrawTextW(hdc, modeTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, modeTxt, tr);
     }
 
     bool manualMode = !draft_.autoDetectGateway;
@@ -1480,6 +1612,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         std::wstring advTxt = Localization::TW("Redirect.AdvancedToggle") + (advAct ? L" \x25B4" : L" \x25BE");
         RECT atr{ rcAdvancedBtn_.left + res.S(6), rcAdvancedBtn_.top, rcAdvancedBtn_.right - res.S(6), rcAdvancedBtn_.bottom };
         DrawTextW(hdc, advTxt.c_str(), -1, &atr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, advTxt, atr);
     }
 
     // 4. 保护与策略行：局域网直通 + 本地 SNI/Host 嗅探 + 故障策略分段 + 右侧诊断状态
@@ -1488,7 +1621,9 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         RECT lanLbl{ rcTglBypassLan_.right + res.S(8), rcFailPolicyBtns_[0].top, lanLblRight_, rcFailPolicyBtns_[0].bottom };
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, pal.textPrimary);
-        DrawTextW(hdc, Localization::TW("Redirect.BypassLan").c_str(), -1, &lanLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        std::wstring lanTxt = Localization::TW("Redirect.BypassLan");
+        DrawTextW(hdc, lanTxt.c_str(), -1, &lanLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, lanTxt, lanLbl);
     }
 
     DrawFluentToggleProgressAA(g, rcTglLocalSniff_, GetToggleProgress("sniff", draft_.enableLocalSniff), hoveredToggle_ == 2, false, res.dpi);
@@ -1496,7 +1631,9 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         RECT snLbl{ rcTglLocalSniff_.right + res.S(8), rcFailPolicyBtns_[0].top, sniffLblRight_, rcFailPolicyBtns_[0].bottom };
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, pal.textPrimary);
-        DrawTextW(hdc, Localization::TW("Redirect.LocalSniff").c_str(), -1, &snLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        std::wstring snTxt = Localization::TW("Redirect.LocalSniff");
+        DrawTextW(hdc, snTxt.c_str(), -1, &snLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, snTxt, snLbl);
     }
 
     for (int i = 0; i < 2; ++i) {
@@ -1509,8 +1646,9 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, fg);
         RECT fpr{ rcFailPolicyBtns_[i].left + res.S(8), rcFailPolicyBtns_[i].top, rcFailPolicyBtns_[i].right - res.S(8), rcFailPolicyBtns_[i].bottom };
-        DrawTextW(hdc, Localization::TW(i == 0 ? "Redirect.FailPolicy.Closed" : "Redirect.FailPolicy.Open").c_str(),
-            -1, &fpr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        std::wstring fpTxt = Localization::TW(i == 0 ? "Redirect.FailPolicy.Closed" : "Redirect.FailPolicy.Open");
+        DrawTextW(hdc, fpTxt.c_str(), -1, &fpr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, fpTxt, fpr);
     }
 
     if (rcRow2Meta_.right - rcRow2Meta_.left > res.S(84)) {
@@ -1528,6 +1666,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             SelectObject(hdc, res.fontSmall);
             SetTextColor(hdc, metaFg);
             DrawTextW(hdc, metaTxt.c_str(), -1, &rcRow2Meta_, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, metaTxt, rcRow2Meta_);
         }
     }
 
@@ -1541,7 +1680,9 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         auto drawAdvLbl = [&](int left, int right, int top, int bottom, const char* key) {
             if (right <= left) return;
             RECT lr{ left, top, right, bottom };
-            DrawTextW(hdc, Localization::TW(key).c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            std::wstring lbl = Localization::TW(key);
+            DrawTextW(hdc, lbl.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, lbl, lr);
         };
         drawAdvLbl(apLeft, rcSocksUserBox_.left - res.S(4), rcSocksUserBox_.top, rcSocksUserBox_.bottom, "Redirect.SocksUser");
         drawAdvLbl(rcSocksUserBox_.right + res.S(12), rcSocksPassBox_.left - res.S(4), rcSocksPassBox_.top, rcSocksPassBox_.bottom, "Redirect.SocksPass");
@@ -1588,7 +1729,9 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         int kh = kr.bottom - kr.top;
         int midY = kr.top + std::min<int>(res.S(20), kh * 44 / 100);
         RECT kl{ kr.left + res.S(10), kr.top + res.S(4), kr.right - res.S(10), midY };
-        DrawTextW(hdc, Localization::TW(kpiKeys[i]).c_str(), -1, &kl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        std::wstring kpiLbl = Localization::TW(kpiKeys[i]);
+        DrawTextW(hdc, kpiLbl.c_str(), -1, &kl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, kpiLbl, kl);
 
         COLORREF valCol = pal.textPrimary;
         if (i == 0 && stats_.state != ProcessProxyState::Stopped && (!stats_.gatewayHealthy || stats_.failOpenActive)) {
@@ -1602,6 +1745,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, valCol);
         RECT kv{ kr.left + res.S(10), midY, kr.right - res.S(10), kr.bottom - res.S(4) };
         DrawTextW(hdc, kpiVals[i].c_str(), -1, &kv, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, kpiVals[i], kv);
     }
 
     int rHdrH = res.S(46);
@@ -1616,6 +1760,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         : (rcGroupsCard_.right - res.S(12));
     RECT gtRc{ rcGroupsCard_.left + res.S(12), rcGroupsCard_.top, grpTitleMaxR, rcGroupsCard_.top + rHdrH };
     DrawTextW(hdc, grpTitle.c_str(), -1, &gtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, grpTitle, gtRc);
     g.DrawLine(&divPen,
         static_cast<float>(rcGroupsCard_.left + res.S(1)), static_cast<float>(rcGroupsCard_.top + rHdrH - 1),
         static_cast<float>(rcGroupsCard_.right - res.S(1)), static_cast<float>(rcGroupsCard_.top + rHdrH - 1));
@@ -1650,6 +1795,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, clashCoreInfo_.listeners.empty() ? pal.textMuted : pal.textSecondary);
         RECT lrc{ rcListenersBar_.left + res.S(10), rcListenersBar_.top, rcListenersBar_.right - res.S(10), rcListenersBar_.bottom };
         DrawTextW(hdc, listMsg.c_str(), -1, &lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, listMsg, lrc);
     }
 
     // 8. 右侧「当前策略下的进程与目录」卡片头部（严格锚定 rcBtnAddApp_.left）
@@ -1667,6 +1813,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     SetTextColor(hdc, pal.textPrimary);
     RECT rtRc{ rcRulesCard_.left + res.S(14), rcRulesCard_.top, titleRight, rcRulesCard_.top + rHdrH };
     DrawTextW(hdc, rulesTitle.c_str(), -1, &rtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, rulesTitle, rtRc);
 
     if (curGrp && rulesTitleMaxR - titleRight > res.S(56)) {
         std::wstring metaText;
@@ -1692,6 +1839,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             SetTextColor(hdc, metaColor);
             RECT dp{ titleRight + res.S(4), rcRulesCard_.top, rulesTitleMaxR, rcRulesCard_.top + rHdrH };
             DrawTextW(hdc, metaText.c_str(), -1, &dp, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, metaText, dp);
         }
     }
 

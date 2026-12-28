@@ -5,6 +5,7 @@
 #include "../ThemeManager.h"
 #include "../VectorGraphics.h"
 #include "../widgets/CalendarPopup.h"
+#include "../widgets/HoverTooltip.h"
 #include <commdlg.h>
 #include <shellapi.h>
 #include <uxtheme.h>
@@ -16,6 +17,57 @@ namespace {
 
 bool PtIn(const RECT& r, POINT p) {
     return PtInRect(&r, p) != FALSE;
+}
+
+std::vector<std::wstring> WrapTextLines(HDC hdc, const std::wstring& text, int maxW, int maxLines, bool& outTruncated) {
+    outTruncated = false;
+    std::vector<std::wstring> lines;
+    if (text.empty() || maxW <= 0 || maxLines <= 0) return lines;
+    SIZE fullSz{};
+    if (GetTextExtentPoint32W(hdc, text.c_str(), static_cast<int>(text.size()), &fullSz) && fullSz.cx <= maxW) {
+        lines.push_back(text);
+        return lines;
+    }
+    size_t pos = 0;
+    const size_t len = text.size();
+    for (int lineIdx = 0; lineIdx < maxLines && pos < len; ++lineIdx) {
+        while (pos < len && text[pos] == L' ') ++pos;
+        if (pos >= len) break;
+        if (lineIdx == maxLines - 1) {
+            std::wstring rem = text.substr(pos);
+            SIZE remSz{};
+            if (GetTextExtentPoint32W(hdc, rem.c_str(), static_cast<int>(rem.size()), &remSz) && remSz.cx > maxW) {
+                outTruncated = true;
+            }
+            lines.push_back(std::move(rem));
+            break;
+        }
+        int fit = 0;
+        SIZE sz{};
+        int remLen = static_cast<int>(len - pos);
+        if (!GetTextExtentExPointW(hdc, text.c_str() + pos, remLen, maxW, &fit, nullptr, &sz) || fit <= 0) {
+            fit = 1;
+        }
+        if (pos + static_cast<size_t>(fit) >= len) {
+            lines.push_back(text.substr(pos));
+            pos = len;
+            break;
+        }
+        size_t cut = pos + static_cast<size_t>(fit);
+        size_t minNice = pos + static_cast<size_t>(fit / 2);
+        for (size_t k = cut; k > minNice; --k) {
+            wchar_t ch = text[k - 1];
+            if (ch == L'\\' || ch == L'/' || ch == L' ' || ch == L'|' || ch == L'·') {
+                cut = k;
+                break;
+            }
+        }
+        std::wstring seg = text.substr(pos, cut - pos);
+        while (!seg.empty() && seg.back() == L' ') seg.pop_back();
+        lines.push_back(std::move(seg));
+        pos = cut;
+    }
+    return lines;
 }
 
 const char* kCatKeys[4] = {
@@ -171,6 +223,17 @@ void SettingsView::CreateControls() {
         { Localization::TW("Col.LogLevel"), res.S(64), LVCFMT_CENTER },
         { Localization::TW("Col.LogModule"), res.S(110), LVCFMT_LEFT },
         { Localization::TW("Col.LogMessage"), res.S(660), LVCFMT_LEFT }
+    });
+    VirtualListView::SetCellTooltipProvider(lvLogs_, [this](int row, int col) -> std::wstring {
+        if (row < 0 || row >= static_cast<int>(logEntries_.size())) return {};
+        const auto& e = logEntries_[static_cast<size_t>(row)];
+        switch (col) {
+            case 0: return Utf8ToWide(e.timestamp);
+            case 1: return Utf8ToWide(Logger::LevelName(e.level));
+            case 2: return Utf8ToWide(e.module);
+            case 3: return Utf8ToWide(e.message);
+            default: return {};
+        }
     });
 
     InitTooltip();
@@ -508,7 +571,7 @@ void SettingsView::Layout(const RECT& rc) {
     // ===== Cat 3: Diagnostics & Logs =====
     {
         int y = rcPanel_.top + res.S(54);
-        rcDiagSummaryBox_ = { px, y, pr, y + res.S(108) };
+        rcDiagSummaryBox_ = { px, y, pr, y + res.S(136) };
         int btnY = rcDiagSummaryBox_.bottom + res.S(12);
         if (btnDiagReconnect_) VirtualListView::SetChildRect(btnDiagReconnect_, px, btnY, res.S(150), res.S(36));
         if (btnExportDiag_) VirtualListView::SetChildRect(btnExportDiag_, px + res.S(160), btnY, res.S(158), res.S(36));
@@ -841,7 +904,9 @@ void SettingsView::PaintTabBar(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, active ? res.fontMedium : res.fontRegular);
         SetTextColor(hdc, active ? acc.base : pal.textSecondary);
         RECT tr = rcCatBtns_[i];
-        DrawTextW(hdc, Localization::TW(kCatKeys[i]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        std::wstring catTxt = Localization::TW(kCatKeys[i]);
+        DrawTextW(hdc, catTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, catTxt, tr);
     }
     SelectObject(hdc, oldF);
 }
@@ -881,6 +946,7 @@ void SettingsView::PaintGeneralPanel(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, active ? acc.base : pal.textBody);
         RECT tr{ r.left + res.S(6), r.top, r.right - res.S(6), r.bottom };
         DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, txt, tr);
         SelectObject(hdc, f);
     };
 
@@ -902,7 +968,9 @@ void SettingsView::PaintGeneralPanel(HDC hdc, Gdiplus::Graphics& g) {
         HGDIOBJ f = SelectObject(hdc, res.fontRegular);
         SetTextColor(hdc, pal.textBody);
         RECT txtRc = { trc.right + res.S(12), trc.top - res.S(4), rcPanel_.right - pad, trc.bottom + res.S(4) };
-        DrawTextW(hdc, Localization::TW(key).c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        std::wstring lbl = Localization::TW(key);
+        DrawTextW(hdc, lbl.c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, lbl, txtRc);
         SelectObject(hdc, f);
     };
     drawToggleRow(rcTglMinTray_, draft_.minimizeToTrayOnClose, 0, "Settings.MinToTray");
@@ -921,7 +989,9 @@ void SettingsView::PaintGeneralPanel(HDC hdc, Gdiplus::Graphics& g) {
         ToGpColor(host_.isAdmin ? pal.borderStrong : pal.borderSubtle), 1.0f);
     HGDIOBJ oldF = SelectObject(hdc, res.fontSmall);
     SetTextColor(hdc, host_.isAdmin ? pal.textPrimary : pal.textSecondary);
-    DrawTextW(hdc, Localization::TW(host_.isAdmin ? "Settings.AdminBadgeYes" : "Settings.AdminBadgeNo").c_str(), -1, &badgeRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    std::wstring badgeTxt = Localization::TW(host_.isAdmin ? "Settings.AdminBadgeYes" : "Settings.AdminBadgeNo");
+    DrawTextW(hdc, badgeTxt.c_str(), -1, &badgeRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, badgeTxt, badgeRc);
     SelectObject(hdc, oldF);
 }
 
@@ -955,6 +1025,7 @@ void SettingsView::PaintProbesPanel(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, active ? acc.base : pal.textBody);
         RECT tr{ r.left + res.S(6), r.top, r.right - res.S(6), r.bottom };
         DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, txt, tr);
     };
 
     drawLabel(rcProbeBtns_[0].top, "Settings.ProbeMode");
@@ -970,7 +1041,9 @@ void SettingsView::PaintProbesPanel(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, pal.textSecondary);
         RECT prc = { rcEndpointBtns_[1].right + res.S(10), rcEndpointBtns_[0].top, rcPanel_.right - pad, rcEndpointBtns_[0].bottom };
-        DrawTextW(hdc, Utf8ToWide(discoveredPipe_).c_str(), -1, &prc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        std::wstring pipeW = Utf8ToWide(discoveredPipe_);
+        DrawTextW(hdc, pipeW.c_str(), -1, &prc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, pipeW, prc);
     }
 
     drawLabel(rcHostBox_.top, "Settings.Host");
@@ -992,6 +1065,7 @@ void SettingsView::PaintProbesPanel(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, testingConn_ ? pal.textSecondary : (testResultOk_ ? pal.textPrimary : pal.dangerFg));
         RECT tr = { rcBtnTestConn_.right + res.S(12), rcBtnTestConn_.top, rcPanel_.right - pad, rcBtnTestConn_.bottom };
         DrawTextW(hdc, testResultText_.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, testResultText_, tr);
     }
 
     auto drawToggleRow = [&](const RECT& trc, bool checked, int tid, const char* key) {
@@ -999,7 +1073,9 @@ void SettingsView::PaintProbesPanel(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, res.fontRegular);
         SetTextColor(hdc, pal.textBody);
         RECT txtRc = { trc.right + res.S(12), trc.top - res.S(4), rcPanel_.right - pad, trc.bottom + res.S(4) };
-        DrawTextW(hdc, Localization::TW(key).c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        std::wstring lbl = Localization::TW(key);
+        DrawTextW(hdc, lbl.c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, lbl, txtRc);
     };
     drawToggleRow(rcTglWs_, draft_.useWebSocketProxy, 10, "Settings.UseWebSocket");
     drawToggleRow(rcTglDedup_, draft_.dualDeduplicate, 11, "Settings.DualDedup");
@@ -1013,7 +1089,9 @@ void SettingsView::PaintProbesPanel(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, pal.textSecondary);
         RECT ur = { rcBtnReconnect_.right + res.S(12), rcBtnReconnect_.top, rcPanel_.right - pad, rcBtnReconnect_.bottom };
-        DrawTextW(hdc, Localization::TW("Settings.UnsavedHint").c_str(), -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        std::wstring unsavedTxt = Localization::TW("Settings.UnsavedHint");
+        DrawTextW(hdc, unsavedTxt.c_str(), -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, unsavedTxt, ur);
     }
 
     SelectObject(hdc, oldF);
@@ -1037,14 +1115,16 @@ void SettingsView::PaintStoragePanel(HDC hdc, Gdiplus::Graphics& g) {
     SetTextColor(hdc, pal.textPrimary);
     std::wstring line1 = Localization::F2W("Settings.DbStatsSummary", FormatBytesW(dbStats_.fileSizeBytes), FormatBytesW(dbStats_.walSizeBytes));
     RECT l1 = { rcDbStatsBox_.left + res.S(14), rcDbStatsBox_.top + res.S(12), rcDbStatsBox_.right - res.S(14), rcDbStatsBox_.top + res.S(40) };
-    DrawTextW(hdc, line1.c_str(), -1, &l1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextW(hdc, line1.c_str(), -1, &l1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, line1, l1);
 
     std::wstring span = dbStats_.firstSeenAt.empty() ? L"-" : (Utf8ToWide(dbStats_.firstSeenAt) + L" ~ " + Utf8ToWide(dbStats_.lastSeenAt));
     std::wstring line2 = Localization::F2W("Settings.DbRowsSummary", std::to_wstring(dbStats_.hourlyRowCount), span);
     SelectObject(hdc, res.fontSmall);
     SetTextColor(hdc, pal.textSecondary);
     RECT l2 = { rcDbStatsBox_.left + res.S(14), rcDbStatsBox_.top + res.S(44), rcDbStatsBox_.right - res.S(14), rcDbStatsBox_.bottom - res.S(10) };
-    DrawTextW(hdc, line2.c_str(), -1, &l2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextW(hdc, line2.c_str(), -1, &l2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, line2, l2);
 
     auto drawLabel = [&](int y, const char* key) {
         SelectObject(hdc, res.fontRegular);
@@ -1064,7 +1144,9 @@ void SettingsView::PaintStoragePanel(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, active ? res.fontMedium : res.fontRegular);
         SetTextColor(hdc, active ? acc.base : pal.textBody);
         RECT tr{ rcPrunePills_[i].left + res.S(4), rcPrunePills_[i].top, rcPrunePills_[i].right - res.S(4), rcPrunePills_[i].bottom };
-        DrawTextW(hdc, Localization::TW(kAutoPruneKeys[i]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        std::wstring pillTxt = Localization::TW(kAutoPruneKeys[i]);
+        DrawTextW(hdc, pillTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, pillTxt, tr);
     }
 
     drawLabel(rcPruneDateBox_.top, "Settings.ManualPruneLabel");
@@ -1109,20 +1191,43 @@ void SettingsView::PaintDiagnosticsPanel(HDC hdc, Gdiplus::Graphics& g) {
         + L"  |  " + Localization::TW("Diag.DedupExcluded") + L": " + FormatBytesW(diagSummary_.totalExcludedEtwBytes);
 
     std::wstring lineFlush = Localization::TW("Diag.SqliteFlush") + L": " + std::to_wstring(diagSummary_.lastFlushDurationMs) + L" ms"
-        + L"  |  " + Localization::TW("Diag.FlushFailures") + L": " + std::to_wstring(diagSummary_.flushFailureCount)
-        + L"  |  " + Localization::TW("Diag.LogFile") + L": " + Logger::LogFilePath();
+        + L"  |  " + Localization::TW("Diag.FlushFailures") + L": " + std::to_wstring(diagSummary_.flushFailureCount);
+
+    std::wstring logPath = Logger::LogFilePath();
+    std::wstring lineLog = Localization::TW("Diag.LogFile") + L": " + logPath;
 
     SelectObject(hdc, res.fontSmall);
-    int ly = rcDiagSummaryBox_.top + res.S(12);
+    int ly = rcDiagSummaryBox_.top + res.S(10);
+    int textLeft = rcDiagSummaryBox_.left + res.S(14);
+    int textRight = rcDiagSummaryBox_.right - res.S(14);
     auto drawLine = [&](const std::wstring& s, COLORREF col) {
         SetTextColor(hdc, col);
-        RECT r = { rcDiagSummaryBox_.left + res.S(14), ly, rcDiagSummaryBox_.right - res.S(14), ly + res.S(24) };
-        DrawTextW(hdc, s.c_str(), -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        ly += res.S(24);
+        RECT r = { textLeft, ly, textRight, ly + res.S(22) };
+        DrawTextW(hdc, s.c_str(), -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, s, r);
+        ly += res.S(22);
     };
     drawLine(lineProxy, pal.textPrimary);
     drawLine(lineEtw, pal.textBody);
     drawLine(lineFlush, pal.textSecondary);
+
+    SetTextColor(hdc, pal.textSecondary);
+    int logW = std::max(0, textRight - textLeft);
+    bool logTrunc = false;
+    auto logLines = WrapTextLines(hdc, lineLog, logW, 2, logTrunc);
+    int logTop = ly;
+    int logLineH = res.S(20);
+    for (size_t i = 0; i < logLines.size(); ++i) {
+        RECT r = { textLeft, ly, textRight, std::min<LONG>(rcDiagSummaryBox_.bottom - res.S(6), ly + logLineH) };
+        UINT fmt = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+        if (i + 1 == logLines.size() && logTrunc) fmt |= DT_END_ELLIPSIS;
+        DrawTextW(hdc, logLines[i].c_str(), -1, &r, fmt);
+        ly += logLineH;
+    }
+    if (logTrunc && host_.tooltip) {
+        RECT logBlock = { textLeft, logTop, textRight, std::min<LONG>(rcDiagSummaryBox_.bottom - res.S(6), ly) };
+        host_.tooltip->RegisterRect(logBlock, logPath);
+    }
 
     SelectObject(hdc, oldF);
 }

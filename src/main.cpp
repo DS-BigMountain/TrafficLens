@@ -47,7 +47,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     bool waitMutex = false;
     bool noAutoElevate = false;
     bool selfTestSmoke = false;
-    int smokeNav = 0;
+    int smokeNav = NavIndex::Overview;
     std::wstring dataDirOverride;
 
     int argc = 0;
@@ -63,7 +63,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             } else if (_wcsicmp(argv[i], L"--smoke-exit") == 0) {
                 selfTestSmoke = true;
             } else if (_wcsicmp(argv[i], L"--smoke-nav") == 0 && i + 1 < argc) {
-                smokeNav = std::clamp(_wtoi(argv[++i]), 0, 5);
+                smokeNav = std::clamp(_wtoi(argv[++i]), NavIndex::Overview, NavIndex::Settings);
             } else if (_wcsicmp(argv[i], L"--data-dir") == 0 && i + 1 < argc) {
                 dataDirOverride = argv[++i];
             }
@@ -169,7 +169,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     });
 
     UiSessionState uiState;
-    uiState.activeNav = selfTestSmoke ? smokeNav : 0;
+    uiState.activeNav = selfTestSmoke ? smokeNav : NavIndex::Overview;
     if (initialConfig.probeMode == ProbeMode::EtwOnly) uiState.scope = "SYSTEM";
     else uiState.scope = "ALL";
 
@@ -227,7 +227,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             explicitExit = true;
             PostQuitMessage(0);
         },
-        [&]() { ensureAndShowMainWindow(5); },
+        [&]() { ensureAndShowMainWindow(NavIndex::Settings); },
         [&]() {
             if (mainWin) mainWin->SaveWindowGeometry(true);
             coordinator.EmergencyFlushOnShutdown();

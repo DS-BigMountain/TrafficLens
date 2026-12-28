@@ -1,5 +1,7 @@
 #include "VectorGraphics.h"
 #include "../common/Types.h"
+#include <uxtheme.h>
+#include <windowsx.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -608,24 +610,29 @@ void DrawUsageBarCellAA(HDC hdc, const RECT& cellRc, double ratio01, const std::
     if (cellRc.right <= cellRc.left || cellRc.bottom <= cellRc.top) return;
     const auto& th = ThemeManager::Colors();
     float sf = static_cast<float>(dpi) / 96.0f;
-    int padX = MulDiv(10, static_cast<int>(dpi), 96);
-    int gap = MulDiv(10, static_cast<int>(dpi), 96);
+    int padX = MulDiv(8, static_cast<int>(dpi), 96);
+    int gap = MulDiv(8, static_cast<int>(dpi), 96);
     int barH = MulDiv(6, static_cast<int>(dpi), 96);
     int availW = cellRc.right - cellRc.left - padX * 2;
     if (availW <= 4) return;
 
-    // 优先保证右侧数值区宽度充足（右对齐表格数字，永不因窄栏出现 "..." 截断）
+    // 优先保证右侧数值区宽度充足（使用 DrawTextW DT_CALCRECT 精确度量含中文字体回退后的真实宽度）
     int textReserve = 0;
+    int minBarW = MulDiv(20, static_cast<int>(dpi), 96);
     if (!bytesText.empty()) {
         HGDIOBJ of = SelectObject(hdc, textFont);
-        SIZE tsz{};
-        GetTextExtentPoint32W(hdc, bytesText.c_str(), static_cast<int>(bytesText.size()), &tsz);
+        RECT calcRc{ 0, 0, 0, 0 };
+        DrawTextW(hdc, bytesText.c_str(), -1, &calcRc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(hdc, of);
-        textReserve = std::max<int>(MulDiv(76, static_cast<int>(dpi), 96), static_cast<int>(tsz.cx) + MulDiv(4, static_cast<int>(dpi), 96));
+        int desiredTextW = static_cast<int>(calcRc.right - calcRc.left) + MulDiv(6, static_cast<int>(dpi), 96);
+        int baselineW = std::max<int>(MulDiv(76, static_cast<int>(dpi), 96), desiredTextW);
+        if (baselineW + gap + minBarW <= availW) textReserve = baselineW;
+        else if (desiredTextW + gap + minBarW <= availW) textReserve = desiredTextW;
+        else textReserve = availW;
     }
 
     int barW = bytesText.empty() ? availW : (availW - textReserve - gap);
-    if (barW > MulDiv(18, static_cast<int>(dpi), 96)) {
+    if (barW >= minBarW) {
         barW = std::min<int>(barW, MulDiv(180, static_cast<int>(dpi), 96));
         int barY = cellRc.top + ((cellRc.bottom - cellRc.top) - barH) / 2;
         RECT trackRc{ cellRc.left + padX, barY, cellRc.left + padX + barW, barY + barH };
@@ -680,24 +687,33 @@ void DrawStackedUsageBarCellAA(
     UINT dpi) {
     if (cellRc.right <= cellRc.left || cellRc.bottom <= cellRc.top) return;
     const auto& th = ThemeManager::Colors();
-    int padX = MulDiv(10, static_cast<int>(dpi), 96);
-    int gap = MulDiv(10, static_cast<int>(dpi), 96);
+    int padX = MulDiv(8, static_cast<int>(dpi), 96);
+    int gap = MulDiv(8, static_cast<int>(dpi), 96);
     int barH = MulDiv(7, static_cast<int>(dpi), 96);
     int availW = static_cast<int>(cellRc.right - cellRc.left) - padX * 2;
     if (availW <= 4) return;
 
     int textReserve = 0;
+    int minBarW = MulDiv(24, static_cast<int>(dpi), 96);
     if (!valueText.empty()) {
         HGDIOBJ of = SelectObject(hdc, textFont);
-        SIZE tsz{};
-        GetTextExtentPoint32W(hdc, valueText.c_str(), static_cast<int>(valueText.size()), &tsz);
+        RECT calcRc{ 0, 0, 0, 0 };
+        DrawTextW(hdc, valueText.c_str(), -1, &calcRc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(hdc, of);
-        textReserve = std::max<int>(MulDiv(84, static_cast<int>(dpi), 96), static_cast<int>(tsz.cx) + MulDiv(6, static_cast<int>(dpi), 96));
+        int desiredTextW = static_cast<int>(calcRc.right - calcRc.left) + MulDiv(6, static_cast<int>(dpi), 96);
+        int baselineW = std::max<int>(MulDiv(84, static_cast<int>(dpi), 96), desiredTextW);
+        if (baselineW + gap + minBarW <= availW) {
+            textReserve = baselineW;
+        } else if (desiredTextW + gap + minBarW <= availW) {
+            textReserve = desiredTextW;
+        } else {
+            textReserve = availW;
+        }
     }
 
     int trackW = valueText.empty() ? availW : (availW - textReserve - gap);
     int trackLeft = static_cast<int>(cellRc.left) + padX;
-    if (trackW >= MulDiv(20, static_cast<int>(dpi), 96)) {
+    if (trackW >= minBarW) {
         int trackRight = trackLeft + trackW;
         int trackY = static_cast<int>(cellRc.top) + (static_cast<int>(cellRc.bottom - cellRc.top) - barH) / 2;
         float rad = static_cast<float>(barH) * 0.5f;
@@ -1338,10 +1354,103 @@ LRESULT CALLBACK ModernButtonSubclassProc(
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
+constexpr UINT_PTR kHeaderTooltipTimerId = 4301;
+
 struct ModernHeaderContext {
     HFONT font = nullptr;
     UINT dpi = 96;
+    HWND tipHwnd = nullptr;
+    bool mouseTracking = false;
+    bool trackingActive = false;
+    bool pendingShow = false;
+    int activeItem = -1;
+    POINT pendingPt{};
+    std::wstring activeText;
 };
+
+TTTOOLINFOW MakeHdrToolInfo(HWND hdr, const wchar_t* text) {
+    TTTOOLINFOW ti{};
+    ti.cbSize = TTTOOLINFOW_V2_SIZE;
+    ti.uFlags = TTF_IDISHWND | TTF_TRACK | TTF_ABSOLUTE;
+    ti.hwnd = hdr;
+    ti.uId = reinterpret_cast<UINT_PTR>(hdr);
+    ti.lpszText = const_cast<LPWSTR>(text ? text : L"");
+    return ti;
+}
+
+void ApplyHeaderTooltipTheme(ModernHeaderContext* ctx) {
+    if (!ctx || !ctx->tipHwnd || !IsWindow(ctx->tipHwnd)) return;
+    bool isDark = ThemeManager::IsDark();
+    SetWindowTheme(ctx->tipHwnd, isDark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+    const auto& th = ThemeManager::Colors();
+    SendMessageW(ctx->tipHwnd, TTM_SETTIPBKCOLOR, static_cast<WPARAM>(th.bgSurface), 0);
+    SendMessageW(ctx->tipHwnd, TTM_SETTIPTEXTCOLOR, static_cast<WPARAM>(th.textPrimary), 0);
+    SendMessageW(ctx->tipHwnd, TTM_SETMAXTIPWIDTH, 0, MulDiv(360, static_cast<int>(ctx->dpi ? ctx->dpi : 96), 96));
+}
+
+void HideHeaderTooltip(HWND hdr, ModernHeaderContext* ctx) {
+    if (!ctx) return;
+    if (hdr && IsWindow(hdr)) KillTimer(hdr, kHeaderTooltipTimerId);
+    if (ctx->trackingActive && ctx->tipHwnd && IsWindow(ctx->tipHwnd) && hdr) {
+        TTTOOLINFOW ti = MakeHdrToolInfo(hdr, L"");
+        SendMessageW(ctx->tipHwnd, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&ti));
+    }
+    ctx->trackingActive = false;
+    ctx->pendingShow = false;
+    ctx->activeItem = -1;
+    ctx->activeText.clear();
+}
+
+void ShowHeaderTooltipTracked(HWND hdr, ModernHeaderContext* ctx, POINT clientPt) {
+    if (!ctx || !hdr || !ctx->tipHwnd || !IsWindow(hdr) || !IsWindow(ctx->tipHwnd) ||
+        !IsWindowVisible(hdr) || ctx->activeText.empty()) {
+        HideHeaderTooltip(hdr, ctx);
+        return;
+    }
+    HWND root = GetAncestor(hdr, GA_ROOT);
+    if (root && (!IsWindowVisible(root) || IsIconic(root))) {
+        HideHeaderTooltip(hdr, ctx);
+        return;
+    }
+    POINT scrPt = clientPt;
+    ClientToScreen(hdr, &scrPt);
+    int dpi = static_cast<int>(ctx->dpi ? ctx->dpi : 96);
+    int x = scrPt.x + MulDiv(10, dpi, 96);
+    int y = scrPt.y + MulDiv(20, dpi, 96);
+
+    HMONITOR hMon = MonitorFromWindow(root ? root : hdr, MONITOR_DEFAULTTONULL);
+    if (hMon) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hMon, &mi)) {
+            int maxX = std::max<int>(mi.rcWork.left, mi.rcWork.right - MulDiv(100, dpi, 96));
+            int maxY = std::max<int>(mi.rcWork.top, mi.rcWork.bottom - MulDiv(36, dpi, 96));
+            x = std::clamp<int>(x, mi.rcWork.left + MulDiv(4, dpi, 96), maxX);
+            y = std::clamp<int>(y, mi.rcWork.top + MulDiv(4, dpi, 96), maxY);
+        }
+    }
+    SendMessageW(ctx->tipHwnd, TTM_TRACKPOSITION, 0, MAKELPARAM(x, y));
+    TTTOOLINFOW ti = MakeHdrToolInfo(hdr, ctx->activeText.c_str());
+    SendMessageW(ctx->tipHwnd, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&ti));
+    ctx->trackingActive = true;
+}
+
+void EnsureHeaderTooltip(HWND hdr, ModernHeaderContext* ctx) {
+    if (!hdr || !ctx || (ctx->tipHwnd && IsWindow(ctx->tipHwnd))) return;
+    HINSTANCE hInst = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hdr, GWLP_HINSTANCE));
+    ctx->tipHwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        TOOLTIPS_CLASSW,
+        nullptr,
+        WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        hdr, nullptr, hInst, nullptr);
+    if (ctx->tipHwnd) {
+        TTTOOLINFOW ti = MakeHdrToolInfo(hdr, L"");
+        SendMessageW(ctx->tipHwnd, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        ApplyHeaderTooltipTheme(ctx);
+    }
+}
 
 LRESULT CALLBACK ModernHeaderSubclassProc(
     HWND hwnd,
@@ -1351,6 +1460,81 @@ LRESULT CALLBACK ModernHeaderSubclassProc(
     UINT_PTR /*uIdSubclass*/,
     DWORD_PTR dwRefData) {
     auto* ctx = reinterpret_cast<ModernHeaderContext*>(dwRefData);
+
+    if (msg == WM_MOUSEMOVE && ctx) {
+        if (!ctx->mouseTracking) {
+            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+            TrackMouseEvent(&tme);
+            ctx->mouseTracking = true;
+        }
+        POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        HDHITTESTINFO hti{};
+        hti.pt = pt;
+        int idx = static_cast<int>(SendMessageW(hwnd, HDM_HITTEST, 0, reinterpret_cast<LPARAM>(&hti)));
+        if (idx < 0 || !(hti.flags & (HHT_ONHEADER | HHT_ONDIVIDER | HHT_ONDIVOPEN))) {
+            HideHeaderTooltip(hwnd, ctx);
+        } else if (idx == ctx->activeItem && (ctx->trackingActive || ctx->pendingShow)) {
+            if (ctx->pendingShow) ctx->pendingPt = pt;
+        } else {
+            RECT irc{};
+            wchar_t textBuf[128]{};
+            HDITEMW hi{};
+            hi.mask = HDI_TEXT | HDI_FORMAT;
+            hi.pszText = textBuf;
+            hi.cchTextMax = 128;
+            bool truncated = false;
+            if (Header_GetItemRect(hwnd, idx, &irc) && Header_GetItem(hwnd, idx, &hi) && textBuf[0] != L'\0') {
+                int itemW = irc.right - irc.left;
+                int padX = std::min(MulDiv(10, static_cast<int>(ctx->dpi), 96), std::max(2, itemW / 8));
+                bool hasSort = ((hi.fmt & (HDF_SORTUP | HDF_SORTDOWN)) != 0);
+                int availW = itemW - padX * 2 - (hasSort ? MulDiv(13, static_cast<int>(ctx->dpi), 96) : 0);
+                HDC dc = GetDC(hwnd);
+                if (dc) {
+                    HGDIOBJ of = ctx->font ? SelectObject(dc, ctx->font) : nullptr;
+                    RECT calcRc{ 0, 0, 0, 0 };
+                    DrawTextW(dc, textBuf, -1, &calcRc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                    if (of) SelectObject(dc, of);
+                    ReleaseDC(hwnd, dc);
+                    truncated = (static_cast<int>(calcRc.right - calcRc.left) > availW);
+                }
+            }
+            if (truncated) {
+                EnsureHeaderTooltip(hwnd, ctx);
+                ctx->activeItem = idx;
+                ctx->activeText = textBuf;
+                ctx->pendingPt = pt;
+                if (ctx->tipHwnd && IsWindow(ctx->tipHwnd)) {
+                    TTTOOLINFOW ti = MakeHdrToolInfo(hwnd, ctx->activeText.c_str());
+                    SendMessageW(ctx->tipHwnd, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+                }
+                if (ctx->trackingActive) {
+                    KillTimer(hwnd, kHeaderTooltipTimerId);
+                    ctx->pendingShow = false;
+                    ShowHeaderTooltipTracked(hwnd, ctx, pt);
+                } else {
+                    ctx->pendingShow = true;
+                    SetTimer(hwnd, kHeaderTooltipTimerId, 200, nullptr);
+                }
+            } else {
+                HideHeaderTooltip(hwnd, ctx);
+            }
+        }
+    }
+    if (msg == WM_TIMER && wParam == kHeaderTooltipTimerId && ctx) {
+        KillTimer(hwnd, kHeaderTooltipTimerId);
+        if (ctx->pendingShow && !ctx->activeText.empty()) {
+            ctx->pendingShow = false;
+            ShowHeaderTooltipTracked(hwnd, ctx, ctx->pendingPt);
+        }
+        return 0;
+    }
+    if (msg == WM_MOUSELEAVE && ctx) {
+        ctx->mouseTracking = false;
+        HideHeaderTooltip(hwnd, ctx);
+    }
+    if ((msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) && ctx) {
+        HideHeaderTooltip(hwnd, ctx);
+    }
 
     if (msg == HDM_LAYOUT && ctx) {
         LRESULT r = DefSubclassProc(hwnd, msg, wParam, lParam);
@@ -1453,7 +1637,13 @@ LRESULT CALLBACK ModernHeaderSubclassProc(
     }
 
     if (msg == WM_NCDESTROY) {
-        delete ctx;
+        if (ctx) {
+            HideHeaderTooltip(hwnd, ctx);
+            if (ctx->tipHwnd && IsWindow(ctx->tipHwnd)) {
+                DestroyWindow(ctx->tipHwnd);
+            }
+            delete ctx;
+        }
         RemoveWindowSubclass(hwnd, ModernHeaderSubclassProc, 1);
     }
 
@@ -1581,10 +1771,13 @@ void InstallModernListHeader(HWND lv, HFONT headerFont, UINT dpi) {
         auto* ctx = reinterpret_cast<ModernHeaderContext*>(existing);
         ctx->font = headerFont;
         ctx->dpi = dpi;
+        ApplyHeaderTooltipTheme(ctx);
         InvalidateRect(hdr, nullptr, FALSE);
         return;
     }
-    auto* ctx = new ModernHeaderContext{ headerFont, dpi };
+    auto* ctx = new ModernHeaderContext{};
+    ctx->font = headerFont;
+    ctx->dpi = dpi;
     SetWindowSubclass(hdr, ModernHeaderSubclassProc, 1, reinterpret_cast<DWORD_PTR>(ctx));
 }
 
@@ -1596,6 +1789,7 @@ void UpdateModernListHeader(HWND lv, HFONT headerFont, UINT dpi) {
         auto* ctx = reinterpret_cast<ModernHeaderContext*>(refData);
         ctx->font = headerFont;
         ctx->dpi = dpi;
+        ApplyHeaderTooltipTheme(ctx);
         InvalidateRect(hdr, nullptr, FALSE);
     }
 }

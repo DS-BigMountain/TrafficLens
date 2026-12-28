@@ -1,8 +1,10 @@
 #include "LiveConnectionsView.h"
 #include "../../services/LanDeviceService.h"
 #include "../../services/Localization.h"
+#include "../../services/ProcessPathService.h"
 #include "../ThemeManager.h"
 #include "../VectorGraphics.h"
+#include "../widgets/HoverTooltip.h"
 #include <algorithm>
 
 namespace tl {
@@ -53,7 +55,6 @@ std::string LiveConnectionsView::FormatClientCell(const LiveConnectionRow& c) {
 void LiveConnectionsView::CreateControls() {
     auto& res = *host_.res;
     lv_ = VirtualListView::Create(host_.hwnd, host_.hInst, kIdList, res, host_.rowHeightImgList);
-    ListView_SetExtendedListViewStyleEx(lv_, LVS_EX_LABELTIP, LVS_EX_LABELTIP);
 
     VirtualListView::SetColumns(lv_, {
         { Localization::TW("Col.Type"), res.S(60), LVCFMT_LEFT },
@@ -64,9 +65,9 @@ void LiveConnectionsView::CreateControls() {
         { Localization::TW("Col.Rule"), res.S(112), LVCFMT_LEFT },
         { Localization::TW("Col.Chain"), res.S(118), LVCFMT_LEFT },
         { Localization::TW("Col.Duration"), res.S(78), LVCFMT_RIGHT },
-        { Localization::TW("Col.DownRate"), res.S(82), LVCFMT_RIGHT },
-        { Localization::TW("Col.UpRate"), res.S(78), LVCFMT_RIGHT },
-        { Localization::TW("Col.Total"), res.S(78), LVCFMT_RIGHT }
+        { Localization::TW("Col.DownRate"), res.S(96), LVCFMT_RIGHT },
+        { Localization::TW("Col.UpRate"), res.S(96), LVCFMT_RIGHT },
+        { Localization::TW("Col.Total"), res.S(90), LVCFMT_RIGHT }
     });
     hasSavedColWidths_ = (host_.coordinator->GetConfig().columnWidths.count("live_v4") > 0);
     if (host_.onApplySavedColumnWidths) host_.onApplySavedColumnWidths("live_v4", lv_);
@@ -74,6 +75,56 @@ void LiveConnectionsView::CreateControls() {
         host_.state->liveSort = { 8, false };
     }
     VirtualListView::UpdateSortArrows(lv_, host_.state->liveSort);
+    VirtualListView::SetCellTooltipProvider(lv_, [this](int row, int col) -> std::wstring {
+        if (row < 0 || row >= static_cast<int>(filteredRows_.size())) return {};
+        const auto& c = filteredRows_[static_cast<size_t>(row)];
+        switch (col) {
+            case 0: return Utf8ToWide(c.trafficType);
+            case 1: {
+                std::wstring p = Utf8ToWide(c.process);
+                std::wstring fullPath = ProcessPathService::LookupCachedPathOnly(c.process);
+                if (!fullPath.empty() && _wcsicmp(fullPath.c_str(), p.c_str()) != 0) {
+                    p += L"\n" + fullPath;
+                }
+                return p;
+            }
+            case 2: {
+                std::string fullClient = LanDeviceService::FormatClientDisplay(c.sourceIp, true);
+                std::string inb = LanDeviceService::FormatInboundDisplay(c.inboundType, c.inboundPort);
+                if (!inb.empty()) {
+                    fullClient += " · " + inb;
+                }
+                if (!c.inboundName.empty() && !ContainsIgnoreCase(fullClient, c.inboundName)) {
+                    fullClient += " (" + c.inboundName + ")";
+                }
+                return Utf8ToWide(fullClient);
+            }
+            case 3: {
+                std::wstring tgt = Utf8ToWide(FormatTargetEndpoint(c));
+                if (!c.host.empty() && !c.destIp.empty()) {
+                    std::wstring ep = Utf8ToWide(c.EndpointDisplay());
+                    if (!ep.empty() && _wcsicmp(ep.c_str(), tgt.c_str()) != 0) {
+                        tgt += L"\n" + ep;
+                    }
+                }
+                return tgt;
+            }
+            case 4: return Utf8ToWide(c.protocol);
+            case 5: return c.rule.empty() ? std::wstring{} : Utf8ToWide(c.rule);
+            case 6: return Utf8ToWide(c.chainSummary.empty() ? c.outbound : c.chainSummary);
+            case 7: {
+                if (c.startedEpochSec > 0) {
+                    int64_t age = std::max<int64_t>(0, nowEpochSec_ - c.startedEpochSec);
+                    return Utf8ToWide(FormatDurationSeconds(age));
+                }
+                return {};
+            }
+            case 8: return c.downloadRateBps > 0 ? FormatRateW(c.downloadRateBps) : std::wstring{};
+            case 9: return c.uploadRateBps > 0 ? FormatRateW(c.uploadRateBps) : std::wstring{};
+            case 10: return FormatBytesW(c.TotalBytes());
+            default: return {};
+        }
+    });
 
     editSearch_ = CreateWindowExW(
         0, L"EDIT", Utf8ToWide(host_.state->liveSearch).c_str(),
@@ -227,9 +278,9 @@ void LiveConnectionsView::Layout(const RECT& rc) {
                 { 0.13, res.S(86),  0 },          // Rule
                 { 0.13, res.S(94),  0 },          // Policy Chain
                 { 0.05, res.S(64),  res.S(96) },  // Duration
-                { 0.09, res.S(94),  res.S(124) }, // Down Rate
-                { 0.08, res.S(82),  res.S(118) }, // Up Rate
-                { 0.08, res.S(78),  res.S(114) }  // Total
+                { 0.09, res.S(96),  res.S(128) }, // Down Rate
+                { 0.08, res.S(96),  res.S(124) }, // Up Rate
+                { 0.08, res.S(90),  res.S(118) }  // Total
             }, lvW, res.dpi);
         }
     }
@@ -416,13 +467,15 @@ void LiveConnectionsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     SetTextColor(hdc, pal.textPrimary);
     std::wstring dnTxt = L"↓ " + FormatRateW(totalDownBps_);
     RECT drc = { rcHeroCard_.left + pad, rcHeroCard_.top + res.S(10), splitX - res.S(8), rcHeroCard_.top + res.S(44) };
-    DrawTextW(hdc, dnTxt.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextW(hdc, dnTxt.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, dnTxt, drc);
 
     SelectObject(hdc, res.fontRegular);
     SetTextColor(hdc, pal.textSecondary);
     std::wstring upTxt = L"↑ " + FormatRateW(totalUpBps_);
     RECT urc = { rcHeroCard_.left + pad, rcHeroCard_.top + res.S(44), splitX - res.S(8), rcHeroCard_.top + res.S(66) };
-    DrawTextW(hdc, upTxt.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextW(hdc, upTxt.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, upTxt, urc);
 
     // 外接局域网 / 热点设备活跃摘要（可点击一键筛选）
     SelectObject(hdc, res.fontSmall);
@@ -431,7 +484,8 @@ void LiveConnectionsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     std::wstring remTxt = Localization::F2W("Client.RemoteSummary",
         std::to_wstring(remoteFlowCount_), std::to_wstring(activeHotspotDeviceCount_));
     RECT rrc = rcRemoteHint_;
-    DrawTextW(hdc, remTxt.c_str(), -1, &rrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextW(hdc, remTxt.c_str(), -1, &rrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, remTxt, rrc);
 
     // 暂停/继续按钮 + 活跃数（纯文字居中胶囊按钮）
     bool paused = host_.state->livePaused;
@@ -442,19 +496,24 @@ void LiveConnectionsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     SelectObject(hdc, res.fontSmall);
     SetTextColor(hdc, pFg);
     RECT pTr = rcPauseBtn_;
-    DrawTextW(hdc, Localization::TW(paused ? "Live.Resume" : "Live.Pause").c_str(), -1, &pTr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    std::wstring pauseTxt = Localization::TW(paused ? "Live.Resume" : "Live.Pause");
+    DrawTextW(hdc, pauseTxt.c_str(), -1, &pTr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, pauseTxt, pTr);
 
     std::wstring cntTxt = Localization::F2W("Audit.LiveCount", std::to_wstring(filteredRows_.size()), std::to_wstring(rawSnapshot_.size()));
     if (paused) cntTxt = Localization::TW("Live.PausedTag") + L" · " + cntTxt;
     SetTextColor(hdc, paused ? pal.textPrimary : pal.textSecondary);
     RECT cntRc = { rcPauseBtn_.right + res.S(10), rcPauseBtn_.top, splitX - res.S(8), rcPauseBtn_.bottom };
-    DrawTextW(hdc, cntTxt.c_str(), -1, &cntRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextW(hdc, cntTxt.c_str(), -1, &cntRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, cntTxt, cntRc);
 
     // 右侧波形图小标题与 60s 曲线
     SelectObject(hdc, res.fontSmall);
     SetTextColor(hdc, pal.textSecondary);
     RECT wHdr = { rcSparkPlot_.left, rcHeroCard_.top + res.S(7), rcSparkPlot_.right - res.S(90), rcHeroCard_.top + res.S(24) };
-    DrawTextW(hdc, Localization::TW("Live.BandwidthTitle").c_str(), -1, &wHdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    std::wstring bwTitle = Localization::TW("Live.BandwidthTitle");
+    DrawTextW(hdc, bwTitle.c_str(), -1, &wHdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, bwTitle, wHdr);
     SparklineChart::Draw(hdc, g, rcSparkPlot_, rateHistory_, res, hoveredSparkSlot_);
 
     // 2. 下半区连接表卡片
@@ -468,7 +527,9 @@ void LiveConnectionsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, active ? acc.base : pal.textSecondary);
         RECT tr = rcFilterBtns_[i];
-        DrawTextW(hdc, Localization::TW(kFilterLocKeys[i]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        std::wstring flbl = Localization::TW(kFilterLocKeys[i]);
+        DrawTextW(hdc, flbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, flbl, tr);
     }
 
     DrawModernInputBoxAA(g, rcSearchBox_, GetFocus() == editSearch_, false, res.dpi);

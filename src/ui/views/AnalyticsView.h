@@ -24,6 +24,7 @@ public:
     void SetVisible(bool visible);
     void Layout(const RECT& rc);
     void ApplyThemeAndLanguage();
+    void OnConfigUpdated();
     void InvalidateIcons();
     void SaveColumnWidths() const;
 
@@ -85,12 +86,6 @@ private:
         bool clickableBody = false;
     };
 
-    struct InspSubHit {
-        RECT rowRect{};
-        RECT filterBtnRect{};
-        int index = -1;
-    };
-
     struct LeftRowSelection {
         bool valid = false;
         int rowIdx = -1;
@@ -130,11 +125,8 @@ private:
         // 实体基础筛选条件与关联维度（同步驱动取证检视与去向策略分布）
         DrillFilter entityDrill;
         std::string relatedDim = "host";
-        std::string selectedOutboundFilter;
-        std::wstring relatedTitle;
 
         std::vector<AggregateRow> inboundRows;
-        std::vector<AggregateRow> outboundRows;
         std::vector<AggregateRow> relatedRows;
         std::vector<ConnectionEventRow> recentEvents;
     };
@@ -153,11 +145,12 @@ private:
     // 几何缓存
     RECT rcMasterCard_{};
     RECT rcRouteCard_{};
-    RECT rcTabOutbound_{};
-    RECT rcTabHost_{};
+    RECT rcRightTabDock_{};
+    RECT rcRightTabs_[4]{};
+    RECT rcTimelineViewport_{};
+    RECT rcTimelineScrollTrack_{};
+    RECT rcTimelineScrollThumb_{};
     RECT rcInspectorCard_{};
-    RECT rcInspScrollArea_{};
-    RECT rcInspClearOutbound_{};
     RECT rcDimDock_{};
     RECT rcDimBtns_[8]{};
     RECT rcTreeBtn_{};
@@ -219,14 +212,14 @@ private:
     std::vector<int> logRowTops_;
     std::vector<int> logRowHeights_;
 
-    // 取证检视滚动与命中热区（视口坐标系）
-    int inspScrollY_ = 0;
-    int inspContentH_ = 0;
-    int selectedInspRelated_ = -1;
+    // 右上子模块时间线滚动与命中状态
+    int timelineScrollY_ = 0;
+    int timelineContentH_ = 0;
+    bool hoveredTimelineScroll_ = false;
+    bool draggingTimelineThumb_ = false;
+    int dragTimelineThumbOffsetY_ = 0;
     int lastItemChangedRow_ = -1;
     ULONGLONG lastItemChangedTick_ = 0;
-    std::vector<InspSubHit> inspOutboundHits_;
-    std::vector<InspSubHit> inspRelatedHits_;
 
     // 悬浮态
     int hoveredDim_ = -1;
@@ -238,11 +231,6 @@ private:
     bool hoveredChipClose_ = false;
     int hoveredRouteTab_ = -1;
     int hoveredRowAction_ = -1;
-    int hoveredInspOutbound_ = -1;
-    bool hoveredInspOutboundBtn_ = false;
-    int hoveredInspRelated_ = -1;
-    bool hoveredInspRelatedBtn_ = false;
-    bool hoveredInspClearOb_ = false;
 
     // 数据缓存
     bool dataIsTree_ = true;
@@ -259,6 +247,8 @@ private:
     std::vector<std::string> rowKeys_;
     std::vector<AggregateRow> topOutbounds_;
     std::vector<AggregateRow> topHosts_;
+    std::vector<AggregateRow> globalInbounds_;
+    std::vector<ConnectionEventRow> globalRecentEvents_;
     std::vector<std::string> routeKeys_;
     LeftRowSelection leftSel_{};
     InspectorData inspector_{};
@@ -274,7 +264,7 @@ private:
     void SyncSearchBoxFromDrill();
     void CommitSearchToFilterChip(bool forceRefresh);
     void ClearSearchInputOnly();
-    void RequestLogsRefresh(bool preserveScroll = true, bool isLiveAutoPoll = false);
+    void RequestLogsRefresh(bool preserveScroll = true, bool isLiveAutoPoll = false, bool forceOverview = false);
     void RebuildLogRowLayout();
     void ClampLogsScroll();
     bool IsLogsAtNewestEdge() const;
@@ -301,8 +291,13 @@ private:
     void ResetSearchAutoExpandForQuery(const std::string& rawSearch);
     void ToggleTreeNodeExpanded(const std::string& processName);
 
+    int CurrentRightTab() const;
+    std::wstring RightTabLabel(int tabIdx) const;
+    int ComputeInspectorCardHeight(HDC hdc, int cardW, int availH) const;
     const std::vector<AggregateRow>& ActiveRouteRows() const;
+    const std::vector<ConnectionEventRow>& ActiveTimelineEvents() const;
     void UpdateColumnHeadersForCurrentDim();
+    void UpdateRouteColumnHeaders();
     void RebuildVisibleTreeItems();
     void SortCurrentData();
     void SyncListView();
@@ -312,11 +307,7 @@ private:
     void ClearLeftSelection();
     void SyncLeftSelectionFromList();
     void ApplyFilterForRow(int rowIdx);
-    void FilterByRelatedItem(int relIdx);
-    void FilterByOutboundItem(int obIdx);
     RowActionTarget BuildRowTarget(int rowIdx) const;
-    RowActionTarget BuildRelatedRowTarget(int relIdx) const;
-    RowActionTarget BuildOutboundRowTarget(int obIdx) const;
     bool IsRowActionEnabled(int actionIdx) const;
     bool IsChipInspected(const FilterChip& chip) const;
     void InspectLeftRow(int rowIdx);
@@ -332,10 +323,10 @@ private:
         const std::string& childDestIp = {},
         int childDestPort = 0);
     void FetchInspectorAndRouteAsync(bool needSummary);
-    void FetchInspectorRelatedAsync();
-    void ClampInspectorScroll();
+    void ClampTimelineScroll();
     void PaintActionBar(HDC hdc, Gdiplus::Graphics& g);
     void PaintRouteCard(HDC hdc, Gdiplus::Graphics& g);
+    void PaintTimelineViewport(HDC hdc, Gdiplus::Graphics& g);
     void PaintInspector(HDC hdc, Gdiplus::Graphics& g);
 
     LRESULT OnCustomDraw(NMLVCUSTOMDRAW* cd);

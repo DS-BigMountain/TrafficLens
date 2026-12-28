@@ -5,6 +5,7 @@
 #include "../../services/ProxyRuleGenerator.h"
 #include "../ThemeManager.h"
 #include "../VectorGraphics.h"
+#include "../widgets/HoverTooltip.h"
 #include <algorithm>
 #include <cmath>
 #include <commctrl.h>
@@ -227,6 +228,68 @@ std::wstring FormatEventTimeShortW(int64_t epochSec, bool hourlyOnly = false) {
     return buf;
 }
 
+std::vector<std::wstring> WrapTextToLinesW(HDC hdc, const std::wstring& text, int maxWidth, int maxLines, bool* outTruncated = nullptr) {
+    if (outTruncated) *outTruncated = false;
+    std::vector<std::wstring> out;
+    if (text.empty() || maxLines <= 0) return out;
+    if (!hdc || maxWidth <= 8) {
+        out.push_back(text);
+        return out;
+    }
+    const size_t n = text.size();
+    size_t pos = 0;
+    auto isBreakAfter = [](wchar_t ch) {
+        return ch == L' ' || ch == L'\t' || ch == L'\\' || ch == L'/' || ch == L'·' || ch == L'-' || ch == L':' || ch == L',' || ch == L';';
+    };
+    while (pos < n && static_cast<int>(out.size()) < maxLines) {
+        if (!out.empty()) {
+            while (pos < n && (text[pos] == L' ' || text[pos] == L'\t')) ++pos;
+            if (pos >= n) break;
+        }
+        size_t nlPos = text.find_first_of(L"\r\n", pos);
+        size_t segEnd = (nlPos == std::wstring::npos) ? n : nlPos;
+        size_t segRem = segEnd - pos;
+        if (segRem == 0) {
+            pos = segEnd + 1;
+            if (pos < n && text[segEnd] == L'\r' && text[pos] == L'\n') ++pos;
+            continue;
+        }
+        if (static_cast<int>(out.size()) == maxLines - 1) {
+            std::wstring rem = text.substr(pos);
+            for (auto& ch : rem) {
+                if (ch == L'\r' || ch == L'\n') ch = L' ';
+            }
+            if (outTruncated) {
+                SIZE sz{};
+                if (GetTextExtentPoint32W(hdc, rem.c_str(), static_cast<int>(rem.size()), &sz) && sz.cx > maxWidth) {
+                    *outTruncated = true;
+                }
+            }
+            out.push_back(std::move(rem));
+            return out;
+        }
+        int fit = 0;
+        SIZE sz{};
+        GetTextExtentExPointW(hdc, text.c_str() + pos, static_cast<int>(segRem), maxWidth, &fit, nullptr, &sz);
+        if (fit <= 0) fit = 1;
+        size_t lineEnd = pos + static_cast<size_t>(fit);
+        if (lineEnd < segEnd) {
+            size_t brk = lineEnd;
+            while (brk > pos && !isBreakAfter(text[brk - 1])) --brk;
+            if (brk > pos && (brk - pos) * 10 >= static_cast<size_t>(fit) * 4) {
+                lineEnd = brk;
+            }
+        }
+        out.push_back(text.substr(pos, lineEnd - pos));
+        pos = lineEnd;
+        if (pos == segEnd && nlPos != std::wstring::npos) {
+            ++pos;
+            if (pos < n && text[segEnd] == L'\r' && text[pos] == L'\n') ++pos;
+        }
+    }
+    return out;
+}
+
 void DrawEventCountBarCell(
     HDC hdc,
     const RECT& rc,
@@ -238,14 +301,30 @@ void DrawEventCountBarCell(
     UINT dpi) {
     const auto& pal = ThemeManager::Colors();
     int padX = MulDiv(8, static_cast<int>(dpi), 96);
-    int valW = MulDiv(78, static_cast<int>(dpi), 96);
+    int gap = MulDiv(8, static_cast<int>(dpi), 96);
     int barH = MulDiv(6, static_cast<int>(dpi), 96);
+    int minBarW = MulDiv(24, static_cast<int>(dpi), 96);
+    int cellW = std::max(0, static_cast<int>(rc.right - rc.left));
+    int innerW = std::max(0, cellW - padX * 2);
+
+    HGDIOBJ oldF = SelectObject(hdc, font);
+    SIZE txtSz{};
+    if (!valueText.empty()) {
+        GetTextExtentPoint32W(hdc, valueText.c_str(), static_cast<int>(valueText.size()), &txtSz);
+    }
+    int desiredValW = std::max<int>(MulDiv(64, static_cast<int>(dpi), 96), static_cast<int>(txtSz.cx) + MulDiv(4, static_cast<int>(dpi), 96));
+    int maxValWithBar = std::max(0, innerW - minBarW - gap);
+    int valW = (desiredValW <= maxValWithBar)
+        ? desiredValW
+        : std::min(desiredValW, std::max(maxValWithBar, innerW * 74 / 100));
+
     int trackLeft = rc.left + padX;
-    int trackRight = std::max<int>(trackLeft + MulDiv(24, static_cast<int>(dpi), 96), static_cast<int>(rc.right) - padX - valW - MulDiv(8, static_cast<int>(dpi), 96));
+    int trackRight = static_cast<int>(rc.right) - padX - valW - gap;
     int trackW = trackRight - trackLeft;
     int trackY = rc.top + (rc.bottom - rc.top - barH) / 2;
+    bool drawBar = (trackW >= MulDiv(16, static_cast<int>(dpi), 96));
 
-    {
+    if (drawBar) {
         Gdiplus::Graphics g(hdc);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         RECT trackRc = { trackLeft, trackY, trackRight, trackY + barH };
@@ -259,10 +338,9 @@ void DrawEventCountBarCell(
         }
     }
 
-    HGDIOBJ oldF = SelectObject(hdc, font);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, textColor);
-    RECT valRc = { trackRight + MulDiv(6, static_cast<int>(dpi), 96), rc.top, rc.right - padX, rc.bottom };
+    RECT valRc = { drawBar ? (trackRight + MulDiv(6, static_cast<int>(dpi), 96)) : (rc.left + padX), rc.top, rc.right - padX, rc.bottom };
     DrawTextW(hdc, valueText.c_str(), -1, &valRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     SelectObject(hdc, oldF);
 }
@@ -462,8 +540,64 @@ bool AnalyticsView::HasActiveFilterBar() const {
     return !host_.state->drill.IsEmpty() || host_.state->exactStartEpoch.has_value();
 }
 
+int AnalyticsView::CurrentRightTab() const {
+    return host_.state ? std::clamp(host_.state->analyticsRightTab, 0, 3) : 0;
+}
+
+std::wstring AnalyticsView::RightTabLabel(int tabIdx) const {
+    switch (tabIdx) {
+        case 0: return Localization::TW("Overview.TabOutbound");
+        case 1:
+            if (inspector_.valid && inspector_.relatedDim == "process") {
+                return Localization::TW("Audit.RightTab.Procs");
+            }
+            if (inspector_.valid && inspector_.relatedDim == "client") {
+                return Localization::TW("Audit.RightTab.Clients");
+            }
+            return Localization::TW("Overview.TabHosts");
+        case 2: return Localization::TW("Audit.RightTab.Inbounds");
+        case 3: return Localization::TW("Audit.RightTab.Timeline");
+        default: return Localization::TW("Overview.TabOutbound");
+    }
+}
+
 const std::vector<AggregateRow>& AnalyticsView::ActiveRouteRows() const {
-    return host_.state->overviewShowHosts ? topHosts_ : topOutbounds_;
+    switch (CurrentRightTab()) {
+        case 0: return topOutbounds_;
+        case 1: return inspector_.valid ? inspector_.relatedRows : topHosts_;
+        case 2: return inspector_.valid ? inspector_.inboundRows : globalInbounds_;
+        default: return topOutbounds_;
+    }
+}
+
+const std::vector<ConnectionEventRow>& AnalyticsView::ActiveTimelineEvents() const {
+    return inspector_.valid ? inspector_.recentEvents : globalRecentEvents_;
+}
+
+void AnalyticsView::UpdateRouteColumnHeaders() {
+    if (!lvRoute_) return;
+    std::wstring col0;
+    int tab = CurrentRightTab();
+    if (tab == 0) {
+        col0 = Localization::TW("Col.Outbound");
+    } else if (tab == 1) {
+        if (inspector_.valid && inspector_.relatedDim == "process") {
+            col0 = Localization::TW("Col.Process");
+        } else if (inspector_.valid && inspector_.relatedDim == "client") {
+            col0 = Localization::TW("Audit.Dim.Client");
+        } else {
+            col0 = Localization::TW("Col.Host");
+        }
+    } else if (tab == 2) {
+        col0 = Localization::TW("Inspector.Inbounds");
+    } else {
+        col0 = Localization::TW("Col.Outbound");
+    }
+    VirtualListView::UpdateColumnHeaders(lvRoute_, {
+        col0,
+        Localization::TW("Col.TrafficUsage"),
+        Localization::TW("Col.Share")
+    });
 }
 
 void AnalyticsView::CreateControls() {
@@ -496,26 +630,136 @@ void AnalyticsView::CreateControls() {
 
     lvRoute_ = VirtualListView::Create(host_.hwnd, host_.hInst, kIdRouteList, res, host_.rowHeightImgList);
     VirtualListView::SetColumns(lvRoute_, {
-        { Localization::TW(host_.state->overviewShowHosts ? "Col.Host" : "Col.Outbound"), res.S(140), LVCFMT_LEFT },
+        { Localization::TW("Col.Outbound"), res.S(140), LVCFMT_LEFT },
         { Localization::TW("Col.TrafficUsage"), res.S(144), LVCFMT_LEFT },
         { Localization::TW("Col.Share"), res.S(54), LVCFMT_RIGHT }
+    });
+    UpdateRouteColumnHeaders();
+
+    VirtualListView::SetCellTooltipProvider(lv_, [this](int row, int col) -> std::wstring {
+        if (dataIsTree_) {
+            if (row < 0 || row >= static_cast<int>(visibleTreeItems_.size())) return {};
+            const auto& it = visibleTreeItems_[row];
+            switch (col) {
+                case 0: {
+                    if (it.isParent) {
+                        if (LanDeviceService::IsRemoteProcessTag(it.process)) {
+                            return Utf8ToWide(LanDeviceService::FormatClientDisplay(
+                                LanDeviceService::ExtractIpFromRemoteProcessTag(it.process), true));
+                        }
+                        std::wstring label = Utf8ToWide(it.process);
+                        std::wstring exePath = ProcessPathService::LookupCachedPathOnly(it.process);
+                        if (!exePath.empty() && _wcsicmp(exePath.c_str(), label.c_str()) != 0) {
+                            return label + L"\n" + exePath;
+                        }
+                        return label;
+                    }
+                    std::string h = it.host.empty() ? it.destIp : it.host;
+                    if (it.destPort > 0) h += ":" + std::to_string(it.destPort);
+                    if (!it.destIp.empty() && !it.host.empty() && !EqualsIgnoreCase(it.destIp, it.host)) {
+                        h += " (" + it.destIp + ")";
+                    }
+                    return Utf8ToWide(h);
+                }
+                case 1: {
+                    if (!it.outboundTooltip.empty()) return Utf8ToWide(it.outboundTooltip);
+                    const auto& pal = ThemeManager::Colors();
+                    return BuildRouteBadge(it.proxyBytes, it.directBytes, it.systemBytes, it.rejectBytes,
+                        it.primaryOutbound, it.outbound, pal, it.connCount, it.failCount).text;
+                }
+                case 2: return FormatUsageOrEventLabelW(it.TotalBytes(), it.connCount, it.failCount);
+                case 3: return FormatSharePercentW(it.sharePercent);
+                case 4: return FormatBytesW(it.downloadBytes);
+                case 5: return FormatBytesW(it.uploadBytes);
+                default: return {};
+            }
+        }
+        if (row < 0 || row >= static_cast<int>(flatRows_.size())) return {};
+        const auto& r = flatRows_[row];
+        int dim = std::clamp(dataDim_, 0, kDimBtnCount - 1);
+        switch (col) {
+            case 0: {
+                if (dim == 0) {
+                    if (LanDeviceService::IsRemoteProcessTag(r.name)) {
+                        return Utf8ToWide(LanDeviceService::FormatClientDisplay(
+                            LanDeviceService::ExtractIpFromRemoteProcessTag(r.name), true));
+                    }
+                    std::wstring label = Utf8ToWide(r.name);
+                    std::wstring exePath = ProcessPathService::LookupCachedPathOnly(r.name);
+                    if (!exePath.empty() && _wcsicmp(exePath.c_str(), label.c_str()) != 0) {
+                        return label + L"\n" + exePath;
+                    }
+                    return label;
+                }
+                if (dim == 6) {
+                    return Utf8ToWide(LanDeviceService::FormatClientDisplay(r.name, true));
+                }
+                return Utf8ToWide(r.name);
+            }
+            case 1: {
+                if (!r.outboundTooltip.empty()) return Utf8ToWide(r.outboundTooltip);
+                const auto& pal = ThemeManager::Colors();
+                return BuildRouteBadge(r.proxyBytes, r.directBytes, r.systemBytes, r.rejectBytes,
+                    r.primaryOutbound, r.outboundSummary, pal, r.connCount, r.failCount).text;
+            }
+            case 2: return FormatUsageOrEventLabelW(r.TotalBytes(), r.connCount, r.failCount);
+            case 3: return FormatSharePercentW(r.sharePercent);
+            case 4: return FormatBytesW(r.downloadBytes);
+            case 5: return FormatBytesW(r.uploadBytes);
+            default: return {};
+        }
+    });
+
+    VirtualListView::SetCellTooltipProvider(lvRoute_, [this](int row, int col) -> std::wstring {
+        const auto& rows = ActiveRouteRows();
+        if (row < 0 || row >= static_cast<int>(rows.size())) return {};
+        const auto& r = rows[row];
+        int rightTab = CurrentRightTab();
+        switch (col) {
+            case 0: {
+                bool isProcTab = (rightTab == 1 && inspector_.valid && inspector_.relatedDim == "process");
+                bool isClientTab = (rightTab == 1 && inspector_.valid && inspector_.relatedDim == "client");
+                if (isClientTab) {
+                    return Utf8ToWide(LanDeviceService::FormatClientDisplay(r.name, true));
+                }
+                if (isProcTab) {
+                    if (LanDeviceService::IsRemoteProcessTag(r.name)) {
+                        return Utf8ToWide(LanDeviceService::FormatClientDisplay(
+                            LanDeviceService::ExtractIpFromRemoteProcessTag(r.name), true));
+                    }
+                    std::wstring label = Utf8ToWide(r.name);
+                    std::wstring exePath = ProcessPathService::LookupCachedPathOnly(r.name);
+                    if (!exePath.empty() && _wcsicmp(exePath.c_str(), label.c_str()) != 0) {
+                        return label + L"\n" + exePath;
+                    }
+                    return label;
+                }
+                return Utf8ToWide(r.name);
+            }
+            case 1: return FormatUsageOrEventLabelW(r.TotalBytes(), r.connCount, r.failCount);
+            case 2: return FormatSharePercentW(r.sharePercent);
+            default: return {};
+        }
     });
 }
 
 void AnalyticsView::SetVisible(bool visible) {
     visible_ = visible;
     if (!visible) {
-        if (draggingLogThumb_ || draggingLogText_) {
+        if (draggingLogThumb_ || draggingLogText_ || draggingTimelineThumb_) {
             draggingLogThumb_ = false;
             draggingLogText_ = false;
+            draggingTimelineThumb_ = false;
             if (GetCapture() == host_.hwnd) {
                 ReleaseCapture();
             }
         }
+        hoveredTimelineScroll_ = false;
     }
     bool logs = IsLogsMode();
+    bool showRouteLv = visible && !logs && (CurrentRightTab() != 3);
     if (lv_) ShowWindow(lv_, (visible && !logs) ? SW_SHOW : SW_HIDE);
-    if (lvRoute_) ShowWindow(lvRoute_, (visible && !logs) ? SW_SHOW : SW_HIDE);
+    if (lvRoute_) ShowWindow(lvRoute_, showRouteLv ? SW_SHOW : SW_HIDE);
     if (editSearch_) ShowWindow(editSearch_, visible ? SW_SHOW : SW_HIDE);
     if (visible) {
         UpdateSearchCueBanner();
@@ -532,11 +776,7 @@ void AnalyticsView::ApplyThemeAndLanguage() {
     }
     if (lvRoute_) {
         VirtualListView::ApplyTheme(lvRoute_, res, host_.rowHeightImgList);
-        VirtualListView::UpdateColumnHeaders(lvRoute_, {
-            Localization::TW(host_.state->overviewShowHosts ? "Col.Host" : "Col.Outbound"),
-            Localization::TW("Col.TrafficUsage"),
-            Localization::TW("Col.Share")
-        });
+        UpdateRouteColumnHeaders();
     }
     if (editSearch_) {
         SendMessageW(editSearch_, WM_SETFONT, reinterpret_cast<WPARAM>(res.fontRegular), TRUE);
@@ -547,9 +787,17 @@ void AnalyticsView::ApplyThemeAndLanguage() {
     if (visible_) Layout(bounds_);
 }
 
+void AnalyticsView::OnConfigUpdated() {
+    if (visible_) {
+        Layout(bounds_);
+        InvalidateRect(host_.hwnd, &bounds_, FALSE);
+    }
+}
+
 void AnalyticsView::InvalidateIcons() {
     if (visible_) {
         if (lv_) InvalidateRect(lv_, nullptr, FALSE);
+        if (lvRoute_ && IsWindowVisible(lvRoute_)) InvalidateRect(lvRoute_, nullptr, FALSE);
         InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
         InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
     }
@@ -581,6 +829,8 @@ void AnalyticsView::Layout(const RECT& rc) {
     RECT prevLimit = rcLimitBtn_;
     RECT prevSearch = rcSearchBox_;
     RECT prevBread = rcBreadcrumbBar_;
+    RECT prevRouteCard = rcRouteCard_;
+    RECT prevInspCard = rcInspectorCard_;
     size_t prevChipCount = chips_.size();
     std::wstring prevChipSig;
     for (const auto& c : chips_) {
@@ -620,8 +870,17 @@ void AnalyticsView::Layout(const RECT& rc) {
                 RedrawWindow(lv_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
             }
         }
-        if (routeMoved) {
-            RedrawWindow(host_.hwnd, &rcRouteCard_, nullptr, RDW_INVALIDATE | RDW_NOCHILDREN | RDW_UPDATENOW);
+        bool rightCardsChanged = !RectEquals(prevRouteCard, rcRouteCard_) || !RectEquals(prevInspCard, rcInspectorCard_);
+        if (routeMoved || rightCardsChanged) {
+            if (!IsLogsMode() && rcInspectorCard_.right > rcInspectorCard_.left) {
+                RECT rightCol = {
+                    std::min(rcRouteCard_.left, rcInspectorCard_.left),
+                    bounds_.top,
+                    bounds_.right,
+                    bounds_.bottom
+                };
+                RedrawWindow(host_.hwnd, &rightCol, nullptr, RDW_INVALIDATE | RDW_NOCHILDREN | RDW_UPDATENOW);
+            }
             if (lvRoute_ && IsWindowVisible(lvRoute_)) {
                 RedrawWindow(lvRoute_, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
             }
@@ -656,6 +915,87 @@ void AnalyticsView::RelayoutAndRepaintMaster(bool forceEditRedraw, bool forceHea
     }
 }
 
+int AnalyticsView::ComputeInspectorCardHeight(HDC hdc, int cardW, int availH) const {
+    auto& res = *host_.res;
+    int maxInspH = std::min<int>(res.S(310), std::max<int>(res.S(144), availH - res.S(150)));
+    if (maxInspH > availH - res.S(110)) {
+        maxInspH = std::max<int>(res.S(100), availH * 44 / 100);
+    }
+    if (!inspector_.valid) {
+        return std::min<int>(res.S(196), std::max<int>(res.S(144), std::min<int>(maxInspH, availH * 40 / 100)));
+    }
+
+    int padX = res.S(14);
+    int textW = std::max<int>(res.S(80), cardW - padX * 2);
+
+    HGDIOBJ savedFont = nullptr;
+    int dimReserve = 0;
+    if (!inspector_.dimLabel.empty()) {
+        if (hdc) {
+            savedFont = SelectObject(hdc, res.fontBadge);
+            SIZE dsz{};
+            GetTextExtentPoint32W(hdc, inspector_.dimLabel.c_str(), static_cast<int>(inspector_.dimLabel.size()), &dsz);
+            dimReserve = std::min<int>(res.S(96), static_cast<int>(dsz.cx) + res.S(10));
+        } else {
+            dimReserve = res.S(64);
+        }
+    }
+
+    int iconReserve = inspector_.iconProcess.empty() ? 0 : (res.S(18) + res.S(7));
+    int titleMaxW = std::max<int>(res.S(60), textW - iconReserve - dimReserve);
+    if (hdc) {
+        HGDIOBJ prev = SelectObject(hdc, res.fontSection);
+        if (!savedFont) savedFont = prev;
+    }
+    auto titleLines = WrapTextToLinesW(hdc, inspector_.title, titleMaxW, 2);
+    int titleLineCount = std::max<int>(1, static_cast<int>(titleLines.size()));
+
+    const std::wstring& subLine = !inspector_.deviceProfileLine.empty() ? inspector_.deviceProfileLine : inspector_.subtitle;
+    if (hdc) {
+        HGDIOBJ prev = SelectObject(hdc, res.fontSmall);
+        if (!savedFont) savedFont = prev;
+    }
+    auto subLines = WrapTextToLinesW(hdc, subLine, textW, 3);
+    int subLineCount = static_cast<int>(subLines.size());
+
+    std::wstring splitLine;
+    auto appendCat = [&](const char* locKey, int64_t bytes) {
+        if (bytes <= 0) return;
+        if (!splitLine.empty()) splitLine += L" · ";
+        splitLine += Localization::TW(locKey) + L" " + FormatBytesW(bytes);
+    };
+    appendCat("Toolbar.Scope.Proxy",  inspector_.proxyBytes);
+    appendCat("Toolbar.Scope.Direct", inspector_.directBytes);
+    appendCat("Toolbar.Scope.System", inspector_.systemBytes);
+    appendCat("Toolbar.Scope.Reject", inspector_.rejectBytes);
+    auto splitLines = WrapTextToLinesW(hdc, splitLine, textW, 2);
+    int splitLineCount = static_cast<int>(splitLines.size());
+
+    if (hdc && savedFont) SelectObject(hdc, savedFont);
+
+    int h = res.S(12); // top pad
+    h += titleLineCount * res.S(22) + res.S(4);
+    if (subLineCount > 0) {
+        h += subLineCount * res.S(18) + res.S(6);
+    } else {
+        h += res.S(3);
+    }
+    h += res.S(8);  // separator + gap
+    h += res.S(30) + res.S(5); // total + share
+    h += res.S(7) + res.S(6);  // stacked bar
+    h += res.S(19) + res.S(4); // down / up
+    if (splitLineCount > 0) {
+        h += splitLineCount * res.S(18) + res.S(3);
+    }
+    if (inspector_.connCount > 0 || inspector_.failCount > 0) {
+        h += res.S(18);
+    }
+    h += res.S(12); // bottom pad
+
+    int minInspH = std::min<int>(res.S(156), maxInspH);
+    return std::clamp<int>(h, minInspH, maxInspH);
+}
+
 void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& outEditMoved, bool& outLvMoved, bool& outRouteMoved) {
     outEditMoved = false;
     outLvMoved = false;
@@ -666,24 +1006,6 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
     int H = rc.bottom - rc.top;
     if (W <= 0 || H <= 0) return;
 
-    bool logsMode = IsLogsMode();
-    int gap = res.S(12);
-    if (logsMode) {
-        rcMasterCard_ = rc;
-        rcRouteCard_ = {};
-        rcInspectorCard_ = {};
-        rcTabOutbound_ = {};
-        rcTabHost_ = {};
-    } else {
-        int inspW = std::clamp<int>(W * 33 / 100, res.S(348), res.S(480));
-        rcMasterCard_ = { rc.left, rc.top, rc.right - inspW - gap, rc.bottom };
-
-        // 右侧双卡布局：上卡紧凑「全局去向概览」(~26%) | 下卡宽裕「可滚动取证检视」(~74%)
-        int routeH = std::clamp<int>((H - gap) * 26 / 100, res.S(172), res.S(236));
-        rcRouteCard_     = { rcMasterCard_.right + gap, rc.top, rc.right, rc.top + routeH };
-        rcInspectorCard_ = { rcMasterCard_.right + gap, rcRouteCard_.bottom + gap, rc.right, rc.bottom };
-    }
-
     HDC hdc = GetDC(host_.hwnd);
     HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontSmallBold ? res.fontSmallBold : res.fontSmall) : nullptr;
     auto measurePillW = [&](const std::wstring& txt, int minW, int extraPad) {
@@ -692,25 +1014,106 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
         return std::max<int>(minW, static_cast<int>(sz.cx) + extraPad);
     };
 
+    bool logsMode = IsLogsMode();
+    int gap = res.S(12);
+    if (logsMode) {
+        rcMasterCard_ = rc;
+        rcRouteCard_ = {};
+        rcInspectorCard_ = {};
+        rcRightTabDock_ = {};
+        for (auto& r : rcRightTabs_) r = {};
+        rcTimelineViewport_ = {};
+        rcTimelineScrollTrack_ = {};
+        rcTimelineScrollThumb_ = {};
+        hoveredTimelineScroll_ = false;
+        if (draggingTimelineThumb_) {
+            draggingTimelineThumb_ = false;
+            if (GetCapture() == host_.hwnd) ReleaseCapture();
+        }
+    } else {
+        int inspW = std::clamp<int>(W * 33 / 100, res.S(348), res.S(480));
+        rcMasterCard_ = { rc.left, rc.top, rc.right - inspW - gap, rc.bottom };
+
+        // 右侧双卡布局：下卡固定紧凑「基础信息」（按包裹行数自动适配，不可滚动），上卡占据其余空间承载4个子模块切换
+        int inspH = ComputeInspectorCardHeight(hdc, inspW, H - gap);
+        if (hdc) SelectObject(hdc, res.fontSmallBold ? res.fontSmallBold : res.fontSmall);
+        rcInspectorCard_ = { rcMasterCard_.right + gap, rc.bottom - inspH, rc.right, rc.bottom };
+        rcRouteCard_     = { rcMasterCard_.right + gap, rc.top, rc.right, rcInspectorCard_.top - gap };
+    }
+
     std::vector<ChildRectMove> childMoves;
     childMoves.reserve(3);
 
     int rlvW = 0;
+    int rightTab = CurrentRightTab();
     if (!logsMode) {
-        int routeHdrH = res.S(48);
-        int tabH = res.S(30);
-        int tabTop = rcRouteCard_.top + (routeHdrH - tabH) / 2;
-        int tabRight = rcRouteCard_.right - res.S(12);
-        int tabHostW = measurePillW(Localization::TW("Overview.TabHosts"), res.S(86), res.S(24));
-        int tabOutW  = measurePillW(Localization::TW("Overview.TabOutbound"), res.S(86), res.S(24));
-        rcTabHost_     = { tabRight - tabHostW, tabTop, tabRight, tabTop + tabH };
-        rcTabOutbound_ = { rcTabHost_.left - tabOutW - res.S(3), tabTop, rcTabHost_.left - res.S(3), tabTop + tabH };
+        int rPad = res.S(12);
+        rcRightTabDock_ = {
+            rcRouteCard_.left + rPad,
+            rcRouteCard_.top + res.S(40),
+            rcRouteCard_.right - rPad,
+            rcRouteCard_.top + res.S(74)
+        };
+        int rDockPad = res.S(3);
+        int rTabGap = res.S(3);
+        int innerL = rcRightTabDock_.left + rDockPad;
+        int innerR = rcRightTabDock_.right - rDockPad;
+        int innerW = std::max<int>(40, innerR - innerL - rTabGap * 3);
+        std::wstring tabLabels[4] = {
+            RightTabLabel(0), RightTabLabel(1), RightTabLabel(2), RightTabLabel(3)
+        };
+        int natW[4]{};
+        int natSum = 0;
+        for (int i = 0; i < 4; ++i) {
+            natW[i] = measurePillW(tabLabels[i], res.S(46), res.S(12));
+            natSum += natW[i];
+        }
+        int tabW[4]{};
+        if (natSum <= innerW) {
+            int extra = innerW - natSum;
+            for (int i = 0; i < 4; ++i) {
+                int add = extra / (4 - i);
+                tabW[i] = natW[i] + add;
+                extra -= add;
+            }
+        } else {
+            int usedW = 0;
+            for (int i = 0; i < 4; ++i) {
+                tabW[i] = std::max<int>(res.S(24), static_cast<int>(std::llround(static_cast<double>(natW[i]) * innerW / std::max(1, natSum))));
+                usedW += tabW[i];
+            }
+            tabW[3] = std::max<int>(res.S(20), tabW[3] + (innerW - usedW));
+        }
+        int tx = innerL;
+        for (int i = 0; i < 4; ++i) {
+            int ex = (i == 3) ? innerR : std::min<int>(innerR, tx + tabW[i]);
+            rcRightTabs_[i] = { tx, rcRightTabDock_.top + rDockPad, ex, rcRightTabDock_.bottom - rDockPad };
+            tx = ex + rTabGap;
+        }
 
+        int routeContentTop = rcRouteCard_.top + res.S(82);
         rlvW = std::max<int>(10, static_cast<int>(rcRouteCard_.right - rcRouteCard_.left - res.S(2)));
-        int rlvH = std::max<int>(10, static_cast<int>(rcRouteCard_.bottom - rcRouteCard_.top - routeHdrH - res.S(2)));
-        if (lvRoute_ && NeedsChildMove(lvRoute_, rcRouteCard_.left + res.S(1), rcRouteCard_.top + routeHdrH, rlvW, rlvH)) {
-            childMoves.push_back({ lvRoute_, rcRouteCard_.left + res.S(1), rcRouteCard_.top + routeHdrH, rlvW, rlvH });
-            outRouteMoved = true;
+        int rlvH = std::max<int>(10, static_cast<int>(rcRouteCard_.bottom - routeContentTop - res.S(2)));
+        if (rightTab == 3) {
+            rcTimelineViewport_ = {
+                rcRouteCard_.left + res.S(2),
+                routeContentTop,
+                rcRouteCard_.right - res.S(2),
+                std::max<LONG>(routeContentTop, rcRouteCard_.bottom - res.S(6))
+            };
+        } else {
+            rcTimelineViewport_ = {};
+            rcTimelineScrollTrack_ = {};
+            rcTimelineScrollThumb_ = {};
+            hoveredTimelineScroll_ = false;
+            if (draggingTimelineThumb_) {
+                draggingTimelineThumb_ = false;
+                if (GetCapture() == host_.hwnd) ReleaseCapture();
+            }
+            if (lvRoute_ && NeedsChildMove(lvRoute_, rcRouteCard_.left + res.S(1), routeContentTop, rlvW, rlvH)) {
+                childMoves.push_back({ lvRoute_, rcRouteCard_.left + res.S(1), routeContentTop, rlvW, rlvH });
+                outRouteMoved = true;
+            }
         }
     }
 
@@ -999,7 +1402,11 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
     } else {
         if (visible_) {
             if (lv_ && !IsWindowVisible(lv_)) ShowWindow(lv_, SW_SHOW);
-            if (lvRoute_ && !IsWindowVisible(lvRoute_)) ShowWindow(lvRoute_, SW_SHOW);
+            if (lvRoute_) {
+                bool wantRouteLv = (rightTab != 3);
+                if (wantRouteLv && !IsWindowVisible(lvRoute_)) ShowWindow(lvRoute_, SW_SHOW);
+                else if (!wantRouteLv && IsWindowVisible(lvRoute_)) ShowWindow(lvRoute_, SW_HIDE);
+            }
         }
         if (lv_ && NeedsChildMove(lv_, rcMasterCard_.left + res.S(1), listTop, lvW, lvH)) {
             childMoves.push_back({ lv_, rcMasterCard_.left + res.S(1), listTop, lvW, lvH });
@@ -1007,7 +1414,7 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
         }
         ApplyChildRectMoves(childMoves, deferChildRedraw);
 
-        if (lvRoute_ && rlvW > 0) {
+        if (lvRoute_ && rightTab != 3 && rlvW > 0) {
             VirtualListView::FitColumnsToWidth(lvRoute_, {
                 { 0.40, res.S(106), 0 },
                 { 0.44, res.S(150), 0 },
@@ -1024,7 +1431,9 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
                 { 0.13, res.S(86),  res.S(124) }  // Upload
             }, lvW, res.dpi);
         }
-        ClampInspectorScroll();
+        if (rightTab == 3) {
+            ClampTimelineScroll();
+        }
     }
 }
 
@@ -1237,7 +1646,7 @@ void AnalyticsView::RequestDbRefresh(bool isPeriodicPoll) {
                 }
                 return;
             }
-            RequestLogsRefresh(true, true);
+            RequestLogsRefresh(true, true, true);
             return;
         }
         RequestLogsRefresh(false, false);
@@ -1259,10 +1668,10 @@ void AnalyticsView::RefreshLive() {
         }
         return;
     }
-    RequestLogsRefresh(true, true);
+    RequestLogsRefresh(true, true, false);
 }
 
-void AnalyticsView::RequestLogsRefresh(bool preserveScroll, bool isLiveAutoPoll) {
+void AnalyticsView::RequestLogsRefresh(bool preserveScroll, bool isLiveAutoPoll, bool forceOverview) {
     if (!isLiveAutoPoll) {
         logsLockedByClick_ = false;
         logsHasPendingUpdates_ = false;
@@ -1277,6 +1686,7 @@ void AnalyticsView::RequestLogsRefresh(bool preserveScroll, bool isLiveAutoPoll)
     uint64_t minSeq = host_.state->analyticsLogsMinSeq;
     int64_t minEpoch = host_.state->analyticsLogsMinEpoch;
     bool newestFirst = host_.state->analyticsLogsNewestFirst;
+    bool fetchOverview = !isLiveAutoPoll || forceOverview;
 
     uint64_t reqGen = ++refreshGen_;
     auto latestGen = latestRefreshGen_;
@@ -1285,6 +1695,8 @@ void AnalyticsView::RequestLogsRefresh(bool preserveScroll, bool isLiveAutoPoll)
 
     struct LogsPayload {
         bool valid = false;
+        bool hasOverviewStats = false;
+        OverviewStats overviewStats{};
         uint64_t latestSeq = 0;
         std::vector<ProxyLogEntry> entries;
     };
@@ -1292,12 +1704,18 @@ void AnalyticsView::RequestLogsRefresh(bool preserveScroll, bool isLiveAutoPoll)
     host_.RunGuarded(
         TaskLane::Query,
         true,
-        [reqGen, latestGen, startEp, endEp, scope, level, search, drill, minSeq, minEpoch, newestFirst, token](TelemetryCoordinator& coord) -> LogsPayload {
+        [reqGen, latestGen, startEp, endEp, scope, level, search, drill, minSeq, minEpoch, newestFirst, fetchOverview, token](TelemetryCoordinator& coord) -> LogsPayload {
             LogsPayload out;
             auto isStale = [&]() {
                 return !token || !token->IsAlive() || (latestGen && latestGen->load(std::memory_order_relaxed) != reqGen);
             };
             if (isStale()) return out;
+
+            if (fetchOverview) {
+                out.overviewStats = coord.QueryOverviewMerged(startEp, endEp);
+                out.hasOverviewStats = true;
+                if (isStale()) return out;
+            }
 
             out.latestSeq = coord.GetLatestLogSeq();
             out.entries = coord.QueryUnifiedLogsMerged(
@@ -1308,6 +1726,10 @@ void AnalyticsView::RequestLogsRefresh(bool preserveScroll, bool isLiveAutoPoll)
         },
         [this, reqGen, preserveScroll, isLiveAutoPoll, newestFirst](LogsPayload payload) mutable {
             if (!payload.valid || reqGen != refreshGen_ || !IsLogsMode()) return;
+
+            if (payload.hasOverviewStats && host_.onOverviewStatsUpdated) {
+                host_.onOverviewStatsUpdated(payload.overviewStats);
+            }
 
             if (isLiveAutoPoll && IsLogsAutoUpdateHeld()) {
                 if (!logsHasPendingUpdates_) {
@@ -1748,7 +2170,6 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
     std::string inspKey = inspector_.key;
     std::string inspDim = inspector_.dimKey;
     std::string inspRelDim = inspector_.relatedDim;
-    std::string inspSelOb = inspector_.selectedOutboundFilter;
     bool inspFromChip = inspector_.fromChip;
     DrillFilter inspDrill = inspector_.entityDrill;
     if (hasInsp && !inspFromChip) {
@@ -1777,20 +2198,22 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
         inspDrill = rebuilt;
         inspector_.entityDrill = rebuilt;
     }
-    bool inspSkipOb = (inspDim == "outbound");
     std::string inspChildHost = inspector_.childHost;
     auto token = host_.lifecycleToken;
 
     struct DbRefreshPayload {
         bool valid = false;
+        bool hasOverviewStats = false;
+        OverviewStats overviewStats{};
         std::vector<ProcessTreeNode> nodes;
         std::vector<AggregateRow> rows;
         std::vector<AggregateRow> outbounds;
         std::vector<AggregateRow> hosts;
+        std::vector<AggregateRow> globalInbounds;
+        std::vector<ConnectionEventRow> globalEvents;
         std::optional<AggregateRow> inspSummary;
         double inspShare = 0.0;
         std::vector<AggregateRow> inspIn;
-        std::vector<AggregateRow> inspOb;
         std::vector<AggregateRow> inspRel;
         std::vector<ConnectionEventRow> inspEvents;
     };
@@ -1799,7 +2222,7 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
         TaskLane::Query,
         true,
         [reqGen, latestGen, includeSidePanels, startEp, endEp, scope, search, drill, treeMode, dimKey, limit,
-         hasInsp, inspDim, inspRelDim, inspSelOb, inspFromChip, inspDrill, inspSkipOb, inspChildHost, token](TelemetryCoordinator& coord) -> DbRefreshPayload {
+         hasInsp, inspDim, inspRelDim, inspFromChip, inspDrill, inspChildHost, token](TelemetryCoordinator& coord) -> DbRefreshPayload {
             DbRefreshPayload out;
             auto isStale = [&]() {
                 return !token || !token->IsAlive() || (latestGen && latestGen->load(std::memory_order_relaxed) != reqGen);
@@ -1807,11 +2230,19 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
             if (isStale()) return out;
 
             if (includeSidePanels) {
+                out.overviewStats = coord.QueryOverviewMerged(startEp, endEp);
+                out.hasOverviewStats = true;
+                if (isStale()) return out;
+
                 DrillFilter routeDrill = hasInsp ? inspDrill : drill;
                 std::string routeSearch = hasInsp ? std::string{} : search;
                 out.outbounds = coord.QueryTopByDimensionMerged("outbound", startEp, endEp, scope, routeSearch, routeDrill, 50);
                 if (isStale()) return out;
                 out.hosts = coord.QueryTopByDimensionMerged("host", startEp, endEp, scope, routeSearch, routeDrill, 50);
+                if (isStale()) return out;
+                out.globalInbounds = coord.QueryInboundBreakdownMerged(startEp, endEp, scope, drill, 20);
+                if (isStale()) return out;
+                out.globalEvents = coord.QueryConnectionEventsMerged(startEp, endEp, scope, {}, drill, 30);
                 if (isStale()) return out;
 
                 if (hasInsp) {
@@ -1834,7 +2265,7 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                         }
                         int64_t denom = 0;
                         if (inspFromChip || drill.IsEmpty()) {
-                            OverviewStats ov = coord.QueryOverviewMerged(startEp, endEp);
+                            const OverviewStats& ov = out.overviewStats;
                             if (EqualsIgnoreCase(scope, "PROXY")) denom = ov.ProxyTotalBytes();
                             else if (EqualsIgnoreCase(scope, "DIRECT")) denom = ov.DirectTotalBytes();
                             else if (EqualsIgnoreCase(scope, "SYSTEM")) denom = ov.SystemTotalBytes();
@@ -1848,16 +2279,11 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                         out.inspSummary = agg;
                     }
                     if (isStale()) return out;
-                    if (!inspSkipOb) {
-                        out.inspOb = out.outbounds;
-                    }
-                    out.inspIn = coord.QueryInboundBreakdownMerged(startEp, endEp, scope, inspDrill, 12);
+                    out.inspIn = coord.QueryInboundBreakdownMerged(startEp, endEp, scope, inspDrill, 20);
                     if (isStale()) return out;
-                    DrillFilter relDrill = inspDrill;
-                    if (!inspSelOb.empty()) relDrill.outbound = inspSelOb;
-                    out.inspRel = coord.QueryTopByDimensionMerged(inspRelDim, startEp, endEp, scope, {}, relDrill, 20);
+                    out.inspRel = coord.QueryTopByDimensionMerged(inspRelDim, startEp, endEp, scope, {}, inspDrill, 50);
                     if (isStale()) return out;
-                    out.inspEvents = coord.QueryConnectionEventsMerged(startEp, endEp, scope, {}, relDrill, 30);
+                    out.inspEvents = coord.QueryConnectionEventsMerged(startEp, endEp, scope, {}, inspDrill, 30);
                     if (isStale()) return out;
                 }
             }
@@ -1937,10 +2363,13 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
 
             if (includeSidePanels) {
                 pendingSidePanelRefresh_ = false;
+                if (p.hasOverviewStats && host_.onOverviewStatsUpdated) {
+                    host_.onOverviewStatsUpdated(p.overviewStats);
+                }
                 topOutbounds_ = std::move(p.outbounds);
                 topHosts_ = std::move(p.hosts);
-                SyncRouteList();
-                if (lvRoute_) InvalidateRect(lvRoute_, nullptr, FALSE);
+                globalInbounds_ = std::move(p.globalInbounds);
+                globalRecentEvents_ = std::move(p.globalEvents);
                 if (hasInsp && inspector_.valid && inspector_.key == inspKey) {
                     pendingInspectorFetch_ = false;
                     if (p.inspSummary.has_value()) {
@@ -1961,12 +2390,12 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                         inspector_.sharePercent = 0.0;
                     }
                     inspector_.inboundRows = std::move(p.inspIn);
-                    inspector_.outboundRows = std::move(p.inspOb);
                     inspector_.relatedRows = std::move(p.inspRel);
                     inspector_.recentEvents = std::move(p.inspEvents);
-                    if (selectedInspRelated_ >= static_cast<int>(inspector_.relatedRows.size())) selectedInspRelated_ = -1;
-                    ClampInspectorScroll();
                 }
+                SyncRouteList();
+                if (lvRoute_ && IsWindowVisible(lvRoute_)) InvalidateRect(lvRoute_, nullptr, FALSE);
+                ClampTimelineScroll();
             }
             if (visible_) {
                 bool filterBarMismatch = HasActiveFilterBar() != (rcBreadcrumbBar_.bottom > rcBreadcrumbBar_.top);
@@ -1974,8 +2403,14 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                     RelayoutAndRepaintMaster(false, false);
                 }
                 if (includeSidePanels) {
-                    InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
-                    InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
+                    if (!IsLogsMode()) Layout(bounds_);
+                    if (!IsLogsMode() && rcInspectorCard_.right > rcInspectorCard_.left) {
+                        RECT rightCol = { std::min(rcRouteCard_.left, rcInspectorCard_.left), bounds_.top, bounds_.right, bounds_.bottom };
+                        InvalidateRect(host_.hwnd, &rightCol, FALSE);
+                    } else {
+                        InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+                        InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
+                    }
                 }
             }
         });
@@ -2145,7 +2580,6 @@ void AnalyticsView::InspectEntity(
         data.dimLabel = Localization::TW(childHost.empty() ? "Audit.Dim.Ip" : "Audit.Dim.Host");
         data.subtitle = Utf8ToWide(childProc);
         data.relatedDim = "client";
-        data.relatedTitle = Localization::TW("Inspector.RelatedClients");
     } else if (dimKey == "process") {
         data.iconProcess = entityName;
         data.title = Utf8ToWide(LanDeviceService::IsRemoteProcessTag(entityName)
@@ -2161,51 +2595,43 @@ void AnalyticsView::InspectEntity(
             data.subtitle = exePath.empty() ? Localization::TW("Audit.Dim.Process") : exePath;
         }
         data.relatedDim = "host";
-        data.relatedTitle = Localization::TW("Inspector.RelatedHosts");
     } else if (dimKey == "host") {
         data.title = Utf8ToWide(entityName);
         data.dimLabel = Localization::TW("Audit.Dim.Host");
         std::string root = ProxyRuleGenerator::ExtractRootDomain(entityName);
         data.subtitle = (!root.empty() && root != entityName) ? (Localization::TW("RuleDlg.ChipRoot") + L": " + Utf8ToWide(root)) : Localization::TW("Audit.Dim.Host");
         data.relatedDim = "process";
-        data.relatedTitle = Localization::TW("Inspector.RelatedProcs");
     } else if (dimKey == "dest_ip") {
         data.title = Utf8ToWide(entityName);
         data.dimLabel = Localization::TW("Audit.Dim.Ip");
         data.subtitle = Localization::TW("Audit.Dim.Ip");
         data.relatedDim = "process";
-        data.relatedTitle = Localization::TW("Inspector.RelatedProcs");
     } else if (dimKey == "dest_port") {
         data.title = Utf8ToWide(entityName);
         data.dimLabel = Localization::TW("Audit.Dim.Port");
         data.subtitle = Localization::TW("Audit.Dim.Port");
         data.relatedDim = "process";
-        data.relatedTitle = Localization::TW("Inspector.RelatedProcs");
     } else if (dimKey == "rule") {
         data.title = Utf8ToWide(entityName);
         data.dimLabel = Localization::TW("Audit.Dim.Rule");
         data.subtitle = Localization::TW("Audit.Dim.Rule");
         data.relatedDim = "host";
-        data.relatedTitle = Localization::TW("Inspector.RelatedHosts");
     } else if (dimKey == "outbound") {
         data.title = Utf8ToWide(entityName);
         data.dimLabel = Localization::TW("Audit.Dim.Outbound");
         data.subtitle = Localization::TW("Audit.Dim.Outbound");
         data.relatedDim = "host";
-        data.relatedTitle = Localization::TW("Inspector.RelatedHosts");
     } else if (dimKey == "client") {
         fillDeviceProfile(entityName);
         data.title = Utf8ToWide(LanDeviceService::FormatClientDisplay(entityName, false));
         data.dimLabel = Localization::TW("Audit.Dim.Client");
         data.subtitle = Utf8ToWide(entityName);
         data.relatedDim = "host";
-        data.relatedTitle = Localization::TW("Inspector.RelatedHosts");
     } else {
         data.title = Utf8ToWide(entityName);
         data.dimLabel = Localization::TW("RuleDlg.ChipInPort");
         data.subtitle = Localization::TW("Inspector.Inbounds");
         data.relatedDim = "host";
-        data.relatedTitle = Localization::TW("Inspector.RelatedHosts");
     }
 
     bool sameEntity = (inspector_.valid && inspector_.key == data.key);
@@ -2234,25 +2660,32 @@ void AnalyticsView::InspectEntity(
     }
 
     if (sameEntity) {
-        data.selectedOutboundFilter = inspector_.selectedOutboundFilter;
         data.inboundRows = inspector_.inboundRows;
-        data.outboundRows = inspector_.outboundRows;
         data.relatedRows = inspector_.relatedRows;
         data.recentEvents = inspector_.recentEvents;
     } else {
-        inspScrollY_ = 0;
-        selectedInspRelated_ = -1;
-        hoveredInspOutbound_ = -1;
-        hoveredInspOutboundBtn_ = false;
-        hoveredInspRelated_ = -1;
-        hoveredInspRelatedBtn_ = false;
-        hoveredInspClearOb_ = false;
+        timelineScrollY_ = 0;
+        rcTimelineScrollTrack_ = {};
+        rcTimelineScrollThumb_ = {};
+        hoveredTimelineScroll_ = false;
+        if (draggingTimelineThumb_) {
+            draggingTimelineThumb_ = false;
+            if (GetCapture() == host_.hwnd) ReleaseCapture();
+        }
     }
 
     inspector_ = std::move(data);
+    UpdateRouteColumnHeaders();
+    SyncRouteList();
     if (visible_) {
-        InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
-        InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+        if (!IsLogsMode()) {
+            Layout(bounds_);
+            if (rcInspectorCard_.right > rcInspectorCard_.left) {
+                RECT rightCol = { std::min(rcRouteCard_.left, rcInspectorCard_.left), bounds_.top, bounds_.right, bounds_.bottom };
+                InvalidateRect(host_.hwnd, &rightCol, FALSE);
+            }
+        }
+        if (lvRoute_ && IsWindowVisible(lvRoute_)) InvalidateRect(lvRoute_, nullptr, FALSE);
         if (HasActiveFilterBar()) InvalidateRect(host_.hwnd, &rcBreadcrumbBar_, FALSE);
     }
 
@@ -2270,8 +2703,6 @@ void AnalyticsView::FetchInspectorAndRouteAsync(bool needSummary) {
     DrillFilter globalDrill = host_.state->drill;
     bool fromChip = inspector_.fromChip;
     std::string relDim = inspector_.relatedDim;
-    std::string selOb = inspector_.selectedOutboundFilter;
-    bool skipOutboundList = (dimKey == "outbound");
     std::string childHost = inspector_.childHost;
     auto token = host_.lifecycleToken;
     pendingInspectorFetch_ = true;
@@ -2282,7 +2713,6 @@ void AnalyticsView::FetchInspectorAndRouteAsync(bool needSummary) {
         std::vector<AggregateRow> routeHosts;
         std::optional<AggregateRow> summaryRow;
         double sharePct = 0.0;
-        std::vector<AggregateRow> obRows;
         std::vector<AggregateRow> inRows;
         std::vector<AggregateRow> relRows;
         std::vector<ConnectionEventRow> evRows;
@@ -2291,7 +2721,7 @@ void AnalyticsView::FetchInspectorAndRouteAsync(bool needSummary) {
     host_.RunGuarded(
         TaskLane::Query,
         false,
-        [startEp, endEp, scope, dimKey, entityDrill, globalDrill, fromChip, relDim, selOb, skipOutboundList, childHost, needSummary, token](TelemetryCoordinator& coord) -> InspRoutePayload {
+        [startEp, endEp, scope, dimKey, entityDrill, globalDrill, fromChip, relDim, childHost, needSummary, token](TelemetryCoordinator& coord) -> InspRoutePayload {
             InspRoutePayload out;
             if (!token || !token->IsAlive()) return out;
 
@@ -2335,15 +2765,11 @@ void AnalyticsView::FetchInspectorAndRouteAsync(bool needSummary) {
                 }
             }
 
-            if (!skipOutboundList) out.obRows = out.routeOutbounds;
-            out.inRows = coord.QueryInboundBreakdownMerged(startEp, endEp, scope, entityDrill, 12);
+            out.inRows = coord.QueryInboundBreakdownMerged(startEp, endEp, scope, entityDrill, 20);
             if (!token->IsAlive()) return out;
-
-            DrillFilter relDrill = entityDrill;
-            if (!selOb.empty()) relDrill.outbound = selOb;
-            out.relRows = coord.QueryTopByDimensionMerged(relDim, startEp, endEp, scope, {}, relDrill, 20);
+            out.relRows = coord.QueryTopByDimensionMerged(relDim, startEp, endEp, scope, {}, entityDrill, 50);
             if (!token->IsAlive()) return out;
-            out.evRows = coord.QueryConnectionEventsMerged(startEp, endEp, scope, {}, relDrill, 30);
+            out.evRows = coord.QueryConnectionEventsMerged(startEp, endEp, scope, {}, entityDrill, 30);
             out.valid = token->IsAlive();
             return out;
         },
@@ -2369,70 +2795,40 @@ void AnalyticsView::FetchInspectorAndRouteAsync(bool needSummary) {
                     inspector_.sharePercent = 0.0;
                 }
             }
-            inspector_.outboundRows = std::move(p.obRows);
             inspector_.inboundRows = std::move(p.inRows);
             inspector_.relatedRows = std::move(p.relRows);
             inspector_.recentEvents = std::move(p.evRows);
-            if (selectedInspRelated_ >= static_cast<int>(inspector_.relatedRows.size())) selectedInspRelated_ = -1;
-            ClampInspectorScroll();
 
             topOutbounds_ = std::move(p.routeOutbounds);
             topHosts_ = std::move(p.routeHosts);
             SyncRouteList();
+            ClampTimelineScroll();
             if (visible_) {
-                InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
-                InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+                if (!IsLogsMode()) {
+                    Layout(bounds_);
+                    if (rcInspectorCard_.right > rcInspectorCard_.left) {
+                        RECT rightCol = { std::min(rcRouteCard_.left, rcInspectorCard_.left), bounds_.top, bounds_.right, bounds_.bottom };
+                        InvalidateRect(host_.hwnd, &rightCol, FALSE);
+                    }
+                }
+                if (lvRoute_ && IsWindowVisible(lvRoute_)) InvalidateRect(lvRoute_, nullptr, FALSE);
             }
         });
 }
 
-void AnalyticsView::FetchInspectorRelatedAsync() {
-    if (!inspector_.valid) return;
-    auto spec = host_.state->BuildTimeRangeSpec();
-    auto [startEp, endEp] = ResolveTimeRangeEpochs(spec);
-    std::string scope = host_.state->scope;
-    std::string expectKey = inspector_.key;
-    DrillFilter relDrill = inspector_.entityDrill;
-    if (!inspector_.selectedOutboundFilter.empty()) {
-        relDrill.outbound = inspector_.selectedOutboundFilter;
+void AnalyticsView::ClampTimelineScroll() {
+    int vpH = std::max(0, static_cast<int>(rcTimelineViewport_.bottom - rcTimelineViewport_.top));
+    int maxScroll = std::max(0, timelineContentH_ - vpH);
+    timelineScrollY_ = std::clamp(timelineScrollY_, 0, maxScroll);
+    if (timelineContentH_ <= vpH || vpH <= host_.res->S(20)) {
+        rcTimelineScrollTrack_ = {};
+        rcTimelineScrollThumb_ = {};
+        hoveredTimelineScroll_ = false;
+        if (draggingTimelineThumb_) {
+            draggingTimelineThumb_ = false;
+            if (GetCapture() == host_.hwnd) ReleaseCapture();
+        }
     }
-    std::string relDim = inspector_.relatedDim;
-    auto token = host_.lifecycleToken;
-    pendingInspectorFetch_ = true;
-
-    struct InspRelPayload {
-        bool valid = false;
-        std::vector<AggregateRow> relRows;
-        std::vector<ConnectionEventRow> evRows;
-    };
-
-    host_.RunGuarded(
-        TaskLane::Query,
-        false,
-        [startEp, endEp, scope, relDrill, relDim, token](TelemetryCoordinator& coord) -> InspRelPayload {
-            InspRelPayload out;
-            if (!token || !token->IsAlive()) return out;
-            out.relRows = coord.QueryTopByDimensionMerged(relDim, startEp, endEp, scope, {}, relDrill, 20);
-            if (!token->IsAlive()) return out;
-            out.evRows = coord.QueryConnectionEventsMerged(startEp, endEp, scope, {}, relDrill, 30);
-            out.valid = token->IsAlive();
-            return out;
-        },
-        [this, expectKey](InspRelPayload p) mutable {
-            if (!p.valid || !inspector_.valid || inspector_.key != expectKey) return;
-            pendingInspectorFetch_ = false;
-            inspector_.relatedRows = std::move(p.relRows);
-            inspector_.recentEvents = std::move(p.evRows);
-            selectedInspRelated_ = -1;
-            ClampInspectorScroll();
-            if (visible_) InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
-        });
-}
-
-void AnalyticsView::ClampInspectorScroll() {
-    int vpH = std::max(0, static_cast<int>(rcInspScrollArea_.bottom - rcInspScrollArea_.top));
-    int maxScroll = std::max(0, inspContentH_ - vpH);
-    inspScrollY_ = std::clamp(inspScrollY_, 0, maxScroll);
 }
 
 void AnalyticsView::SortCurrentData() {
@@ -2587,12 +2983,6 @@ bool AnalyticsView::HandleEscape() {
         InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
         return true;
     }
-    if (!IsLogsMode() && !inspector_.selectedOutboundFilter.empty()) {
-        inspector_.selectedOutboundFilter.clear();
-        FetchInspectorRelatedAsync();
-        InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
-        return true;
-    }
     if (HasActiveFilterBar()) {
         host_.state->drill.Clear();
         host_.onClearExactTime();
@@ -2654,7 +3044,9 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, active ? acc.base : pal.textSecondary);
         RECT tr = { rcDimBtns_[i].left + res.S(2), rcDimBtns_[i].top, rcDimBtns_[i].right - res.S(2), rcDimBtns_[i].bottom };
-        DrawTextW(hdc, Localization::TW(kDimLocKeys[dimId]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        std::wstring dimTxt = Localization::TW(kDimLocKeys[dimId]);
+        DrawTextW(hdc, dimTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, dimTxt, tr);
     }
 
     bool logsMode = IsLogsMode();
@@ -2672,6 +3064,7 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
                 SetTextColor(hdc, active ? acc.base : pal.textBody);
                 RECT tr = { r.left + res.S(2), r.top, r.right - res.S(2), r.bottom };
                 DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, txt, tr);
             };
             drawMode(rcTreeBtn_, Localization::TW("Overview.Mode.Combined"), host_.state->analyticsTreeMode, hoveredMode_ == 0);
             drawMode(rcFlatBtn_, Localization::TW("Overview.Mode.Flat"), !host_.state->analyticsTreeMode, hoveredMode_ == 1);
@@ -2689,6 +3082,7 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             SetTextColor(hdc, pal.textBody);
             RECT tr = { rcLimitBtn_.left + res.S(2), rcLimitBtn_.top, rcLimitBtn_.right - res.S(2), rcLimitBtn_.bottom };
             DrawTextW(hdc, limTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, limTxt, tr);
         }
     }
 
@@ -2748,6 +3142,17 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             SetTextColor(hdc, fg);
             RECT tr = { c.bodyRect.left + res.S(12), c.bodyRect.top, c.bodyRect.right - res.S(6), c.bodyRect.bottom };
             DrawTextW(hdc, c.label.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (host_.tooltip) {
+                std::wstring fullChip = c.label;
+                if (c.field == "sourceIp" && !c.rawValue.empty()) {
+                    fullChip = Localization::TW("Audit.Dim.Client") + L": " + Utf8ToWide(LanDeviceService::FormatClientDisplay(c.rawValue, true));
+                }
+                SIZE csz{};
+                if ((GetTextExtentPoint32W(hdc, c.label.c_str(), static_cast<int>(c.label.size()), &csz) && csz.cx > (tr.right - tr.left))
+                    || fullChip != c.label) {
+                    host_.tooltip->RegisterRect(c.bodyRect, fullChip);
+                }
+            }
 
             Gdiplus::Pen divPen(ToGpColor((isInspected || hovBody) ? acc.disabled : pal.borderSubtle), 1.0f);
             float dx = static_cast<float>(c.closeRect.left - res.S(1));
@@ -3188,6 +3593,7 @@ void AnalyticsView::PaintLogsActionBar(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, (lockedHeld && logsHasPendingUpdates_) ? ThemeManager::Accent().base : pal.textSecondary);
         RECT trc = { leftX, rcActionBar_.top, maxTextR, rcActionBar_.bottom };
         DrawTextW(hdc, summary.c_str(), -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, summary, trc);
     }
 
     const char* btnKeys[3] = {
@@ -3206,7 +3612,9 @@ void AnalyticsView::PaintLogsActionBar(HDC hdc, Gdiplus::Graphics& g) {
         DrawRoundRectAA(g, br, res.Sf(5.0f), ToGpColor(bg), ToGpColor(bd), 1.0f);
         SetTextColor(hdc, fg);
         RECT tr = { br.left + res.S(8), br.top, br.right - res.S(8), br.bottom };
-        DrawTextW(hdc, Localization::TW(btnKeys[i]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        std::wstring btnLbl = Localization::TW(btnKeys[i]);
+        DrawTextW(hdc, btnLbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, btnLbl, tr);
     }
     SelectObject(hdc, oldF);
 }
@@ -3326,6 +3734,13 @@ void AnalyticsView::PaintActionBar(HDC hdc, Gdiplus::Graphics& g) {
             SetTextColor(hdc, pal.textPrimary);
             RECT trc = { leftX, rcActionBar_.top, maxTextR, rcActionBar_.bottom };
             DrawTextW(hdc, leftSel_.title.c_str(), -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (host_.tooltip) {
+                std::wstring fullSel = leftSel_.title;
+                if (leftSel_.target.preferredDimension == "client" && !leftSel_.target.sourceIp.empty()) {
+                    fullSel = Utf8ToWide(LanDeviceService::FormatClientDisplay(leftSel_.target.sourceIp, true));
+                }
+                host_.tooltip->RegisterIfTruncated(hdc, leftSel_.title, trc, fullSel);
+            }
         }
     }
 
@@ -3345,6 +3760,7 @@ void AnalyticsView::PaintActionBar(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, fg);
         RECT tr = { br.left + res.S(8), br.top, br.right - res.S(8), br.bottom };
         DrawTextW(hdc, lbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, lbl, tr);
     }
 
     SelectObject(hdc, oldF);
@@ -3357,127 +3773,471 @@ void AnalyticsView::PaintRouteCard(HDC hdc, Gdiplus::Graphics& g) {
     DrawElevatedCard(g, rcRouteCard_, res.Sf(6.0f));
     SetBkMode(hdc, TRANSPARENT);
 
-    int pad = res.S(14);
-    int hdrH = res.S(48);
-    int maxHdrR = rcTabOutbound_.left - res.S(10);
+    int pad = res.S(12);
+    int titleH = res.S(40);
+    int maxHdrR = rcRouteCard_.right - pad;
     HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
     SetTextColor(hdc, pal.textPrimary);
     std::wstring baseTitle = Localization::TW("Overview.RouteDist");
     SIZE bsz{};
     GetTextExtentPoint32W(hdc, baseTitle.c_str(), static_cast<int>(baseTitle.size()), &bsz);
     int titleEnd = std::min<int>(maxHdrR, rcRouteCard_.left + pad + bsz.cx + res.S(4));
-    RECT rr = { rcRouteCard_.left + pad, rcRouteCard_.top, titleEnd, rcRouteCard_.top + hdrH };
+    RECT rr = { rcRouteCard_.left + pad, rcRouteCard_.top, titleEnd, rcRouteCard_.top + titleH };
     DrawTextW(hdc, baseTitle.c_str(), -1, &rr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, baseTitle, rr);
 
-    if (inspector_.valid && titleEnd + res.S(32) < maxHdrR) {
+    if (inspector_.valid && titleEnd + res.S(24) < maxHdrR) {
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, pal.textMuted);
         std::wstring scopeTag = L"· " + inspector_.title;
-        RECT sr = { titleEnd + res.S(4), rcRouteCard_.top, maxHdrR, rcRouteCard_.top + hdrH };
+        RECT sr = { titleEnd + res.S(4), rcRouteCard_.top, maxHdrR, rcRouteCard_.top + titleH };
         DrawTextW(hdc, scopeTag.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, scopeTag, sr, inspector_.title);
     }
 
-    RECT trackRc = { rcTabOutbound_.left - res.S(3), rcTabOutbound_.top - res.S(3), rcTabHost_.right + res.S(3), rcTabHost_.bottom + res.S(3) };
-    DrawRoundRectAA(g, trackRc, res.Sf(5.0f), ToGpColor(pal.bgDockTrack), ToGpColor(pal.borderSubtle), 1.0f);
-    auto drawTab = [&](const RECT& r, const std::wstring& txt, bool active, bool hov) {
-        if (active) DrawRoundRectAA(g, r, res.Sf(4.0f), ToGpColor(pal.bgSurface), ToGpColor(pal.borderSubtle), 1.0f);
-        else if (hov) DrawRoundRectAA(g, r, res.Sf(4.0f), ToGpColor(pal.bgHover), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-        SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
-        SetTextColor(hdc, active ? acc.base : pal.textSecondary);
-        RECT tr = r;
-        DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    int activeTab = CurrentRightTab();
+    if (rcRightTabDock_.right > rcRightTabDock_.left) {
+        DrawRoundRectAA(g, rcRightTabDock_, res.Sf(5.0f), ToGpColor(pal.bgDockTrack), ToGpColor(pal.borderSubtle), 1.0f);
+        for (int i = 0; i < 4; ++i) {
+            const RECT& r = rcRightTabs_[i];
+            if (r.right <= r.left) continue;
+            bool active = (activeTab == i);
+            bool hov = (hoveredRouteTab_ == i);
+            if (active) DrawRoundRectAA(g, r, res.Sf(4.0f), ToGpColor(pal.bgSurface), ToGpColor(pal.borderSubtle), 1.0f);
+            else if (hov) DrawRoundRectAA(g, r, res.Sf(4.0f), ToGpColor(pal.bgHover), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+            SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
+            SetTextColor(hdc, active ? acc.base : pal.textSecondary);
+            RECT tr = { r.left + res.S(2), r.top, r.right - res.S(2), r.bottom };
+            std::wstring lbl = RightTabLabel(i);
+            DrawTextW(hdc, lbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, lbl, tr);
+        }
+    }
+
+    SelectObject(hdc, oldF);
+
+    if (activeTab == 3) {
+        PaintTimelineViewport(hdc, g);
+    }
+}
+
+void AnalyticsView::PaintTimelineViewport(HDC hdc, Gdiplus::Graphics& g) {
+    rcTimelineScrollTrack_ = {};
+    rcTimelineScrollThumb_ = {};
+    auto& res = *host_.res;
+    int vpW = std::max(0, static_cast<int>(rcTimelineViewport_.right - rcTimelineViewport_.left));
+    int vpH = std::max(0, static_cast<int>(rcTimelineViewport_.bottom - rcTimelineViewport_.top));
+    if (vpW <= res.S(20) || vpH <= res.S(16)) {
+        if (!draggingTimelineThumb_) hoveredTimelineScroll_ = false;
+        return;
+    }
+
+    const auto& pal = ThemeManager::Colors();
+    const auto& acc = ThemeManager::Accent();
+    SetBkMode(hdc, TRANSPARENT);
+
+    Gdiplus::Pen topSep(ToGpColor(pal.hairline), 1.0f);
+    g.DrawLine(&topSep,
+        static_cast<float>(rcRouteCard_.left + res.S(12)),
+        static_cast<float>(rcTimelineViewport_.top) + 0.5f,
+        static_cast<float>(rcRouteCard_.right - res.S(12)),
+        static_cast<float>(rcTimelineViewport_.top) + 0.5f);
+
+    const auto& events = ActiveTimelineEvents();
+    HGDIOBJ oldF = SelectObject(hdc, res.fontSmall);
+    if (events.empty()) {
+        timelineContentH_ = 0;
+        timelineScrollY_ = 0;
+        hoveredTimelineScroll_ = false;
+        SetTextColor(hdc, pal.textMuted);
+        RECT emp = rcTimelineViewport_;
+        DrawTextW(hdc, Localization::TW("Audit.TimelineEmpty").c_str(), -1, &emp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, oldF);
+        return;
+    }
+
+    int x = rcRouteCard_.left + res.S(12);
+    int contentR = rcRouteCard_.right - res.S(20);
+    int cardPadX = res.S(10);
+    int innerW = std::max(res.S(48), (contentR - x) - cardPadX * 2);
+    int lineH = res.S(18);
+    int hdrRowH = res.S(20);
+
+    struct TimelineCardLayout {
+        bool isErr = false;
+        bool isRej = false;
+        bool isHist = false;
+        std::wstring flowFull;
+        std::vector<std::wstring> flowLines;
+        bool flowTrunc = false;
+        std::wstring routeFull;
+        std::vector<std::wstring> routeLines;
+        bool routeTrunc = false;
+        std::wstring errFull;
+        std::vector<std::wstring> errLines;
+        bool errTrunc = false;
+        int cardH = 0;
     };
-    drawTab(rcTabOutbound_, Localization::TW("Overview.TabOutbound"), !host_.state->overviewShowHosts, hoveredRouteTab_ == 0);
-    drawTab(rcTabHost_, Localization::TW("Overview.TabHosts"), host_.state->overviewShowHosts, hoveredRouteTab_ == 1);
+
+    std::vector<TimelineCardLayout> layouts;
+    layouts.reserve(events.size());
+    SelectObject(hdc, res.fontSmall);
+
+    int calcH = res.S(8);
+    for (const auto& ev : events) {
+        TimelineCardLayout cl;
+        cl.isErr = (ev.eventKind == "DIAL_ERROR" || ev.eventKind == "RELAY_ERROR");
+        cl.isRej = (ev.eventKind == "REJECT");
+        cl.isHist = (ev.eventKind == "HOURLY_HIST");
+
+        std::string srcLabel = ev.process;
+        if (srcLabel.empty() || srcLabel == "<system/unknown>") {
+            ClientKind ck = LanDeviceService::ClassifyClient(ev.sourceIp);
+            if (ck != ClientKind::Local) srcLabel = LanDeviceService::FormatClientDisplay(ev.sourceIp, false);
+            else srcLabel = "<system/unknown>";
+        } else if (LanDeviceService::IsRemoteProcessTag(srcLabel)) {
+            srcLabel = LanDeviceService::FormatClientDisplay(LanDeviceService::ExtractIpFromRemoteProcessTag(srcLabel), false);
+        }
+        std::string dstLabel = ev.host.empty() ? ev.destIp : ev.host;
+        if (ev.destPort > 0) dstLabel += ":" + std::to_string(ev.destPort);
+        if (!ev.destIp.empty() && !ev.host.empty() && !EqualsIgnoreCase(ev.destIp, ev.host)) {
+            dstLabel += " (" + ev.destIp + ")";
+        }
+        cl.flowFull = Utf8ToWide(srcLabel + " → " + dstLabel);
+        cl.flowLines = WrapTextToLinesW(hdc, cl.flowFull, innerW, 3, &cl.flowTrunc);
+
+        std::string routeLine = ev.rule + " → " + ev.outbound;
+        if (!cl.isErr && !cl.isRej && !ev.errorReason.empty()) {
+            routeLine += " · " + ev.errorReason;
+        }
+        cl.routeFull = Utf8ToWide(routeLine);
+        cl.routeLines = WrapTextToLinesW(hdc, cl.routeFull, innerW, 3, &cl.routeTrunc);
+
+        if (cl.isErr && !ev.errorReason.empty()) {
+            cl.errFull = Utf8ToWide(ev.errorReason);
+            cl.errLines = WrapTextToLinesW(hdc, cl.errFull, innerW, 4, &cl.errTrunc);
+        }
+
+        int h = res.S(6) + hdrRowH + res.S(4);
+        h += std::max(1, static_cast<int>(cl.flowLines.size())) * lineH + res.S(2);
+        h += std::max(1, static_cast<int>(cl.routeLines.size())) * lineH;
+        if (!cl.errLines.empty()) {
+            h += res.S(2) + static_cast<int>(cl.errLines.size()) * lineH;
+        }
+        h += res.S(7);
+        cl.cardH = h;
+        calcH += h + res.S(6);
+        layouts.push_back(std::move(cl));
+    }
+    calcH += res.S(4);
+    timelineContentH_ = calcH;
+    ClampTimelineScroll();
+
+    auto hlKws = ActiveHighlightKeywordsW();
+    auto clipToViewport = [&](const RECT& rc) -> RECT {
+        RECT out{};
+        IntersectRect(&out, &rc, &rcTimelineViewport_);
+        return out;
+    };
+
+    int savedDc = SaveDC(hdc);
+    IntersectClipRect(hdc, rcTimelineViewport_.left, rcTimelineViewport_.top + 1, rcTimelineViewport_.right, rcTimelineViewport_.bottom);
+    Gdiplus::GraphicsState gState = g.Save();
+    g.SetClip(Gdiplus::Rect(
+        rcTimelineViewport_.left,
+        rcTimelineViewport_.top + 1,
+        vpW,
+        std::max(0, vpH - 1)));
+
+    int cy = rcTimelineViewport_.top + res.S(8) - timelineScrollY_;
+    for (size_t i = 0; i < events.size(); ++i) {
+        const auto& ev = events[i];
+        const auto& cl = layouts[i];
+        RECT cardRc = { x, cy, contentR, cy + cl.cardH };
+        if (cardRc.bottom >= rcTimelineViewport_.top && cardRc.top <= rcTimelineViewport_.bottom) {
+            COLORREF cardBg = pal.bgSurfaceAlt;
+            COLORREF cardBd = cl.isErr ? pal.dangerBorder : pal.hairline;
+            DrawRoundRectAA(g, cardRc, res.Sf(5.0f), ToGpColor(cardBg), ToGpColor(cardBd), 1.0f);
+
+            int innerL = cardRc.left + cardPadX;
+            int innerR = cardRc.right - cardPadX;
+            int rowY = cy + res.S(6);
+
+            std::wstring tsTxt = FormatEventTimeShortW(ev.timestampEpoch, cl.isHist);
+            SelectObject(hdc, res.fontMono ? res.fontMono : res.fontSmall);
+            SIZE tsz{};
+            GetTextExtentPoint32W(hdc, tsTxt.c_str(), static_cast<int>(tsTxt.size()), &tsz);
+            int tsW = static_cast<int>(tsz.cx) + res.S(4);
+            SetTextColor(hdc, pal.textPrimary);
+            RECT tsRc = { innerL, rowY, innerL + tsW, rowY + hdrRowH };
+            DrawTextW(hdc, tsTxt.c_str(), -1, &tsRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            std::wstring kindTxt;
+            COLORREF badgeBd = pal.seriesProxy;
+            COLORREF badgeFg = pal.seriesProxy;
+            if (ev.eventKind == "DIAL_ERROR") {
+                kindTxt = Localization::TW("Event.Kind.DialError");
+                badgeBd = pal.dangerBorder;
+                badgeFg = pal.dangerFg;
+            } else if (ev.eventKind == "RELAY_ERROR") {
+                kindTxt = Localization::TW("Event.Kind.RelayError");
+                badgeBd = pal.dangerBorder;
+                badgeFg = pal.dangerFg;
+            } else if (cl.isRej) {
+                kindTxt = Localization::TW("Event.Kind.Reject");
+                badgeBd = pal.dangerBorder;
+                badgeFg = pal.seriesReject;
+            } else if (cl.isHist) {
+                kindTxt = Localization::TW("Event.Kind.HourlyHist");
+                badgeBd = pal.borderStrong;
+                badgeFg = pal.textSecondary;
+            } else if (EqualsIgnoreCase(ev.trafficType, "DIRECT")) {
+                kindTxt = Localization::TW("Toolbar.Scope.Direct");
+                badgeBd = pal.seriesDirect;
+                badgeFg = pal.seriesDirect;
+            } else if (EqualsIgnoreCase(ev.trafficType, "SYSTEM")) {
+                kindTxt = Localization::TW("Toolbar.Scope.System");
+                badgeBd = pal.seriesSystem;
+                badgeFg = pal.seriesSystem;
+            } else if (EqualsIgnoreCase(ev.trafficType, "REJECT")) {
+                kindTxt = Localization::TW("Toolbar.Scope.Reject");
+                badgeBd = pal.dangerBorder;
+                badgeFg = pal.seriesReject;
+            } else {
+                kindTxt = Localization::TW("Toolbar.Scope.Proxy");
+                badgeBd = pal.seriesProxy;
+                badgeFg = pal.seriesProxy;
+            }
+
+            std::wstring protoTxt = L"[" + Utf8ToWide(ev.protocol.empty() ? "TCP" : ev.protocol) + L"]";
+            SelectObject(hdc, res.fontSmall);
+            SIZE psz{};
+            GetTextExtentPoint32W(hdc, protoTxt.c_str(), static_cast<int>(protoTxt.size()), &psz);
+            int protoW = std::max(res.S(40), static_cast<int>(psz.cx) + res.S(4));
+            RECT pRc = { innerR - protoW, rowY, innerR, rowY + hdrRowH };
+
+            SelectObject(hdc, res.fontBadge);
+            SIZE ksz{};
+            GetTextExtentPoint32W(hdc, kindTxt.c_str(), static_cast<int>(kindTxt.size()), &ksz);
+            int badgeW = static_cast<int>(ksz.cx) + res.S(16);
+            int badgeL = tsRc.right + res.S(6);
+            int badgeMaxR = pRc.left - res.S(6);
+            RECT bRc = { badgeL, rowY, std::min<int>(badgeMaxR, badgeL + badgeW), rowY + hdrRowH };
+            if (bRc.right > bRc.left + res.S(16)) {
+                DrawRoundRectAA(g, bRc, res.Sf(4.0f), Gdiplus::Color(0, 0, 0, 0), ToGpColor(badgeBd), 1.0f);
+                SetTextColor(hdc, badgeFg);
+                DrawTextW(hdc, kindTxt.c_str(), -1, &bRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (host_.tooltip) {
+                    RECT visBadge = clipToViewport(bRc);
+                    if (visBadge.right > visBadge.left && visBadge.bottom > visBadge.top) {
+                        host_.tooltip->RegisterIfTruncated(hdc, kindTxt, visBadge);
+                    }
+                }
+            }
+
+            SelectObject(hdc, res.fontSmall);
+            SetTextColor(hdc, pal.textMuted);
+            DrawTextW(hdc, protoTxt.c_str(), -1, &pRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            rowY += hdrRowH + res.S(4);
+
+            auto drawWrappedBlock = [&](const std::vector<std::wstring>& lines, bool truncated, const std::wstring& fullText, COLORREF fg) {
+                int blockTop = rowY;
+                SelectObject(hdc, res.fontSmall);
+                for (size_t li = 0; li < lines.size(); ++li) {
+                    RECT lRc = { innerL, rowY, innerR, rowY + lineH };
+                    UINT flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+                    if (truncated && li + 1 == lines.size()) flags |= DT_END_ELLIPSIS;
+                    DrawHighlightedTextMultiW(hdc, lines[li], hlKws, lRc, flags, fg, res.dpi, false);
+                    rowY += lineH;
+                }
+                if (truncated && host_.tooltip && !fullText.empty()) {
+                    RECT visBlk = clipToViewport({ innerL, blockTop, innerR, rowY });
+                    if (visBlk.right > visBlk.left && visBlk.bottom > visBlk.top) {
+                        host_.tooltip->RegisterRect(visBlk, fullText);
+                    }
+                }
+            };
+
+            drawWrappedBlock(cl.flowLines, cl.flowTrunc, cl.flowFull, pal.textPrimary);
+            rowY += res.S(2);
+            drawWrappedBlock(cl.routeLines, cl.routeTrunc, cl.routeFull, cl.isRej ? pal.seriesReject : pal.textSecondary);
+            if (!cl.errLines.empty()) {
+                rowY += res.S(2);
+                drawWrappedBlock(cl.errLines, cl.errTrunc, cl.errFull, pal.dangerFg);
+            }
+        }
+        cy += cl.cardH + res.S(6);
+    }
+
+    g.Restore(gState);
+    RestoreDC(hdc, savedDc);
+
+    if (timelineContentH_ > vpH && vpH > res.S(20)) {
+        int sbTop = rcTimelineViewport_.top + res.S(4);
+        int sbH = vpH - res.S(8);
+        int minThumbH = std::min(res.S(24), std::max(res.S(8), sbH / 2));
+        int maxThumbH = std::max(minThumbH, sbH - res.S(2));
+        int thumbH = std::clamp(
+            static_cast<int>(std::round(static_cast<double>(sbH) * vpH / static_cast<double>(timelineContentH_))),
+            minThumbH,
+            maxThumbH);
+        int maxScroll = std::max(1, timelineContentH_ - vpH);
+        int thumbY = sbTop + static_cast<int>(std::round(static_cast<double>(sbH - thumbH) * timelineScrollY_ / static_cast<double>(maxScroll)));
+
+        int hitLeft = std::max<int>(contentR + res.S(2), rcRouteCard_.right - res.S(14));
+        int hitRight = rcRouteCard_.right;
+        rcTimelineScrollTrack_ = { hitLeft, sbTop, hitRight, sbTop + sbH };
+        rcTimelineScrollThumb_ = { hitLeft, thumbY, hitRight, thumbY + thumbH };
+
+        bool activeScroll = hoveredTimelineScroll_ || draggingTimelineThumb_;
+        int visW = activeScroll ? res.S(6) : res.S(4);
+        int visRight = rcRouteCard_.right - res.S(4);
+        int visLeft = visRight - visW;
+        if (activeScroll) {
+            RECT trackVisRc = { visLeft, sbTop, visRight, sbTop + sbH };
+            DrawRoundRectAA(g, trackVisRc, static_cast<float>(visW) * 0.5f, ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+        }
+        RECT thumbVisRc = { visLeft, thumbY, visRight, thumbY + thumbH };
+        COLORREF thumbCol = draggingTimelineThumb_
+            ? acc.base
+            : (hoveredTimelineScroll_ ? pal.textMuted : pal.borderStrong);
+        DrawRoundRectAA(g, thumbVisRc, static_cast<float>(visW) * 0.5f, ToGpColor(thumbCol), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+    } else {
+        rcTimelineScrollTrack_ = {};
+        rcTimelineScrollThumb_ = {};
+        if (!draggingTimelineThumb_) hoveredTimelineScroll_ = false;
+    }
+
     SelectObject(hdc, oldF);
 }
 
 void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
     auto& res = *host_.res;
     const auto& pal = ThemeManager::Colors();
-    const auto& acc = ThemeManager::Accent();
     DrawElevatedCard(g, rcInspectorCard_, res.Sf(6.0f));
+    if (!inspector_.valid) return;
+
     SetBkMode(hdc, TRANSPARENT);
+    int cardH = std::max(0, static_cast<int>(rcInspectorCard_.bottom - rcInspectorCard_.top));
+    bool compact = (cardH < res.S(182));
+    int padX = res.S(14);
+    int x = rcInspectorCard_.left + padX;
+    int r = rcInspectorCard_.right - padX;
+    int textW = std::max(res.S(60), r - x);
+    int cardBot = rcInspectorCard_.bottom - (compact ? res.S(6) : res.S(10));
+    int y = rcInspectorCard_.top + (compact ? res.S(8) : res.S(12));
 
-    inspOutboundHits_.clear();
-    inspRelatedHits_.clear();
-    rcInspClearOutbound_ = {};
-
-    int pad = res.S(16);
-    int x = rcInspectorCard_.left + pad;
-    int r = rcInspectorCard_.right - pad;
-    int y = rcInspectorCard_.top + res.S(12);
-
-    HGDIOBJ oldF = SelectObject(hdc, res.fontSmall);
-    SetTextColor(hdc, pal.textMuted);
-    RECT tagRc = { x, y, r, y + res.S(22) };
-    DrawTextW(hdc, Localization::TW("Inspector.Title").c_str(), -1, &tagRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    y += res.S(26);
-
-    if (!inspector_.valid) {
-        rcInspScrollArea_ = {};
-        inspContentH_ = 0;
-        SelectObject(hdc, oldF);
-        return;
-    }
-
+    HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
     auto hlKws = ActiveHighlightKeywordsW();
 
-    // =========================================================================
-    // 顶部固定摘要区：标题、副标题/设备档案、总流量与代理/直连/上下行结构
-    // =========================================================================
+    // 1. 首行：图标 + 实体标题（左，最多2行包裹） + 维度标签（右对齐）
+    int dimReserve = 0;
+    RECT dimRc{};
+    if (!inspector_.dimLabel.empty()) {
+        SelectObject(hdc, res.fontBadge);
+        SIZE dsz{};
+        GetTextExtentPoint32W(hdc, inspector_.dimLabel.c_str(), static_cast<int>(inspector_.dimLabel.size()), &dsz);
+        dimReserve = std::min<int>(res.S(96), static_cast<int>(dsz.cx) + res.S(10));
+        dimRc = { r - dimReserve + res.S(4), y, r, y + (compact ? res.S(20) : res.S(22)) };
+        SetTextColor(hdc, pal.textSecondary);
+        DrawTextW(hdc, inspector_.dimLabel.c_str(), -1, &dimRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, inspector_.dimLabel, dimRc);
+    }
+
     int titleX = x;
-    int titleH = res.S(28);
+    int titleLineH = compact ? res.S(20) : res.S(22);
     if (!inspector_.iconProcess.empty()) {
         HICON ico = host_.iconService->LookupOrQueue(inspector_.iconProcess);
-        int isz = res.S(20);
-        int iy = y + (titleH - isz) / 2;
+        int isz = compact ? res.S(16) : res.S(18);
+        int iy = y + (titleLineH - isz) / 2;
         if (ico) {
             DrawIconEx(hdc, x, iy, ico, isz, isz, 0, nullptr, DI_NORMAL);
         } else {
             DrawVectorIcon(g, VectorIconId::AppDefault, static_cast<float>(x), static_cast<float>(iy), static_cast<float>(isz), pal.textSecondary, 1.4f);
         }
-        titleX += isz + res.S(8);
+        titleX += isz + res.S(7);
     }
+
     SelectObject(hdc, res.fontSection);
-    RECT titleRc = { titleX, y, r, y + titleH };
-    DrawHighlightedTextMultiW(hdc, inspector_.title, hlKws, titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.textPrimary, res.dpi, false);
-    y += titleH + res.S(4);
-
-    if (!inspector_.subtitle.empty()) {
-        SelectObject(hdc, res.fontSmall);
-        RECT subRc = { x, y, r, y + res.S(21) };
-        DrawHighlightedTextMultiW(hdc, inspector_.subtitle, hlKws, subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX, pal.textMuted, res.dpi, false);
-        y += res.S(24);
+    int titleRight = std::max(titleX + res.S(40), r - dimReserve);
+    bool titleTrunc = false;
+    auto titleLines = WrapTextToLinesW(hdc, inspector_.title, titleRight - titleX, 2, &titleTrunc);
+    if (titleLines.empty()) titleLines.push_back(inspector_.title);
+    int titleBlockTop = y;
+    for (size_t li = 0; li < titleLines.size(); ++li) {
+        if (y + titleLineH > cardBot && li > 0) {
+            titleTrunc = true;
+            break;
+        }
+        RECT tRc = { titleX, y, titleRight, y + titleLineH };
+        UINT tFlags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+        if (titleTrunc && li + 1 == titleLines.size()) tFlags |= DT_END_ELLIPSIS;
+        DrawHighlightedTextMultiW(hdc, titleLines[li], hlKws, tRc, tFlags, pal.textPrimary, res.dpi, false);
+        y += titleLineH;
     }
-    if (!inspector_.deviceProfileLine.empty()) {
-        SelectObject(hdc, res.fontSmall);
-        RECT devRc = { x, y, r, y + res.S(21) };
-        DrawHighlightedTextMultiW(hdc, inspector_.deviceProfileLine, hlKws, devRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.warnFg, res.dpi, false);
-        y += res.S(24);
+    if (titleTrunc && host_.tooltip) {
+        host_.tooltip->RegisterRect({ titleX, titleBlockTop, titleRight, y }, inspector_.title);
     }
-    y += res.S(6);
+    y += compact ? res.S(2) : res.S(4);
 
-    Gdiplus::Pen sepPen(ToGpColor(pal.hairline), 1.0f);
-    g.DrawLine(&sepPen, static_cast<float>(x), static_cast<float>(y), static_cast<float>(r), static_cast<float>(y));
-    y += res.S(10);
+    // 2. 多行包裹副标题（设备档案 / 可执行路径 / 根域名 / IP，统一使用浅灰 pal.textMuted）
+    const std::wstring& subLine = !inspector_.deviceProfileLine.empty() ? inspector_.deviceProfileLine : inspector_.subtitle;
+    int subLineH = compact ? res.S(16) : res.S(18);
+    if (!subLine.empty() && y + subLineH <= cardBot) {
+        SelectObject(hdc, res.fontSmall);
+        bool subTrunc = false;
+        auto subLines = WrapTextToLinesW(hdc, subLine, textW, 3, &subTrunc);
+        int subBlockTop = y;
+        for (size_t li = 0; li < subLines.size(); ++li) {
+            if (y + subLineH > cardBot) {
+                subTrunc = true;
+                break;
+            }
+            bool isLastDrawn = (li + 1 == subLines.size()) || (y + subLineH * 2 > cardBot);
+            RECT sRc = { x, y, r, y + subLineH };
+            UINT sFlags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+            if ((subTrunc || li + 1 < subLines.size()) && isLastDrawn) {
+                sFlags |= DT_END_ELLIPSIS;
+                if (li + 1 < subLines.size()) subTrunc = true;
+            }
+            DrawHighlightedTextMultiW(hdc, subLines[li], hlKws, sRc, sFlags, pal.textMuted, res.dpi, false);
+            y += subLineH;
+            if (isLastDrawn && li + 1 < subLines.size()) break;
+        }
+        if (subTrunc && host_.tooltip) {
+            host_.tooltip->RegisterRect({ x, subBlockTop, r, y }, subLine);
+        }
+        y += compact ? res.S(3) : res.S(6);
+    } else {
+        y += res.S(3);
+    }
 
-    // 总流量与占比
-    SelectObject(hdc, res.fontKpiSm);
-    SetTextColor(hdc, pal.textPrimary);
-    RECT totRc = { x, y, r - res.S(76), y + res.S(32) };
-    DrawTextW(hdc, FormatBytesW(inspector_.totalBytes).c_str(), -1, &totRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (y + res.S(4) <= cardBot) {
+        Gdiplus::Pen sepPen(ToGpColor(pal.hairline), 1.0f);
+        g.DrawLine(&sepPen, static_cast<float>(x), static_cast<float>(y), static_cast<float>(r), static_cast<float>(y));
+        y += compact ? res.S(5) : res.S(8);
+    }
 
-    SelectObject(hdc, res.fontMedium);
-    SetTextColor(hdc, pal.textSecondary);
-    RECT shRc = { r - res.S(76), y, r, y + res.S(32) };
-    DrawTextW(hdc, FormatSharePercentW(inspector_.sharePercent).c_str(), -1, &shRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    y += res.S(36);
+    // 3. 总流量 + 占比
+    int kpiH = compact ? res.S(26) : res.S(30);
+    if (y + kpiH <= cardBot) {
+        SelectObject(hdc, res.fontKpiSm);
+        SetTextColor(hdc, pal.textPrimary);
+        RECT totRc = { x, y, r - res.S(76), y + kpiH };
+        DrawTextW(hdc, FormatBytesW(inspector_.totalBytes).c_str(), -1, &totRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    // 直连 / 代理 / 系统 / 拦截 融合比例条
+        SelectObject(hdc, res.fontSmallBold);
+        SetTextColor(hdc, pal.textSecondary);
+        RECT shRc = { r - res.S(76), y, r, y + kpiH };
+        DrawTextW(hdc, FormatSharePercentW(inspector_.sharePercent).c_str(), -1, &shRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        y += kpiH + (compact ? res.S(3) : res.S(5));
+    }
+
+    // 4. 代理 / 直连 / 系统 / 拦截 堆叠比例条
     int barW = r - x;
-    int barH = res.S(7);
-    {
+    int barH = compact ? res.S(6) : res.S(7);
+    if (y + barH <= cardBot && barW > 0) {
         RECT trackRc = { x, y, r, y + barH };
         DrawRoundRectAA(g, trackRc, res.Sf(3.0f), ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
         int64_t typeTot = inspector_.proxyBytes + inspector_.directBytes + inspector_.systemBytes + inspector_.rejectBytes;
@@ -3509,511 +4269,75 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                 cx += sw;
             }
         }
+        y += barH + (compact ? res.S(4) : res.S(6));
     }
-    y += barH + res.S(8);
 
-    SelectObject(hdc, res.fontSmallBold);
-    SetTextColor(hdc, pal.textPrimary);
-    RECT dr = { x, y, x + barW / 2, y + res.S(21) };
-    DrawTextW(hdc, (L"↓ " + FormatBytesW(inspector_.downloadBytes)).c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    SelectObject(hdc, res.fontSmall);
-    SetTextColor(hdc, pal.textSecondary);
-    RECT ur = { x + barW / 2, y, r, y + res.S(21) };
-    DrawTextW(hdc, (L"↑ " + FormatBytesW(inspector_.uploadBytes)).c_str(), -1, &ur, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    y += res.S(25);
+    // 5. 下载 / 上传
+    int duH = compact ? res.S(17) : res.S(19);
+    if (y + duH <= cardBot) {
+        SelectObject(hdc, res.fontSmallBold);
+        SetTextColor(hdc, pal.textPrimary);
+        RECT dr = { x, y, x + barW / 2, y + duH };
+        DrawTextW(hdc, (L"↓ " + FormatBytesW(inspector_.downloadBytes)).c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, res.fontSmall);
+        SetTextColor(hdc, pal.textSecondary);
+        RECT ur = { x + barW / 2, y, r, y + duH };
+        DrawTextW(hdc, (L"↑ " + FormatBytesW(inspector_.uploadBytes)).c_str(), -1, &ur, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        y += duH + (compact ? res.S(2) : res.S(4));
+    }
 
-    if (inspector_.connCount > 0 || inspector_.failCount > 0) {
+    // 6. 紧凑非零流量分类摘要（代理 / 直连 / 系统 / 拦截，支持包裹至2行）
+    int metaH = compact ? res.S(16) : res.S(18);
+    if (y + metaH <= cardBot) {
+        std::wstring splitLine;
+        auto appendCat = [&](const char* locKey, int64_t bytes) {
+            if (bytes <= 0) return;
+            if (!splitLine.empty()) splitLine += L" · ";
+            splitLine += Localization::TW(locKey) + L" " + FormatBytesW(bytes);
+        };
+        appendCat("Toolbar.Scope.Proxy",  inspector_.proxyBytes);
+        appendCat("Toolbar.Scope.Direct", inspector_.directBytes);
+        appendCat("Toolbar.Scope.System", inspector_.systemBytes);
+        appendCat("Toolbar.Scope.Reject", inspector_.rejectBytes);
+        if (!splitLine.empty()) {
+            SelectObject(hdc, res.fontSmall);
+            SetTextColor(hdc, pal.textSecondary);
+            bool splitTrunc = false;
+            auto splitLines = WrapTextToLinesW(hdc, splitLine, textW, 2, &splitTrunc);
+            int splitTop = y;
+            for (size_t li = 0; li < splitLines.size(); ++li) {
+                if (y + metaH > cardBot) {
+                    splitTrunc = true;
+                    break;
+                }
+                bool isLastDrawn = (li + 1 == splitLines.size()) || (y + metaH * 2 > cardBot);
+                RECT spRc = { x, y, r, y + metaH };
+                UINT spFlags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+                if ((splitTrunc || li + 1 < splitLines.size()) && isLastDrawn) {
+                    spFlags |= DT_END_ELLIPSIS;
+                    if (li + 1 < splitLines.size()) splitTrunc = true;
+                }
+                DrawTextW(hdc, splitLines[li].c_str(), -1, &spRc, spFlags);
+                y += metaH;
+                if (isLastDrawn && li + 1 < splitLines.size()) break;
+            }
+            if (splitTrunc && host_.tooltip) {
+                host_.tooltip->RegisterRect({ x, splitTop, r, y }, splitLine);
+            }
+            y += compact ? res.S(2) : res.S(3);
+        }
+    }
+
+    // 7. 连接数 / 失败数
+    if ((inspector_.connCount > 0 || inspector_.failCount > 0) && y + metaH <= cardBot) {
         SelectObject(hdc, inspector_.failCount > 0 ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, inspector_.failCount > 0 ? pal.dangerFg : pal.textSecondary);
         std::wstring cmText = inspector_.failCount > 0
             ? Localization::F2W("Inspector.ConnMetrics", std::to_wstring(std::max(inspector_.connCount, inspector_.failCount)), std::to_wstring(inspector_.failCount))
             : Localization::F1W("Inspector.ConnMetricsOnly", std::to_wstring(inspector_.connCount));
-        RECT cmRc = { x, y, r, y + res.S(21) };
+        RECT cmRc = { x, y, r, y + metaH };
         DrawTextW(hdc, cmText.c_str(), -1, &cmRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        y += res.S(25);
-    } else {
-        y += res.S(2);
-    }
-
-    // 摘要下方全部空间归属可滚动取证细分视口（操作按钮已迁移至左半区底部）
-    g.DrawLine(&sepPen, static_cast<float>(x), static_cast<float>(y), static_cast<float>(r), static_cast<float>(y));
-    y += res.S(6);
-
-    int scrollBottom = rcInspectorCard_.bottom - res.S(10);
-    rcInspScrollArea_ = { rcInspectorCard_.left + res.S(2), y, rcInspectorCard_.right - res.S(2), std::max(y, scrollBottom) };
-    int vpH = std::max(0, static_cast<int>(rcInspScrollArea_.bottom - rcInspScrollArea_.top));
-
-    // =========================================================================
-    // 中间可滚动主体区：异常与拦截记录 + 接入端口 + 完整出站分布 + 主要目标
-    // =========================================================================
-    if (vpH > res.S(24)) {
-        int contentR = r - res.S(6); // 为右侧 4px 细滚动条预留间距
-        int cardPadX = res.S(10);
-
-        auto eventCardHeight = [&](const ConnectionEventRow& ev) {
-            bool isErr = (ev.eventKind == "DIAL_ERROR" || ev.eventKind == "RELAY_ERROR");
-            return isErr ? res.S(98) : res.S(78);
-        };
-
-        // 先计算总内容高度以准确约束 inspScrollY_
-        int calcH = res.S(6);
-        if (!inspector_.recentEvents.empty()) {
-            calcH += res.S(28) + res.S(16);
-            for (const auto& ev : inspector_.recentEvents) {
-                calcH += eventCardHeight(ev) + res.S(6);
-            }
-        }
-        bool showInbounds = false;
-        for (const auto& ir : inspector_.inboundRows) {
-            if (ir.name != "<direct/legacy>") { showInbounds = true; break; }
-        }
-        if (showInbounds) {
-            calcH += res.S(26) + static_cast<int>(inspector_.inboundRows.size()) * res.S(26) + res.S(16);
-        }
-        if (!inspector_.outboundRows.empty()) {
-            calcH += res.S(30) + static_cast<int>(inspector_.outboundRows.size()) * res.S(64) + res.S(16);
-        }
-        if (!inspector_.relatedRows.empty()) {
-            calcH += res.S(28) + static_cast<int>(inspector_.relatedRows.size()) * res.S(76) + res.S(8);
-        }
-        inspContentH_ = calcH;
-        ClampInspectorScroll();
-
-        // 预计算右侧细分条目内联「按此筛选」胶囊宽度（纯文字居中）
-        std::wstring filterLbl = Localization::TW("Inspector.BtnDrill");
-        SelectObject(hdc, res.fontBadge);
-        SIZE flSz{};
-        GetTextExtentPoint32W(hdc, filterLbl.c_str(), static_cast<int>(filterLbl.size()), &flSz);
-        int inlineBtnW = std::max<int>(res.S(68), static_cast<int>(flSz.cx) + res.S(18));
-        int inlineBtnH = res.S(24);
-
-        auto drawInlineFilterBtn = [&](const RECT& brc, bool btnHov) {
-            Gdiplus::Color bg = btnHov ? ToGpColor(acc.base) : Gdiplus::Color(0, 0, 0, 0);
-            COLORREF bd = acc.base;
-            COLORREF fg = btnHov ? RGB(255, 255, 255) : acc.base;
-            DrawRoundRectAA(g, brc, res.Sf(4.0f), bg, ToGpColor(bd), 1.0f);
-            SelectObject(hdc, res.fontBadge);
-            SetTextColor(hdc, fg);
-            RECT tr = { brc.left + res.S(4), brc.top, brc.right - res.S(4), brc.bottom };
-            DrawTextW(hdc, filterLbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        };
-
-        int savedDc = SaveDC(hdc);
-        IntersectClipRect(hdc, rcInspScrollArea_.left, rcInspScrollArea_.top, rcInspScrollArea_.right, rcInspScrollArea_.bottom);
-        Gdiplus::GraphicsState gState = g.Save();
-        g.SetClip(Gdiplus::Rect(
-            rcInspScrollArea_.left,
-            rcInspScrollArea_.top,
-            rcInspScrollArea_.right - rcInspScrollArea_.left,
-            rcInspScrollArea_.bottom - rcInspScrollArea_.top));
-
-        int cy = rcInspScrollArea_.top + res.S(6) - inspScrollY_;
-
-        // --- 模块 0：连接时间线（精确到秒的正常连接、亚秒短连、拦截与失败记录；旧数据自动回退小时时段） ---
-        if (!inspector_.recentEvents.empty()) {
-            SelectObject(hdc, res.fontSmallBold);
-            SetTextColor(hdc, EqualsIgnoreCase(host_.state->scope, "ERROR") ? pal.dangerFg : pal.textSecondary);
-            std::wstring evHdr = Localization::TW("Inspector.ConnectionTimeline") + L" (" + std::to_wstring(inspector_.recentEvents.size()) + L")";
-            RECT eh = { x, cy, contentR, cy + res.S(20) };
-            DrawTextW(hdc, evHdr.c_str(), -1, &eh, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            cy += res.S(26);
-
-            for (const auto& ev : inspector_.recentEvents) {
-                bool isErr = (ev.eventKind == "DIAL_ERROR" || ev.eventKind == "RELAY_ERROR");
-                bool isRej = (ev.eventKind == "REJECT");
-                bool isHist = (ev.eventKind == "HOURLY_HIST");
-                int cardH = eventCardHeight(ev);
-                RECT cardRc = { x, cy, contentR, cy + cardH };
-                if (cardRc.bottom >= rcInspScrollArea_.top && cardRc.top <= rcInspScrollArea_.bottom) {
-                    COLORREF cardBg = pal.bgSurfaceAlt;
-                    COLORREF cardBd = isErr ? pal.dangerBorder : pal.hairline;
-                    DrawRoundRectAA(g, cardRc, res.Sf(5.0f), ToGpColor(cardBg), ToGpColor(cardBd), 1.0f);
-
-                    int innerL = cardRc.left + cardPadX;
-                    int innerR = cardRc.right - cardPadX;
-
-                    // 第 1 行：精确时间戳（左）+ 空心状态徽标（中）+ 协议标签（右）
-                    std::wstring tsTxt = FormatEventTimeShortW(ev.timestampEpoch, isHist);
-                    SelectObject(hdc, res.fontMono ? res.fontMono : res.fontSmall);
-                    SIZE tsz{};
-                    GetTextExtentPoint32W(hdc, tsTxt.c_str(), static_cast<int>(tsTxt.size()), &tsz);
-                    int tsW = static_cast<int>(tsz.cx) + res.S(4);
-                    SetTextColor(hdc, pal.textPrimary);
-                    RECT tsRc = { innerL, cy + res.S(6), innerL + tsW, cy + res.S(26) };
-                    DrawTextW(hdc, tsTxt.c_str(), -1, &tsRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-                    std::wstring kindTxt;
-                    COLORREF badgeBd = pal.seriesProxy;
-                    COLORREF badgeFg = pal.seriesProxy;
-                    if (ev.eventKind == "DIAL_ERROR") {
-                        kindTxt = Localization::TW("Event.Kind.DialError");
-                        badgeBd = pal.dangerBorder;
-                        badgeFg = pal.dangerFg;
-                    } else if (ev.eventKind == "RELAY_ERROR") {
-                        kindTxt = Localization::TW("Event.Kind.RelayError");
-                        badgeBd = pal.dangerBorder;
-                        badgeFg = pal.dangerFg;
-                    } else if (isRej) {
-                        kindTxt = Localization::TW("Event.Kind.Reject");
-                        badgeBd = pal.dangerBorder;
-                        badgeFg = pal.seriesReject;
-                    } else if (isHist) {
-                        kindTxt = Localization::TW("Event.Kind.HourlyHist");
-                        badgeBd = pal.borderStrong;
-                        badgeFg = pal.textSecondary;
-                    } else {
-                        if (EqualsIgnoreCase(ev.trafficType, "DIRECT")) {
-                            kindTxt = Localization::TW("Toolbar.Scope.Direct");
-                            badgeBd = pal.seriesDirect;
-                            badgeFg = pal.seriesDirect;
-                        } else if (EqualsIgnoreCase(ev.trafficType, "SYSTEM")) {
-                            kindTxt = Localization::TW("Toolbar.Scope.System");
-                            badgeBd = pal.seriesSystem;
-                            badgeFg = pal.seriesSystem;
-                        } else if (EqualsIgnoreCase(ev.trafficType, "REJECT")) {
-                            kindTxt = Localization::TW("Toolbar.Scope.Reject");
-                            badgeBd = pal.dangerBorder;
-                            badgeFg = pal.seriesReject;
-                        } else {
-                            kindTxt = Localization::TW("Toolbar.Scope.Proxy");
-                            badgeBd = pal.seriesProxy;
-                            badgeFg = pal.seriesProxy;
-                        }
-                    }
-
-                    std::wstring protoTxt = L"[" + Utf8ToWide(ev.protocol.empty() ? "TCP" : ev.protocol) + L"]";
-                    SelectObject(hdc, res.fontSmall);
-                    SIZE psz{};
-                    GetTextExtentPoint32W(hdc, protoTxt.c_str(), static_cast<int>(protoTxt.size()), &psz);
-                    int protoW = std::max(res.S(40), static_cast<int>(psz.cx) + res.S(4));
-                    RECT pRc = { innerR - protoW, cy + res.S(6), innerR, cy + res.S(26) };
-
-                    SelectObject(hdc, res.fontBadge);
-                    SIZE ksz{};
-                    GetTextExtentPoint32W(hdc, kindTxt.c_str(), static_cast<int>(kindTxt.size()), &ksz);
-                    int badgeW = static_cast<int>(ksz.cx) + res.S(16);
-                    int badgeL = tsRc.right + res.S(6);
-                    int badgeMaxR = pRc.left - res.S(6);
-                    RECT bRc = { badgeL, cy + res.S(6), std::min<int>(badgeMaxR, badgeL + badgeW), cy + res.S(26) };
-                    if (bRc.right > bRc.left + res.S(16)) {
-                        DrawRoundRectAA(g, bRc, res.Sf(4.0f), Gdiplus::Color(0, 0, 0, 0), ToGpColor(badgeBd), 1.0f);
-                        SetTextColor(hdc, badgeFg);
-                        DrawTextW(hdc, kindTxt.c_str(), -1, &bRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                    }
-
-                    SelectObject(hdc, res.fontSmall);
-                    SetTextColor(hdc, pal.textMuted);
-                    DrawTextW(hdc, protoTxt.c_str(), -1, &pRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-                    // 第 2 行：来源进程/设备 → 目标域名:端口 (解析 IP)
-                    std::string srcLabel = ev.process;
-                    if (srcLabel.empty() || srcLabel == "<system/unknown>") {
-                        ClientKind ck = LanDeviceService::ClassifyClient(ev.sourceIp);
-                        if (ck != ClientKind::Local) srcLabel = LanDeviceService::FormatClientDisplay(ev.sourceIp, false);
-                        else srcLabel = "<system/unknown>";
-                    } else if (LanDeviceService::IsRemoteProcessTag(srcLabel)) {
-                        srcLabel = LanDeviceService::FormatClientDisplay(LanDeviceService::ExtractIpFromRemoteProcessTag(srcLabel), false);
-                    }
-                    std::string dstLabel = ev.host.empty() ? ev.destIp : ev.host;
-                    if (ev.destPort > 0) dstLabel += ":" + std::to_string(ev.destPort);
-                    if (!ev.destIp.empty() && !ev.host.empty() && !EqualsIgnoreCase(ev.destIp, ev.host)) {
-                        dstLabel += " (" + ev.destIp + ")";
-                    }
-                    std::string flowLine = srcLabel + " → " + dstLabel;
-                    SelectObject(hdc, res.fontSmall);
-                    RECT fRc = { innerL, cy + res.S(31), innerR, cy + res.S(50) };
-                    DrawHighlightedTextMultiW(hdc, Utf8ToWide(flowLine), hlKws, fRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.textPrimary, res.dpi, false);
-
-                    // 第 3 行：命中规则 → 出站策略（附接入方式或历史时段字节摘要）
-                    std::string routeLine = ev.rule + " → " + ev.outbound;
-                    if (!isErr && !isRej && !ev.errorReason.empty()) {
-                        routeLine += " · " + ev.errorReason;
-                    }
-                    SelectObject(hdc, res.fontSmall);
-                    RECT mRc = { innerL, cy + res.S(52), innerR, cy + res.S(71) };
-                    DrawHighlightedTextMultiW(hdc, Utf8ToWide(routeLine), hlKws, mRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, isRej ? pal.seriesReject : pal.textSecondary, res.dpi, false);
-
-                    // 第 4 行（仅异常记录）：原始错误原因
-                    if (isErr && !ev.errorReason.empty()) {
-                        SelectObject(hdc, res.fontSmall);
-                        RECT eRc = { innerL, cy + res.S(73), innerR, cy + res.S(92) };
-                        DrawHighlightedTextMultiW(hdc, Utf8ToWide(ev.errorReason), hlKws, eRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.dangerFg, res.dpi, false);
-                    }
-                }
-                cy += cardH + res.S(6);
-            }
-            cy += res.S(6);
-            g.DrawLine(&sepPen, static_cast<float>(x), static_cast<float>(cy), static_cast<float>(contentR), static_cast<float>(cy));
-            cy += res.S(10);
-        }
-
-        // --- 模块 1：接入方式与端口 ---
-        if (showInbounds) {
-            SelectObject(hdc, res.fontSmallBold);
-            SetTextColor(hdc, pal.textSecondary);
-            RECT ih = { x, cy, contentR, cy + res.S(20) };
-            DrawTextW(hdc, Localization::TW("Inspector.Inbounds").c_str(), -1, &ih, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            cy += res.S(24);
-            for (const auto& ir : inspector_.inboundRows) {
-                if (cy + res.S(26) >= rcInspScrollArea_.top && cy <= rcInspScrollArea_.bottom) {
-                    SelectObject(hdc, res.fontSmall);
-                    RECT nl = { x, cy, contentR - res.S(126), cy + res.S(24) };
-                    DrawHighlightedTextMultiW(hdc, Utf8ToWide(ir.name), hlKws, nl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.textBody, res.dpi, false);
-                    SetTextColor(hdc, pal.textSecondary);
-                    RECT vl = { contentR - res.S(126), cy, contentR, cy + res.S(24) };
-                    std::wstring vt = FormatSharePercentW(ir.sharePercent) + L" · " + FormatBytesW(ir.TotalBytes());
-                    DrawTextW(hdc, vt.c_str(), -1, &vl, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-                }
-                cy += res.S(26);
-            }
-            cy += res.S(6);
-            g.DrawLine(&sepPen, static_cast<float>(x), static_cast<float>(cy), static_cast<float>(contentR), static_cast<float>(cy));
-            cy += res.S(10);
-        }
-
-        // --- 模块 2：完整出站分布（全量展示、可滚轮滑动、点击联动筛选下方目标） ---
-        if (!inspector_.outboundRows.empty()) {
-            int clrW = 0;
-            std::wstring clrTxt;
-            if (!inspector_.selectedOutboundFilter.empty()) {
-                clrTxt = Localization::TW("Inspector.FilterAll");
-                SelectObject(hdc, res.fontSmall);
-                SIZE csz{};
-                GetTextExtentPoint32W(hdc, clrTxt.c_str(), static_cast<int>(clrTxt.size()), &csz);
-                clrW = static_cast<int>(csz.cx) + res.S(18);
-            }
-            SelectObject(hdc, res.fontSmallBold);
-            SetTextColor(hdc, pal.textSecondary);
-            std::wstring obHdr = Localization::TW("Inspector.Outbounds") + L" (" + std::to_wstring(inspector_.outboundRows.size()) + L")";
-            RECT oh = { x, cy, contentR - (clrW > 0 ? (clrW + res.S(8)) : 0), cy + res.S(22) };
-            DrawTextW(hdc, obHdr.c_str(), -1, &oh, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-            if (clrW > 0) {
-                RECT cr = { contentR - clrW, cy, contentR, cy + res.S(22) };
-                if (cr.bottom >= rcInspScrollArea_.top && cr.top <= rcInspScrollArea_.bottom) {
-                    rcInspClearOutbound_ = cr;
-                    DrawRoundRectAA(g, cr, res.Sf(4.0f),
-                        hoveredInspClearOb_ ? ToGpColor(pal.bgHover) : Gdiplus::Color(0, 0, 0, 0),
-                        ToGpColor(acc.base), 1.0f);
-                    SelectObject(hdc, res.fontSmall);
-                    SetTextColor(hdc, acc.base);
-                    DrawTextW(hdc, clrTxt.c_str(), -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-            }
-            cy += res.S(28);
-
-            int64_t maxOb = 1;
-            int64_t maxObCnt = 1;
-            for (const auto& r0 : inspector_.outboundRows) {
-                maxOb = std::max(maxOb, r0.TotalBytes());
-                maxObCnt = std::max(maxObCnt, std::max(r0.failCount, r0.connCount));
-            }
-            for (size_t i = 0; i < inspector_.outboundRows.size(); ++i) {
-                const auto& ob = inspector_.outboundRows[i];
-                RECT rowRc = { x, cy, contentR, cy + res.S(58) };
-                if (rowRc.bottom >= rcInspScrollArea_.top && rowRc.top <= rcInspScrollArea_.bottom) {
-                    bool isSel = !inspector_.selectedOutboundFilter.empty() && EqualsIgnoreCase(inspector_.selectedOutboundFilter, ob.name);
-                    bool isHov = (hoveredInspOutbound_ == static_cast<int>(i));
-                    bool showBtn = (isSel || isHov);
-
-                    int innerL = rowRc.left + cardPadX;
-                    int innerR = rowRc.right - cardPadX;
-
-                    RECT btnRc{};
-                    if (showBtn) {
-                        btnRc = { innerR - inlineBtnW, cy + res.S(29), innerR, cy + res.S(29) + inlineBtnH };
-                    }
-                    RECT hitRow = rowRc;
-                    hitRow.top = std::max(hitRow.top, rcInspScrollArea_.top);
-                    hitRow.bottom = std::min(hitRow.bottom, rcInspScrollArea_.bottom);
-                    RECT hitBtn = btnRc;
-                    if (showBtn) {
-                        hitBtn.top = std::max(hitBtn.top, rcInspScrollArea_.top);
-                        hitBtn.bottom = std::min(hitBtn.bottom, rcInspScrollArea_.bottom);
-                        if (hitBtn.bottom <= hitBtn.top) hitBtn = {};
-                    }
-                    inspOutboundHits_.push_back({ hitRow, hitBtn, static_cast<int>(i) });
-
-                    COLORREF semCol = OutboundSemanticColor(ob.name, pal);
-                    if (isSel) {
-                        DrawRoundRectAA(g, rowRc, res.Sf(5.0f), ToGpColor(pal.bgSurface), ToGpColor(acc.base), 1.15f);
-                    } else if (isHov) {
-                        DrawRoundRectAA(g, rowRc, res.Sf(5.0f), ToGpColor(pal.bgHover), ToGpColor(pal.borderStrong), 1.0f);
-                    } else {
-                        DrawRoundRectAA(g, rowRc, res.Sf(5.0f), ToGpColor(pal.bgSurfaceAlt), ToGpColor(pal.hairline), 1.0f);
-                    }
-
-                    // 第 1 行：完整节点名称 + 占比/流量（不与按钮竞争宽度）
-                    int valW = res.S(130);
-                    int dSz = res.S(7);
-                    Gdiplus::SolidBrush dBr(ToGpColor(semCol));
-                    g.FillEllipse(&dBr, innerL, cy + res.S(6) + (res.S(20) - dSz) / 2, dSz, dSz);
-
-                    SelectObject(hdc, isSel ? res.fontSmallBold : res.fontSmall);
-                    RECT nr = { innerL + dSz + res.S(7), cy + res.S(6), std::max<int>(innerL + dSz + res.S(24), innerR - valW), cy + res.S(26) };
-                    DrawHighlightedTextMultiW(hdc, Utf8ToWide(ob.name), hlKws, nr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, isSel ? acc.base : pal.textPrimary, res.dpi, isSel);
-
-                    SelectObject(hdc, res.fontSmall);
-                    SetTextColor(hdc, (ob.TotalBytes() <= 0 && ob.failCount > 0) ? pal.dangerFg : pal.textSecondary);
-                    std::wstring vt = (ob.TotalBytes() > 0)
-                        ? (FormatSharePercentW(ob.sharePercent) + L" · " + FormatBytesW(ob.TotalBytes()))
-                        : FormatUsageOrEventLabelW(0, ob.connCount, ob.failCount);
-                    RECT vr = { nr.right + res.S(4), cy + res.S(6), innerR, cy + res.S(26) };
-                    if (vr.right > vr.left + res.S(20)) {
-                        DrawTextW(hdc, vt.c_str(), -1, &vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                    }
-
-                    // 第 2 行：进度条（左侧）+ 内联「按此筛选」胶囊按钮（悬浮/选中时右侧呈现）
-                    int barRight = showBtn ? std::max<int>(innerL + res.S(24), btnRc.left - res.S(10)) : innerR;
-                    int barSpan = std::max<int>(1, barRight - innerL);
-                    double obRatio = (ob.TotalBytes() > 0)
-                        ? (static_cast<double>(ob.TotalBytes()) / static_cast<double>(maxOb))
-                        : (static_cast<double>(ob.failCount > 0 ? ob.failCount : ob.connCount) / static_cast<double>(maxObCnt));
-                    int obW = static_cast<int>(std::round(barSpan * std::clamp(obRatio, 0.0, 1.0)));
-                    RECT oTrack = { innerL, cy + res.S(39), barRight, cy + res.S(44) };
-                    DrawRoundRectAA(g, oTrack, res.Sf(2.5f), ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-                    if (obW > 0) {
-                        COLORREF obBarCol = (ob.TotalBytes() <= 0 && ob.failCount > 0) ? pal.dangerFg : semCol;
-                        RECT oFill = { innerL, cy + res.S(39), std::min<int>(barRight, innerL + std::max<int>(res.S(4), obW)), cy + res.S(44) };
-                        DrawRoundRectAA(g, oFill, res.Sf(2.5f), ToGpColor(obBarCol), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-                    }
-
-                    if (showBtn) {
-                        drawInlineFilterBtn(btnRc, isHov && hoveredInspOutboundBtn_);
-                    }
-                }
-                cy += res.S(64);
-            }
-            cy += res.S(6);
-            g.DrawLine(&sepPen, static_cast<float>(x), static_cast<float>(cy), static_cast<float>(contentR), static_cast<float>(cy));
-            cy += res.S(10);
-        }
-
-        // --- 模块 3：融合直连/分流去向的主要目标域名 / IP / 关联实体（Top 20，支持单击选中、按此筛选按钮、双击与右键） ---
-        if (!inspector_.relatedRows.empty()) {
-            SelectObject(hdc, res.fontSmallBold);
-            SetTextColor(hdc, pal.textSecondary);
-            std::wstring relHdr = inspector_.relatedTitle;
-            if (!inspector_.selectedOutboundFilter.empty()) {
-                relHdr += L" · " + Localization::F1W("Inspector.FilterByOutbound", Utf8ToWide(inspector_.selectedOutboundFilter));
-            }
-            RECT rl = { x, cy, contentR, cy + res.S(20) };
-            DrawTextW(hdc, relHdr.c_str(), -1, &rl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            cy += res.S(26);
-
-            int64_t maxRel = 1;
-            int64_t maxRelCnt = 1;
-            for (const auto& r0 : inspector_.relatedRows) {
-                maxRel = std::max(maxRel, r0.TotalBytes());
-                maxRelCnt = std::max(maxRelCnt, std::max(r0.failCount, r0.connCount));
-            }
-            for (size_t i = 0; i < inspector_.relatedRows.size(); ++i) {
-                const auto& row = inspector_.relatedRows[i];
-                RECT rowRc = { x, cy, contentR, cy + res.S(70) };
-                if (rowRc.bottom >= rcInspScrollArea_.top && rowRc.top <= rcInspScrollArea_.bottom) {
-                    bool isSel = (selectedInspRelated_ == static_cast<int>(i));
-                    bool isHov = (hoveredInspRelated_ == static_cast<int>(i));
-                    bool showBtn = (isSel || isHov);
-
-                    int innerL = rowRc.left + cardPadX;
-                    int innerR = rowRc.right - cardPadX;
-                    int innerW = std::max<int>(res.S(40), innerR - innerL);
-
-                    RECT btnRc{};
-                    if (showBtn) {
-                        btnRc = { innerR - inlineBtnW, cy + res.S(31), innerR, cy + res.S(31) + inlineBtnH };
-                    }
-                    RECT hitRow = rowRc;
-                    hitRow.top = std::max(hitRow.top, rcInspScrollArea_.top);
-                    hitRow.bottom = std::min(hitRow.bottom, rcInspScrollArea_.bottom);
-                    RECT hitBtn = btnRc;
-                    if (showBtn) {
-                        hitBtn.top = std::max(hitBtn.top, rcInspScrollArea_.top);
-                        hitBtn.bottom = std::min(hitBtn.bottom, rcInspScrollArea_.bottom);
-                        if (hitBtn.bottom <= hitBtn.top) hitBtn = {};
-                    }
-                    inspRelatedHits_.push_back({ hitRow, hitBtn, static_cast<int>(i) });
-
-                    if (isSel) {
-                        DrawRoundRectAA(g, rowRc, res.Sf(5.0f), ToGpColor(pal.bgSurface), ToGpColor(acc.base), 1.2f);
-                    } else if (isHov) {
-                        DrawRoundRectAA(g, rowRc, res.Sf(5.0f), ToGpColor(pal.bgHover), ToGpColor(pal.borderStrong), 1.0f);
-                    } else {
-                        DrawRoundRectAA(g, rowRc, res.Sf(5.0f), ToGpColor(pal.bgSurfaceAlt), ToGpColor(pal.hairline), 1.0f);
-                    }
-
-                    // 第 1 行：目标名称 + 总流量
-                    std::wstring dispName = (inspector_.relatedDim == "client")
-                        ? Utf8ToWide(LanDeviceService::FormatClientDisplay(row.name, false))
-                        : Utf8ToWide(row.name);
-                    SelectObject(hdc, isSel ? res.fontMedium : res.fontRegular);
-                    RECT nr = { innerL, cy + res.S(7), innerR - res.S(94), cy + res.S(29) };
-                    DrawHighlightedTextMultiW(hdc, dispName, hlKws, nr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, isSel ? acc.base : pal.textPrimary, res.dpi, isSel);
-
-                    SelectObject(hdc, res.fontSmall);
-                    SetTextColor(hdc, pal.textSecondary);
-                    RECT vr = { innerR - res.S(94), cy + res.S(7), innerR, cy + res.S(29) };
-                    DrawTextW(hdc, FormatUsageOrEventLabelW(row.TotalBytes(), row.connCount, row.failCount).c_str(), -1, &vr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-
-                    // 第 2 行：直连 / 代理分流节点徽标 + 右侧内联「按此筛选」按钮
-                    RouteBadgeInfo rb = BuildRouteBadge(
-                        row.proxyBytes, row.directBytes, row.systemBytes, row.rejectBytes,
-                        row.primaryOutbound, row.outboundSummary, pal, row.connCount, row.failCount);
-                    int dSz = res.S(7);
-                    Gdiplus::SolidBrush dBr(ToGpColor(rb.dotColor));
-                    g.FillEllipse(&dBr, innerL, cy + res.S(33) + (res.S(20) - dSz) / 2, dSz, dSz);
-                    SelectObject(hdc, res.fontSmall);
-                    int badgeRight = showBtn ? (btnRc.left - res.S(8)) : innerR;
-                    RECT brRc = { innerL + dSz + res.S(6), cy + res.S(33), std::max<int>(innerL + dSz + res.S(24), badgeRight), cy + res.S(53) };
-                    DrawHighlightedTextMultiW(hdc, rb.text, hlKws, brRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, rb.textColor, res.dpi, isSel);
-
-                    if (showBtn) {
-                        drawInlineFilterBtn(btnRc, isHov && hoveredInspRelatedBtn_);
-                    }
-
-                    // 底部直连/代理融合分段进度条
-                    double relRatio = (row.TotalBytes() > 0)
-                        ? (static_cast<double>(row.TotalBytes()) / static_cast<double>(maxRel))
-                        : (static_cast<double>(row.failCount > 0 ? row.failCount : row.connCount) / static_cast<double>(maxRelCnt));
-                    int rw = static_cast<int>(std::round(innerW * std::clamp(relRatio, 0.0, 1.0)));
-                    RECT rTrack = { innerL, cy + res.S(60), innerR, cy + res.S(64) };
-                    DrawRoundRectAA(g, rTrack, res.Sf(2.0f), ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-                    if (rw > 0) {
-                        int fillW = std::max<int>(res.S(4), std::min<int>(innerW, rw));
-                        int64_t rTot = row.proxyBytes + row.directBytes + row.systemBytes + row.rejectBytes;
-                        if (rTot > 0 && row.proxyBytes > 0 && row.directBytes > 0) {
-                            int pw = std::max(2, static_cast<int>(std::round(fillW * (static_cast<double>(row.proxyBytes) / static_cast<double>(rTot)))));
-                            if (pw > fillW - 2) pw = fillW - 2;
-                            Gdiplus::SolidBrush bp(ToGpColor(pal.seriesProxy));
-                            Gdiplus::SolidBrush bd(ToGpColor(pal.seriesDirect));
-                            g.FillRectangle(&bp, innerL, cy + res.S(60), pw, res.S(4));
-                            g.FillRectangle(&bd, innerL + pw, cy + res.S(60), fillW - pw, res.S(4));
-                        } else {
-                            COLORREF fillCol = rb.dotColor;
-                            RECT rFill = { innerL, cy + res.S(60), innerL + fillW, cy + res.S(64) };
-                            DrawRoundRectAA(g, rFill, res.Sf(2.0f), ToGpColor(fillCol), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-                        }
-                    }
-                }
-                cy += res.S(76);
-            }
-        }
-
-        g.Restore(gState);
-        RestoreDC(hdc, savedDc);
-
-        // 若内容超出视口高度，在右侧绘制现代细长滚动条滑块
-        if (inspContentH_ > vpH && vpH > res.S(20)) {
-            int sbW = res.S(4);
-            int sbX = rcInspectorCard_.right - res.S(7);
-            int sbTop = rcInspScrollArea_.top + res.S(4);
-            int sbH = vpH - res.S(8);
-            int thumbH = std::max(res.S(24), static_cast<int>(std::round(static_cast<double>(sbH) * vpH / static_cast<double>(inspContentH_))));
-            int maxScroll = std::max(1, inspContentH_ - vpH);
-            int thumbY = sbTop + static_cast<int>(std::round(static_cast<double>(sbH - thumbH) * inspScrollY_ / static_cast<double>(maxScroll)));
-            RECT thumbRc = { sbX, thumbY, sbX + sbW, thumbY + thumbH };
-            DrawRoundRectAA(g, thumbRc, res.Sf(2.0f), ToGpColor(pal.borderStrong), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-        }
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, cmText, cmRc);
     }
 
     SelectObject(hdc, oldF);
@@ -4108,61 +4432,6 @@ void AnalyticsView::ApplyFilterForRow(int rowIdx) {
     RequestDbRefresh();
 }
 
-void AnalyticsView::FilterByRelatedItem(int relIdx) {
-    if (!inspector_.valid || relIdx < 0 || relIdx >= static_cast<int>(inspector_.relatedRows.size())) return;
-    const auto& row = inspector_.relatedRows[relIdx];
-    DrillFilter df = host_.state->drill;
-    if (inspector_.relatedDim == "host") {
-        df.host = row.name;
-    } else if (inspector_.relatedDim == "process") {
-        df.process = row.name;
-    } else if (inspector_.relatedDim == "client") {
-        df.sourceIp = row.name;
-    }
-    host_.state->drill = df;
-    RelayoutAndRepaintMaster(false, false);
-    RequestDbRefresh();
-}
-
-void AnalyticsView::FilterByOutboundItem(int obIdx) {
-    if (!inspector_.valid || obIdx < 0 || obIdx >= static_cast<int>(inspector_.outboundRows.size())) return;
-    host_.state->drill.outbound = inspector_.outboundRows[obIdx].name;
-    RelayoutAndRepaintMaster(false, false);
-    RequestDbRefresh();
-}
-
-RowActionTarget AnalyticsView::BuildOutboundRowTarget(int obIdx) const {
-    RowActionTarget t;
-    if (!inspector_.valid || obIdx < 0 || obIdx >= static_cast<int>(inspector_.outboundRows.size())) return t;
-    t.preferredDimension = "outbound";
-    t.primaryName = inspector_.outboundRows[obIdx].name;
-    t.outbound = inspector_.outboundRows[obIdx].name;
-    return t;
-}
-
-RowActionTarget AnalyticsView::BuildRelatedRowTarget(int relIdx) const {
-    RowActionTarget t;
-    if (!inspector_.valid || relIdx < 0 || relIdx >= static_cast<int>(inspector_.relatedRows.size())) return t;
-    const auto& row = inspector_.relatedRows[relIdx];
-    t.preferredDimension = inspector_.relatedDim;
-    t.primaryName = row.name;
-    if (!inspector_.selectedOutboundFilter.empty()) t.outbound = inspector_.selectedOutboundFilter;
-    else if (!row.primaryOutbound.empty()) t.outbound = row.primaryOutbound;
-
-    if (inspector_.relatedDim == "host") {
-        t.host = row.name;
-    } else if (inspector_.relatedDim == "process") {
-        t.process = row.name;
-        if (LanDeviceService::IsRemoteProcessTag(row.name)) {
-            t.sourceIp = LanDeviceService::ExtractIpFromRemoteProcessTag(row.name);
-            t.preferredDimension = "client";
-        }
-    } else if (inspector_.relatedDim == "client") {
-        t.sourceIp = row.name;
-    }
-    return t;
-}
-
 RowActionTarget AnalyticsView::BuildRowTarget(int rowIdx) const {
     RowActionTarget t;
     if (dataIsTree_) {
@@ -4226,13 +4495,33 @@ bool AnalyticsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
     if (!hdr) return false;
     if (hdr->hwndFrom == lvRoute_) {
         const auto& rows = ActiveRouteRows();
+        int rightTab = CurrentRightTab();
+        auto parseInboundPort = [](const std::string& name) -> std::optional<int> {
+            auto pos = name.rfind(':');
+            if (pos == std::string::npos || pos + 1 >= name.size()) return std::nullopt;
+            try {
+                int p = std::stoi(name.substr(pos + 1));
+                if (p > 0 && p <= 65535) return p;
+            } catch (...) {}
+            return std::nullopt;
+        };
         if (hdr->code == LVN_GETDISPINFOW) {
             auto* di = reinterpret_cast<const NMLVDISPINFOW*>(hdr);
             int idx = di->item.iItem;
             if (idx >= 0 && idx < static_cast<int>(rows.size()) && (di->item.mask & LVIF_TEXT)) {
                 const auto& r = rows[idx];
+                bool isProcTab = (rightTab == 1 && inspector_.valid && inspector_.relatedDim == "process");
+                bool isClientTab = (rightTab == 1 && inspector_.valid && inspector_.relatedDim == "client");
                 switch (di->item.iSubItem) {
-                    case 0: dispBuf_ = Utf8ToWide(r.name); break;
+                    case 0:
+                        if (isClientTab) {
+                            dispBuf_ = Utf8ToWide(LanDeviceService::FormatClientDisplay(r.name, false));
+                        } else if (isProcTab && LanDeviceService::IsRemoteProcessTag(r.name)) {
+                            dispBuf_ = Utf8ToWide(LanDeviceService::FormatClientDisplay(LanDeviceService::ExtractIpFromRemoteProcessTag(r.name), false));
+                        } else {
+                            dispBuf_ = Utf8ToWide(r.name);
+                        }
+                        break;
                     case 1: dispBuf_ = FormatUsageOrEventLabelW(r.TotalBytes(), r.connCount, r.failCount); break;
                     case 2: dispBuf_ = FormatSharePercentW(r.sharePercent); break;
                     default: dispBuf_.clear(); break;
@@ -4249,13 +4538,29 @@ bool AnalyticsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
         if (hdr->code == NM_DBLCLK) {
             int sel = ListView_GetNextItem(lvRoute_, -1, LVNI_SELECTED);
             if (sel >= 0 && sel < static_cast<int>(rows.size())) {
-                if (host_.state->overviewShowHosts) {
-                    host_.state->drill.host = rows[sel].name;
-                } else {
+                bool applied = false;
+                if (rightTab == 0) {
                     host_.state->drill.outbound = rows[sel].name;
+                    applied = true;
+                } else if (rightTab == 1) {
+                    if (inspector_.valid && inspector_.relatedDim == "process") {
+                        host_.state->drill.process = rows[sel].name;
+                    } else if (inspector_.valid && inspector_.relatedDim == "client") {
+                        host_.state->drill.sourceIp = rows[sel].name;
+                    } else {
+                        host_.state->drill.host = rows[sel].name;
+                    }
+                    applied = true;
+                } else if (rightTab == 2) {
+                    if (auto port = parseInboundPort(rows[sel].name)) {
+                        host_.state->drill.inboundPort = *port;
+                        applied = true;
+                    }
                 }
-                Layout(bounds_);
-                RequestDbRefresh();
+                if (applied) {
+                    RelayoutAndRepaintMaster(false, false);
+                    RequestDbRefresh();
+                }
             }
             outResult = 0;
             return true;
@@ -4267,12 +4572,32 @@ bool AnalyticsView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
                 GetCursorPos(&pt);
                 RowActionTarget t;
                 t.primaryName = rows[sel].name;
-                if (host_.state->overviewShowHosts) {
-                    t.preferredDimension = "host";
-                    t.host = rows[sel].name;
-                } else {
+                if (rightTab == 0) {
                     t.preferredDimension = "outbound";
                     t.outbound = rows[sel].name;
+                } else if (rightTab == 1) {
+                    if (inspector_.valid && inspector_.relatedDim == "process") {
+                        t.process = rows[sel].name;
+                        if (LanDeviceService::IsRemoteProcessTag(rows[sel].name)) {
+                            t.sourceIp = LanDeviceService::ExtractIpFromRemoteProcessTag(rows[sel].name);
+                            t.preferredDimension = "client";
+                        } else {
+                            t.preferredDimension = "process";
+                        }
+                    } else if (inspector_.valid && inspector_.relatedDim == "client") {
+                        t.preferredDimension = "client";
+                        t.sourceIp = rows[sel].name;
+                    } else {
+                        t.preferredDimension = "host";
+                        t.host = rows[sel].name;
+                    }
+                } else if (rightTab == 2) {
+                    if (auto port = parseInboundPort(rows[sel].name)) {
+                        t.inboundPort = *port;
+                        t.preferredDimension = "inbound_port";
+                    } else {
+                        t.canDrill = false;
+                    }
                 }
                 host_.onShowRowContextMenu(t, pt);
             }
@@ -4633,14 +4958,34 @@ LRESULT AnalyticsView::OnRouteCustomDraw(NMLVCUSTOMDRAW* cd) {
             VirtualListView::GetSubItemRectFixed(lvRoute_, idx, cd->iSubItem, cellRc);
 
             auto hlKws = ActiveHighlightKeywordsW();
-            if (cd->iSubItem == 0 && !hlKws.empty()) {
+            int rightTab = CurrentRightTab();
+            bool isProcTab = (rightTab == 1 && inspector_.valid && inspector_.relatedDim == "process");
+            bool isClientTab = (rightTab == 1 && inspector_.valid && inspector_.relatedDim == "client");
+            if (cd->iSubItem == 0 && (isProcTab || isClientTab || !hlKws.empty())) {
                 VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
-                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, host_.res->fontRegular);
-                RECT tr = cellRc;
-                tr.left += host_.res->S(6);
-                tr.right -= host_.res->S(6);
-                DrawHighlightedTextMultiW(cd->nmcd.hdc, Utf8ToWide(r.name), hlKws, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.textPrimary, host_.res->dpi, selected);
-                SelectObject(cd->nmcd.hdc, oldF);
+                if (isProcTab) {
+                    HICON ico = host_.iconService->LookupOrQueue(r.name);
+                    std::wstring label = Utf8ToWide(LanDeviceService::IsRemoteProcessTag(r.name)
+                        ? LanDeviceService::FormatClientDisplay(LanDeviceService::ExtractIpFromRemoteProcessTag(r.name), false)
+                        : r.name);
+                    DrawProcessCellWithIconAA(cd->nmcd.hdc, cellRc, ico, label, host_.res->fontMedium, host_.res->dpi, false, false, false, hlKws, selected);
+                } else if (isClientTab) {
+                    ClientKind ck = LanDeviceService::ClassifyClient(r.name);
+                    COLORREF fg = (ck == ClientKind::Hotspot) ? pal.warnFg : (ck == ClientKind::Lan ? ThemeManager::Accent().base : pal.textPrimary);
+                    HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, ck != ClientKind::Local ? host_.res->fontMedium : host_.res->fontRegular);
+                    RECT tr = cellRc;
+                    tr.left += host_.res->S(8);
+                    tr.right -= host_.res->S(6);
+                    DrawHighlightedTextMultiW(cd->nmcd.hdc, Utf8ToWide(LanDeviceService::FormatClientDisplay(r.name, false)), hlKws, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, fg, host_.res->dpi, selected);
+                    SelectObject(cd->nmcd.hdc, oldF);
+                } else {
+                    HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, host_.res->fontRegular);
+                    RECT tr = cellRc;
+                    tr.left += host_.res->S(6);
+                    tr.right -= host_.res->S(6);
+                    DrawHighlightedTextMultiW(cd->nmcd.hdc, Utf8ToWide(r.name), hlKws, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.textPrimary, host_.res->dpi, selected);
+                    SelectObject(cd->nmcd.hdc, oldF);
+                }
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
@@ -4702,7 +5047,37 @@ void AnalyticsView::ShowLimitPopupMenu() {
 bool AnalyticsView::HandleMouseMove(POINT pt) {
     if (!visible_) return false;
     bool mDirty = false;
-    bool iDirty = false;
+
+    // 右上时间线滚动条滑块拖拽处理
+    if (draggingTimelineThumb_) {
+        if (IsLogsMode() || CurrentRightTab() != 3 || rcTimelineScrollTrack_.bottom <= rcTimelineScrollTrack_.top) {
+            draggingTimelineThumb_ = false;
+            hoveredTimelineScroll_ = false;
+            if (GetCapture() == host_.hwnd) ReleaseCapture();
+        } else {
+            int vpH = std::max(1, static_cast<int>(rcTimelineViewport_.bottom - rcTimelineViewport_.top));
+            int trackTop = rcTimelineScrollTrack_.top;
+            int trackH = std::max(1, static_cast<int>(rcTimelineScrollTrack_.bottom - rcTimelineScrollTrack_.top));
+            int thumbH = std::max(1, static_cast<int>(rcTimelineScrollThumb_.bottom - rcTimelineScrollThumb_.top));
+            int avail = std::max(1, trackH - thumbH);
+            int relY = std::clamp<int>(static_cast<int>(pt.y) - dragTimelineThumbOffsetY_ - trackTop, 0, avail);
+            int maxScroll = std::max(0, timelineContentH_ - vpH);
+            int nextY = static_cast<int>(std::round(static_cast<double>(relY) * maxScroll / static_cast<double>(avail)));
+            if (nextY != timelineScrollY_) {
+                timelineScrollY_ = nextY;
+                ClampTimelineScroll();
+                if (draggingTimelineThumb_ && rcTimelineScrollTrack_.right > rcTimelineScrollTrack_.left) {
+                    int nextThumbY = trackTop + (maxScroll > 0
+                        ? static_cast<int>(std::round(static_cast<double>(avail) * timelineScrollY_ / static_cast<double>(maxScroll)))
+                        : 0);
+                    rcTimelineScrollThumb_.top = nextThumbY;
+                    rcTimelineScrollThumb_.bottom = nextThumbY + thumbH;
+                }
+                InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+            }
+            return true;
+        }
+    }
 
     // 统一日志模式滚动条滑块拖拽处理
     if (draggingLogThumb_ && IsLogsMode()) {
@@ -4795,11 +5170,20 @@ bool AnalyticsView::HandleMouseMove(POINT pt) {
 
     int nrt = -1;
     if (!logsMode) {
-        if (PtIn(rcTabOutbound_, pt)) nrt = 0;
-        else if (PtIn(rcTabHost_, pt)) nrt = 1;
+        for (int i = 0; i < 4; ++i) {
+            if (PtIn(rcRightTabs_[i], pt)) { nrt = i; break; }
+        }
     }
     bool rDirty = (nrt != hoveredRouteTab_);
     if (rDirty) hoveredRouteTab_ = nrt;
+
+    bool ntScroll = !logsMode && CurrentRightTab() == 3 &&
+        rcTimelineScrollTrack_.right > rcTimelineScrollTrack_.left &&
+        PtIn(rcTimelineScrollTrack_, pt);
+    if (ntScroll != hoveredTimelineScroll_) {
+        hoveredTimelineScroll_ = ntScroll;
+        rDirty = true;
+    }
 
     int nra = -1;
     for (int i = 0; i < 4; ++i) {
@@ -4808,53 +5192,20 @@ bool AnalyticsView::HandleMouseMove(POINT pt) {
     bool aDirty = (nra != hoveredRowAction_);
     if (aDirty) hoveredRowAction_ = nra;
 
-    int niOb = -1;
-    bool niObBtn = false;
-    int niRel = -1;
-    bool niRelBtn = false;
-    bool niClr = false;
-    if (!logsMode && inspector_.valid && PtIn(rcInspScrollArea_, pt)) {
-        if (rcInspClearOutbound_.right > rcInspClearOutbound_.left && PtIn(rcInspClearOutbound_, pt)) {
-            niClr = true;
-        }
-        for (const auto& h : inspOutboundHits_) {
-            if (PtIn(h.rowRect, pt)) {
-                niOb = h.index;
-                niObBtn = (h.filterBtnRect.right > h.filterBtnRect.left && PtIn(h.filterBtnRect, pt));
-                break;
-            }
-        }
-        for (const auto& h : inspRelatedHits_) {
-            if (PtIn(h.rowRect, pt)) {
-                niRel = h.index;
-                niRelBtn = (h.filterBtnRect.right > h.filterBtnRect.left && PtIn(h.filterBtnRect, pt));
-                break;
-            }
-        }
-    }
-    if (niOb != hoveredInspOutbound_ || niObBtn != hoveredInspOutboundBtn_ ||
-        niRel != hoveredInspRelated_ || niRelBtn != hoveredInspRelatedBtn_ ||
-        niClr != hoveredInspClearOb_) {
-        hoveredInspOutbound_ = niOb;
-        hoveredInspOutboundBtn_ = niObBtn;
-        hoveredInspRelated_ = niRel;
-        hoveredInspRelatedBtn_ = niRelBtn;
-        hoveredInspClearOb_ = niClr;
-        iDirty = true;
-    }
-
     if (mDirty) InvalidateRect(host_.hwnd, &rcMasterCard_, FALSE);
     else if (aDirty) InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
     if (rDirty && !logsMode) InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
-    if (iDirty && !logsMode) InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
-    return mDirty || aDirty || rDirty || iDirty;
+    return mDirty || aDirty || rDirty;
 }
 
 void AnalyticsView::HandleMouseLeave() {
-    bool dirty = (hoveredDim_ != -1 || hoveredMode_ != -1 || hoveredLimit_ || hoveredSearchClear_ || hoveredSearchSubmit_ ||
+    bool tlScrollDirty = (!draggingTimelineThumb_ && hoveredTimelineScroll_);
+    if (!draggingTimelineThumb_) {
+        hoveredTimelineScroll_ = false;
+    }
+    bool dirty = tlScrollDirty ||
+                 (hoveredDim_ != -1 || hoveredMode_ != -1 || hoveredLimit_ || hoveredSearchClear_ || hoveredSearchSubmit_ ||
                   hoveredChip_ != -1 || hoveredChipClose_ || hoveredRouteTab_ != -1 || hoveredRowAction_ != -1 ||
-                  hoveredInspOutbound_ != -1 || hoveredInspOutboundBtn_ ||
-                  hoveredInspRelated_ != -1 || hoveredInspRelatedBtn_ || hoveredInspClearOb_ ||
                   hoveredLogLevel_ != -1 || hoveredLogBtn_ != -1 || hoveredLogRow_ != -1);
     hoveredDim_ = -1;
     hoveredMode_ = -1;
@@ -4865,11 +5216,6 @@ void AnalyticsView::HandleMouseLeave() {
     hoveredChipClose_ = false;
     hoveredRouteTab_ = -1;
     hoveredRowAction_ = -1;
-    hoveredInspOutbound_ = -1;
-    hoveredInspOutboundBtn_ = false;
-    hoveredInspRelated_ = -1;
-    hoveredInspRelatedBtn_ = false;
-    hoveredInspClearOb_ = false;
     hoveredLogLevel_ = -1;
     hoveredLogBtn_ = -1;
     hoveredLogRow_ = -1;
@@ -4902,27 +5248,44 @@ bool AnalyticsView::HandleMouseWheel(POINT clientPt, int wheelDelta) {
         return true;
     }
 
-    if (!inspector_.valid) return false;
-    if (!PtIn(rcInspectorCard_, clientPt)) return false;
-
-    int vpH = std::max(0, static_cast<int>(rcInspScrollArea_.bottom - rcInspScrollArea_.top));
-    if (inspContentH_ <= vpH) return true;
-
-    int step = host_.res->S(46);
-    int lines = -wheelDelta / WHEEL_DELTA;
-    if (lines == 0) lines = (wheelDelta > 0) ? -1 : 1;
-    int nextY = std::clamp(inspScrollY_ + lines * step, 0, std::max(0, inspContentH_ - vpH));
-    if (nextY != inspScrollY_) {
-        inspScrollY_ = nextY;
-        InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
+    if (CurrentRightTab() == 3 && PtIn(rcRouteCard_, clientPt)) {
+        int vpH = std::max(0, static_cast<int>(rcTimelineViewport_.bottom - rcTimelineViewport_.top));
+        if (timelineContentH_ <= vpH) return true;
+        int step = host_.res->S(46);
+        int lines = -wheelDelta / WHEEL_DELTA;
+        if (lines == 0) lines = (wheelDelta > 0) ? -1 : 1;
+        int nextY = std::clamp(timelineScrollY_ + lines * step, 0, std::max(0, timelineContentH_ - vpH));
+        if (nextY != timelineScrollY_) {
+            timelineScrollY_ = nextY;
+            InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+        }
+        return true;
     }
-    return true;
+    return false;
 }
 
 bool AnalyticsView::HandleLButtonUp() {
+    if (draggingTimelineThumb_) {
+        draggingTimelineThumb_ = false;
+        if (GetCapture() == host_.hwnd) {
+            ReleaseCapture();
+        }
+        POINT curPt{};
+        if (GetCursorPos(&curPt) && ScreenToClient(host_.hwnd, &curPt)) {
+            hoveredTimelineScroll_ = (rcTimelineScrollTrack_.right > rcTimelineScrollTrack_.left && PtIn(rcTimelineScrollTrack_, curPt));
+        } else {
+            hoveredTimelineScroll_ = false;
+        }
+        if (visible_) {
+            InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+        }
+        return true;
+    }
     if (draggingLogThumb_) {
         draggingLogThumb_ = false;
-        ReleaseCapture();
+        if (GetCapture() == host_.hwnd) {
+            ReleaseCapture();
+        }
         if (IsLogsAtNewestEdge()) {
             UnlockLogsLiveAndCatchUp();
         }
@@ -4934,7 +5297,9 @@ bool AnalyticsView::HandleLButtonUp() {
     }
     if (draggingLogText_) {
         draggingLogText_ = false;
-        ReleaseCapture();
+        if (GetCapture() == host_.hwnd) {
+            ReleaseCapture();
+        }
         if (visible_) {
             InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
             InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
@@ -4945,12 +5310,22 @@ bool AnalyticsView::HandleLButtonUp() {
 }
 
 void AnalyticsView::HandleCaptureLost() {
-    bool changed = draggingLogThumb_ || draggingLogText_;
+    bool logChanged = draggingLogThumb_ || draggingLogText_;
+    bool tlChanged = draggingTimelineThumb_;
     draggingLogThumb_ = false;
     draggingLogText_ = false;
-    if (changed && visible_) {
-        InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
-        InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+    draggingTimelineThumb_ = false;
+    if (tlChanged) {
+        hoveredTimelineScroll_ = false;
+    }
+    if (visible_) {
+        if (logChanged) {
+            InvalidateRect(host_.hwnd, &rcLogsViewport_, FALSE);
+            InvalidateRect(host_.hwnd, &rcActionBar_, FALSE);
+        }
+        if (tlChanged) {
+            InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+        }
     }
 }
 
@@ -5216,23 +5591,66 @@ bool AnalyticsView::HandleLButtonDown(POINT pt) {
         return false;
     }
 
-    if (PtIn(rcTabOutbound_, pt)) {
-        if (host_.state->overviewShowHosts) {
-            host_.state->overviewShowHosts = false;
-            ApplyThemeAndLanguage();
-            SyncRouteList();
-            InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+    for (int i = 0; i < 4; ++i) {
+        if (PtIn(rcRightTabs_[i], pt)) {
+            if (CurrentRightTab() != i) {
+                host_.state->analyticsRightTab = i;
+                if (i != 3) {
+                    hoveredTimelineScroll_ = false;
+                    if (draggingTimelineThumb_) {
+                        draggingTimelineThumb_ = false;
+                        if (GetCapture() == host_.hwnd) ReleaseCapture();
+                    }
+                } else {
+                    timelineScrollY_ = 0;
+                }
+                UpdateRouteColumnHeaders();
+                if (lvRoute_) {
+                    ShowWindow(lvRoute_, (visible_ && i != 3) ? SW_SHOW : SW_HIDE);
+                }
+                Layout(bounds_);
+                SyncRouteList();
+                if (lvRoute_ && i != 3) InvalidateRect(lvRoute_, nullptr, FALSE);
+                InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+            }
+            return true;
         }
-        return true;
     }
-    if (PtIn(rcTabHost_, pt)) {
-        if (!host_.state->overviewShowHosts) {
-            host_.state->overviewShowHosts = true;
-            ApplyThemeAndLanguage();
-            SyncRouteList();
+
+    // 右上时间线滚动条滑块拖拽或轨道点击
+    if (CurrentRightTab() == 3 && rcTimelineScrollTrack_.right > rcTimelineScrollTrack_.left) {
+        if (rcTimelineScrollThumb_.right > rcTimelineScrollThumb_.left && PtIn(rcTimelineScrollThumb_, pt)) {
+            draggingTimelineThumb_ = true;
+            hoveredTimelineScroll_ = true;
+            dragTimelineThumbOffsetY_ = pt.y - rcTimelineScrollThumb_.top;
+            SetCapture(host_.hwnd);
             InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+            return true;
         }
-        return true;
+        if (PtIn(rcTimelineScrollTrack_, pt)) {
+            int vpH = std::max(1, static_cast<int>(rcTimelineViewport_.bottom - rcTimelineViewport_.top));
+            int trackTop = rcTimelineScrollTrack_.top;
+            int trackH = std::max(1, static_cast<int>(rcTimelineScrollTrack_.bottom - rcTimelineScrollTrack_.top));
+            int thumbH = std::max(1, static_cast<int>(rcTimelineScrollThumb_.bottom - rcTimelineScrollThumb_.top));
+            int avail = std::max(1, trackH - thumbH);
+            int targetThumbTop = std::clamp<int>(static_cast<int>(pt.y) - thumbH / 2, trackTop, trackTop + avail);
+            int maxScroll = std::max(0, timelineContentH_ - vpH);
+            timelineScrollY_ = static_cast<int>(std::round(static_cast<double>(targetThumbTop - trackTop) * maxScroll / static_cast<double>(avail)));
+            ClampTimelineScroll();
+            if (timelineContentH_ > vpH && rcTimelineScrollTrack_.right > rcTimelineScrollTrack_.left) {
+                int nextThumbY = trackTop + (maxScroll > 0
+                    ? static_cast<int>(std::round(static_cast<double>(avail) * timelineScrollY_ / static_cast<double>(maxScroll)))
+                    : 0);
+                rcTimelineScrollThumb_.top = nextThumbY;
+                rcTimelineScrollThumb_.bottom = nextThumbY + thumbH;
+                draggingTimelineThumb_ = true;
+                hoveredTimelineScroll_ = true;
+                dragTimelineThumbOffsetY_ = std::clamp<int>(static_cast<int>(pt.y) - rcTimelineScrollThumb_.top, 0, thumbH);
+                SetCapture(host_.hwnd);
+            }
+            InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
+            return true;
+        }
     }
 
     // 左侧底部快捷操作栏（严格作用于左侧列表选中项 leftSel_）
@@ -5255,45 +5673,6 @@ bool AnalyticsView::HandleLButtonDown(POINT pt) {
         }
     }
 
-    if (inspector_.valid && PtIn(rcInspScrollArea_, pt)) {
-        if (rcInspClearOutbound_.right > rcInspClearOutbound_.left && PtIn(rcInspClearOutbound_, pt)) {
-            inspector_.selectedOutboundFilter.clear();
-            FetchInspectorRelatedAsync();
-            InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
-            return true;
-        }
-        for (const auto& h : inspOutboundHits_) {
-            if (h.filterBtnRect.right > h.filterBtnRect.left && PtIn(h.filterBtnRect, pt)) {
-                FilterByOutboundItem(h.index);
-                return true;
-            }
-            if (PtIn(h.rowRect, pt) && h.index >= 0 && h.index < static_cast<int>(inspector_.outboundRows.size())) {
-                const std::string& obName = inspector_.outboundRows[h.index].name;
-                if (EqualsIgnoreCase(inspector_.selectedOutboundFilter, obName)) {
-                    inspector_.selectedOutboundFilter.clear();
-                } else {
-                    inspector_.selectedOutboundFilter = obName;
-                }
-                FetchInspectorRelatedAsync();
-                InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
-                return true;
-            }
-        }
-        for (const auto& h : inspRelatedHits_) {
-            if (h.filterBtnRect.right > h.filterBtnRect.left && PtIn(h.filterBtnRect, pt)) {
-                FilterByRelatedItem(h.index);
-                return true;
-            }
-            if (PtIn(h.rowRect, pt)) {
-                if (selectedInspRelated_ != h.index) {
-                    selectedInspRelated_ = h.index;
-                    InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
-                }
-                return true;
-            }
-        }
-    }
-
     return false;
 }
 
@@ -5307,13 +5686,8 @@ bool AnalyticsView::HandleLButtonDblClk(POINT pt) {
         }
         return false;
     }
-    if (!inspector_.valid) return false;
-    if (!PtIn(rcInspScrollArea_, pt)) return false;
-    for (const auto& h : inspRelatedHits_) {
-        if (PtIn(h.rowRect, pt)) {
-            FilterByRelatedItem(h.index);
-            return true;
-        }
+    if (CurrentRightTab() == 3 && rcTimelineScrollTrack_.right > rcTimelineScrollTrack_.left && PtIn(rcTimelineScrollTrack_, pt)) {
+        return HandleLButtonDown(pt);
     }
     return false;
 }
@@ -5334,31 +5708,15 @@ bool AnalyticsView::HandleRButtonDown(POINT pt) {
         }
         return false;
     }
-    if (!inspector_.valid) return false;
-    if (!PtIn(rcInspScrollArea_, pt)) return false;
-    for (const auto& h : inspOutboundHits_) {
-        if (PtIn(h.rowRect, pt)) {
-            POINT screenPt = pt;
-            ClientToScreen(host_.hwnd, &screenPt);
-            host_.onShowRowContextMenu(BuildOutboundRowTarget(h.index), screenPt);
-            return true;
-        }
-    }
-    for (const auto& h : inspRelatedHits_) {
-        if (PtIn(h.rowRect, pt)) {
-            selectedInspRelated_ = h.index;
-            InvalidateRect(host_.hwnd, &rcInspectorCard_, FALSE);
-            POINT screenPt = pt;
-            ClientToScreen(host_.hwnd, &screenPt);
-            host_.onShowRowContextMenu(BuildRelatedRowTarget(h.index), screenPt);
-            return true;
-        }
-    }
     return false;
 }
 
 bool AnalyticsView::HandleSetCursor(POINT clientPt) {
     if (!visible_) return false;
+    if (draggingTimelineThumb_) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return true;
+    }
     for (int i = 0; i < kDimBtnCount; ++i) if (PtIn(rcDimBtns_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
     if (rcSearchSubmit_.right > rcSearchSubmit_.left && PtIn(rcSearchSubmit_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
     if (!host_.state->analyticsSearch.empty() && PtIn(rcSearchClear_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
@@ -5388,21 +5746,15 @@ bool AnalyticsView::HandleSetCursor(POINT clientPt) {
     }
     if (host_.state->analyticsDim == 0 && (PtIn(rcTreeBtn_, clientPt) || PtIn(rcFlatBtn_, clientPt))) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
     if (PtIn(rcLimitBtn_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
-    if (PtIn(rcTabOutbound_, clientPt) || PtIn(rcTabHost_, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+    for (int i = 0; i < 4; ++i) {
+        if (PtIn(rcRightTabs_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
+    }
+    if (CurrentRightTab() == 3 && rcTimelineScrollTrack_.right > rcTimelineScrollTrack_.left && PtIn(rcTimelineScrollTrack_, clientPt)) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return true;
+    }
     for (int i = 0; i < 4; ++i) {
         if (IsRowActionEnabled(i) && PtIn(rcRowActions_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
-    }
-    if (inspector_.valid && PtIn(rcInspScrollArea_, clientPt)) {
-        if (rcInspClearOutbound_.right > rcInspClearOutbound_.left && PtIn(rcInspClearOutbound_, clientPt)) {
-            SetCursor(LoadCursorW(nullptr, IDC_HAND));
-            return true;
-        }
-        for (const auto& h : inspOutboundHits_) {
-            if (PtIn(h.rowRect, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
-        }
-        for (const auto& h : inspRelatedHits_) {
-            if (PtIn(h.rowRect, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
-        }
     }
     return false;
 }

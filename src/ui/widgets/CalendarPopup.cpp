@@ -1,4 +1,5 @@
 #include "CalendarPopup.h"
+#include "HoverTooltip.h"
 #include "../Theme.h"
 #include "../ThemeManager.h"
 #include "../VectorGraphics.h"
@@ -62,6 +63,7 @@ struct UnifiedCalState {
     bool mouseTracking = false;
     int hoveredIdx = -1;
     std::vector<CalHit> hits;
+    HoverTooltip tooltip;
 
     RECT rcStartField{}, rcEndField{}, rcCalHdr{};
     int gridTop = 0, presetY = 0, footY = 0;
@@ -143,6 +145,7 @@ struct UnifiedCalState {
         RECT rc{ 0, 0, cw, ch };
         FillRect(memDc, &rc, res.brSurface);
         SetBkMode(memDc, TRANSPARENT);
+        tooltip.BeginPaintRegion(rc);
 
         {
             Gdiplus::Graphics g(memDc);
@@ -260,8 +263,10 @@ struct UnifiedCalState {
                     SelectObject(memDc, res.fontSmall);
                     SetTextColor(memDc, hover ? th.textPrimary : th.textBody);
                     const char* key = rangeMode ? RangePresetKeys[h.val] : SinglePresetKeys[h.val];
+                    std::wstring presetTxt = Localization::TW(key);
                     RECT pr{ h.rect.left + S(3), h.rect.top, h.rect.right - S(3), h.rect.bottom };
-                    DrawTextW(memDc, Localization::TW(key).c_str(), -1, &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    DrawTextW(memDc, presetTxt.c_str(), -1, &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    tooltip.RegisterIfTruncated(memDc, presetTxt, pr);
                 } else if (h.kind == 7) {
                     DrawRoundRectAA(g, h.rect, 6.0f * sf,
                         ToGpColor(hover ? th.bgHover : th.bgSurface),
@@ -325,10 +330,12 @@ LRESULT CALLBACK UnifiedCalProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 st->hoveredIdx = found;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
+            st->tooltip.UpdateMouse(hwnd, pt);
             return 0;
         }
         case WM_MOUSELEAVE:
             st->mouseTracking = false;
+            st->tooltip.Hide();
             if (st->hoveredIdx != -1) {
                 st->hoveredIdx = -1;
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -341,6 +348,7 @@ LRESULT CALLBACK UnifiedCalProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             break;
         case WM_LBUTTONDOWN: {
+            st->tooltip.Hide();
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             for (const auto& h : st->hits) {
                 if (!PtInRect(&h.rect, pt)) continue;
@@ -471,6 +479,7 @@ bool RunPopup(HINSTANCE hInst, HWND owner, const RECT& anchor, UnifiedCalState& 
         owner, nullptr, hInst, &st);
     if (!popup) return false;
 
+    st.tooltip.Attach(popup, hInst, st.res.dpi);
     st.BuildHits(popW, popH);
     ShowWindow(popup, SW_SHOW);
     SetForegroundWindow(popup);
@@ -490,6 +499,7 @@ bool RunPopup(HINSTANCE hInst, HWND owner, const RECT& anchor, UnifiedCalState& 
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    st.tooltip.Detach();
     if (IsWindow(popup)) DestroyWindow(popup);
     if (gotQuit) {
         PostQuitMessage(quitCode);

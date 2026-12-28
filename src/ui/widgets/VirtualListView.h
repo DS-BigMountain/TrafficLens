@@ -5,6 +5,7 @@
 #include "../VectorGraphics.h"
 #include <windows.h>
 #include <commctrl.h>
+#include <functional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -26,7 +27,10 @@ struct FlexColumn {
 // 高性能虚拟列表助手（基于 LVS_OWNERDATA，刷新复杂度 O(1)，支持深浅主题切换、排序箭头与逻辑选中锚定）
 class VirtualListView {
 public:
+    using CellTooltipProvider = std::function<std::wstring(int row, int col)>;
+
     static HWND Create(HWND parent, HINSTANCE hInst, int id, const UiResources& res, HIMAGELIST rowHeightImgList);
+    static void SetCellTooltipProvider(HWND lv, CellTooltipProvider provider);
     static void SetColumns(HWND lv, const std::vector<std::tuple<std::wstring, int, int>>& cols);
     static void UpdateColumnHeaders(HWND lv, const std::vector<std::wstring>& titles);
     static void FitColumnsToWidth(HWND lv, const std::vector<FlexColumn>& specs, int availWidth, UINT dpi);

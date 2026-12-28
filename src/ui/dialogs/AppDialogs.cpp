@@ -3,6 +3,8 @@
 #include "../ThemeManager.h"
 #include "../VectorGraphics.h"
 #include "../widgets/CalendarPopup.h"
+#include "../widgets/HoverTooltip.h"
+#include "../widgets/VirtualListView.h"
 #include "../../probes/WatchRuleMatcher.h"
 #include "../../services/Localization.h"
 #include "../../../res/resource.h"
@@ -132,6 +134,7 @@ HWND CreateModernDlgEdit(
     int id,
     HFONT font = nullptr) {
     bool multiline = (extraStyle & ES_MULTILINE) != 0;
+    if (!multiline) extraStyle |= ES_AUTOHSCROLL;
     int padX = res.S(multiline ? 8 : 10);
     int innerX = x + padX;
     int innerW = std::max(20, w - padX * 2);
@@ -528,6 +531,7 @@ struct ExpDlgState {
     std::vector<ExpHit> hits;
     int hoveredIdx = -1;
     bool mouseTracking = false;
+    HoverTooltip tooltip;
 
     RECT rcCard{}, rcModeDock{}, rcScopeDock{}, rcRangeDock{}, rcStartBox{}, rcEndBox{}, rcAnonRow{}, rcAnonToggle{};
 
@@ -634,6 +638,7 @@ struct ExpDlgState {
         RECT fullRc{ 0, 0, cw, ch };
         FillRect(memDc, &fullRc, res.brCanvas);
         SetBkMode(memDc, TRANSPARENT);
+        tooltip.BeginPaintRegion(fullRc);
 
         {
             Gdiplus::Graphics g(memDc);
@@ -652,8 +657,10 @@ struct ExpDlgState {
             auto drawSegs = [&](const RECT& dockRc, int kind, const char* lblKey, auto isActiveFn, auto textFn) {
                 SelectObject(memDc, res.fontMedium);
                 SetTextColor(memDc, th.textPrimary);
+                std::wstring lblTxt = Localization::TW(lblKey);
                 RECT lr{ rcCard.left + S(16), dockRc.top, dockRc.left - S(8), dockRc.bottom };
-                DrawTextW(memDc, Localization::TW(lblKey).c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DrawTextW(memDc, lblTxt.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                tooltip.RegisterIfTruncated(memDc, lblTxt, lr);
 
                 DrawRoundRectAA(g, dockRc, 6.0f * sf, ToGpColor(th.bgDockTrack), ToGpColor(th.borderSubtle), 1.0f);
                 for (size_t i = 0; i < hits.size(); ++i) {
@@ -668,6 +675,7 @@ struct ExpDlgState {
                     SetTextColor(memDc, active ? acc.base : th.textSecondary);
                     std::wstring txt = textFn(h);
                     DrawTextW(memDc, txt.c_str(), -1, const_cast<LPRECT>(&h.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    tooltip.RegisterIfTruncated(memDc, txt, h.rect);
                 }
             };
 
@@ -695,8 +703,10 @@ struct ExpDlgState {
             if (opts.range.preset == 4) {
                 SelectObject(memDc, res.fontMedium);
                 SetTextColor(memDc, th.textPrimary);
+                std::wstring spanTxt = Localization::TW("ExportDlg.DateSpanLabel");
                 RECT spLbl{ rcCard.left + S(16), rcStartBox.top, rcStartBox.left - S(8), rcStartBox.bottom };
-                DrawTextW(memDc, Localization::TW("ExportDlg.DateSpanLabel").c_str(), -1, &spLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DrawTextW(memDc, spanTxt.c_str(), -1, &spLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                tooltip.RegisterIfTruncated(memDc, spanTxt, spLbl);
 
                 auto drawDateBox = [&](const RECT& box, const SYSTEMTIME& dt, int kind) {
                     bool hov = (hoveredIdx >= 0 && hoveredIdx < static_cast<int>(hits.size()) && hits[static_cast<size_t>(hoveredIdx)].kind == kind);
@@ -723,7 +733,9 @@ struct ExpDlgState {
             RECT aTxt{ rcCard.left + S(16), rcAnonRow.top, rcAnonToggle.left - S(12), rcAnonRow.bottom };
             SelectObject(memDc, res.fontRegular);
             SetTextColor(memDc, th.textPrimary);
-            DrawTextW(memDc, Localization::TW("ExportDlg.Anonymize").c_str(), -1, &aTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            std::wstring anonTxt = Localization::TW("ExportDlg.Anonymize");
+            DrawTextW(memDc, anonTxt.c_str(), -1, &aTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            tooltip.RegisterIfTruncated(memDc, anonTxt, aTxt);
             DrawFluentToggleAA(g, rcAnonToggle, opts.anonymize, anonHov, res.dpi);
 
             SelectObject(memDc, of);
@@ -783,16 +795,19 @@ LRESULT CALLBACK ExpDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 st->hoveredIdx = found;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
+            st->tooltip.UpdateMouse(hwnd, pt);
             return 0;
         }
         case WM_MOUSELEAVE:
             st->mouseTracking = false;
+            st->tooltip.Hide();
             if (st->hoveredIdx != -1) { st->hoveredIdx = -1; InvalidateRect(hwnd, nullptr, FALSE); }
             return 0;
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT && st->hoveredIdx >= 0) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
             break;
         case WM_LBUTTONDOWN: {
+            st->tooltip.Hide();
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             for (const auto& h : st->hits) {
                 if (!PtInRect(&h.rect, pt)) continue;
@@ -861,6 +876,7 @@ struct HealthPopState {
     HealthPopupAction action = HealthPopupAction::None;
     int hoveredBtn = -1;
     bool mouseTracking = false;
+    HoverTooltip tooltip;
     struct Btn { RECT rc{}; HealthPopupAction act; std::wstring text; };
     std::vector<Btn> btns;
 
@@ -894,6 +910,7 @@ struct HealthPopState {
         RECT rc{ 0, 0, cw, ch };
         FillRect(memDc, &rc, res.brSurface);
         SetBkMode(memDc, TRANSPARENT);
+        tooltip.BeginPaintRegion(rc);
 
         {
             Gdiplus::Graphics g(memDc);
@@ -917,11 +934,13 @@ struct HealthPopState {
                 SetTextColor(memDc, (!enabled || connected) ? th.textPrimary : th.dangerFg);
                 std::wstring line1 = title + L"  ·  " + status;
                 DrawTextW(memDc, line1.c_str(), -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                tooltip.RegisterIfTruncated(memDc, line1, t1);
 
                 RECT t2{ card.left + S(30), card.top + S(26), card.right - S(10), card.bottom - S(6) };
                 SelectObject(memDc, res.fontSmall);
                 SetTextColor(memDc, th.textSecondary);
                 DrawTextW(memDc, sub.c_str(), -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                tooltip.RegisterIfTruncated(memDc, sub, t2);
             };
 
             std::wstring pSub = Localization::TW(summary.proxyHealth.usingWebSocket ? "HealthPop.WsStream" : "HealthPop.HttpPoll");
@@ -940,6 +959,7 @@ struct HealthPopState {
                 SelectObject(memDc, res.fontSmall);
                 SetTextColor(memDc, th.textPrimary);
                 DrawTextW(memDc, btns[i].text.c_str(), -1, const_cast<LPRECT>(&btns[i].rc), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                tooltip.RegisterIfTruncated(memDc, btns[i].text, btns[i].rc);
             }
             SelectObject(memDc, of);
         }
@@ -982,16 +1002,19 @@ LRESULT CALLBACK HealthPopProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 if (PtInRect(&st->btns[i].rc, pt)) { f = static_cast<int>(i); break; }
             }
             if (f != st->hoveredBtn) { st->hoveredBtn = f; InvalidateRect(hwnd, nullptr, FALSE); }
+            st->tooltip.UpdateMouse(hwnd, pt);
             return 0;
         }
         case WM_MOUSELEAVE:
             st->mouseTracking = false;
+            st->tooltip.Hide();
             if (st->hoveredBtn != -1) { st->hoveredBtn = -1; InvalidateRect(hwnd, nullptr, FALSE); }
             return 0;
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT && st->hoveredBtn >= 0) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
             break;
         case WM_LBUTTONDOWN: {
+            st->tooltip.Hide();
             POINT pt{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
             for (const auto& b : st->btns) {
                 if (PtInRect(&b.rc, pt)) { st->action = b.act; st->done = true; return 0; }
@@ -1310,10 +1333,13 @@ bool ShowExportDialog(HINSTANCE hInst, HWND owner, ProbeMode probeMode, const Ex
     InstallModernButtonSubclass(st.btnCancel);
     InstallModernButtonSubclass(st.btnExport);
 
+    st.tooltip.Attach(dlg, hInst, st.res.dpi);
     RECT crc{}; GetClientRect(dlg, &crc);
     st.BuildLayout(crc.right - crc.left, crc.bottom - crc.top);
     CenterDlgOnOwner(dlg, owner, wndSz.cx, wndSz.cy);
-    if (!RunModal(owner, dlg, st.done)) return false;
+    bool ran = RunModal(owner, dlg, st.done);
+    st.tooltip.Detach();
+    if (!ran) return false;
     if (st.accepted) { outOptions = st.opts; return true; }
     return false;
 }
@@ -1350,6 +1376,7 @@ HealthPopupAction ShowProbeHealthPopup(HINSTANCE hInst, HWND owner, const RECT& 
         WS_POPUP | WS_CLIPCHILDREN, x, y, popW, popH, owner, nullptr, hInst, &st);
     if (!popup) return HealthPopupAction::None;
 
+    st.tooltip.Attach(popup, hInst, st.res.dpi);
     st.BuildButtons(popW, popH);
     ShowWindow(popup, SW_SHOW);
     SetForegroundWindow(popup);
@@ -1369,6 +1396,7 @@ HealthPopupAction ShowProbeHealthPopup(HINSTANCE hInst, HWND owner, const RECT& 
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    st.tooltip.Detach();
     if (IsWindow(popup)) DestroyWindow(popup);
     if (gotQuit) {
         PostQuitMessage(quitCode);
@@ -1858,10 +1886,11 @@ bool ShowRunningProcessPickerDialog(
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
         pad + S(1), listTop + S(1), clientW - pad * 2 - S(2), listH - S(2), dlg,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_RP_LIST)), hInst, nullptr);
-    ListView_SetExtendedListViewStyle(st.lvProcs, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
+    ListView_SetExtendedListViewStyle(st.lvProcs, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     SendMessageW(st.lvProcs, WM_SETFONT, reinterpret_cast<WPARAM>(st.res.fontRegular), TRUE);
     ThemeManager::ApplyListViewTheme(st.lvProcs);
     InstallModernListHeader(st.lvProcs, st.res.fontHeader, st.res.dpi);
+    VirtualListView::SetCellTooltipProvider(st.lvProcs, {});
 
     auto addCol = [&](int idx, const char* key, int width, int fmt) {
         std::wstring title = Localization::TW(key);
@@ -2163,8 +2192,21 @@ bool ShowProcessProxyGroupDialog(
     auto S = [&](int px) { return st.res.S(px); };
 
     bool hasListeners = !clashListeners.empty();
+    std::string listTxt;
+    if (hasListeners) {
+        for (size_t i = 0; i < clashListeners.size(); ++i) {
+            if (i > 0) listTxt += ", ";
+            const auto& li = clashListeners[i];
+            listTxt += (!li.name.empty() ? li.name : li.type) + ":" + std::to_string(li.port);
+        }
+    }
+    std::wstring listenersLineW = hasListeners
+        ? Localization::F1W("RedirectGroupDlg.ClashListeners", Utf8ToWide(listTxt))
+        : std::wstring{};
+    bool wrapListeners = hasListeners && (listenersLineW.size() > 44);
+    int listenersExtraH = wrapListeners ? 16 : 0;
     int clientW = S(548);
-    int clientH = S(hasListeners ? 302 : 278);
+    int clientH = S((hasListeners ? 302 : 278) + listenersExtraH);
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
     SIZE wndSz = CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
@@ -2217,16 +2259,11 @@ bool ShowProcessProxyGroupDialog(
     y += S(36);
 
     if (hasListeners) {
-        std::string listTxt;
-        for (size_t i = 0; i < clashListeners.size(); ++i) {
-            if (i > 0) listTxt += ", ";
-            const auto& li = clashListeners[i];
-            listTxt += (!li.name.empty() ? li.name : li.type) + ":" + std::to_string(li.port);
-        }
+        int lh = S(wrapListeners ? 36 : 20);
         st.lblListeners = mkCtrl(L"STATIC",
-            Localization::F1W("RedirectGroupDlg.ClashListeners", Utf8ToWide(listTxt)).c_str(),
-            SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, ctrlX, y, ctrlW, S(20), 0, st.res.fontSmall);
-        y += S(24);
+            listenersLineW.c_str(),
+            SS_LEFT | SS_NOPREFIX | (wrapListeners ? 0 : SS_CENTERIMAGE), ctrlX, y, ctrlW, lh, 0, st.res.fontSmall);
+        y += lh + S(4);
     }
 
     st.chkEnabled = mkCtrl(L"BUTTON", Localization::TW("RedirectGroupDlg.Enabled").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, ctrlW, S(24), IDC_PPG_ENABLED);

@@ -12,6 +12,9 @@
 #include "views/SettingsView.h"
 #include "views/ViewContext.h"
 #include "views/WatchlistView.h"
+#include "widgets/HoverTooltip.h"
+#include "widgets/KpiScopeStrip.h"
+#include "widgets/SparklineChart.h"
 #include "widgets/ToastBanner.h"
 #include <windows.h>
 #include <deque>
@@ -100,38 +103,36 @@ private:
     std::unique_ptr<ProcessProxyView> processProxyView_;
     std::unique_ptr<SettingsView> settingsView_;
     ToastBanner toast_;
+    HoverTooltip hoverTooltip_;
 
     LiveSummary liveSummary_{};
+    std::vector<RateSample> rateHistory_;
     ProcessProxyStats processProxyStats_{};
     std::vector<std::string> cachedProxyGroups_;
 
-    // 左侧导航轨 + 右侧上下文页头几何缓存
+    // 左侧导航轨 + 右侧上下文页头 + 共享顶部双联遥测带几何缓存
     RECT rcSidebar_{};
-    RECT rcNavItems_[6]{}; // 0=总览, 1=实时流量, 2=流量审计, 3=监控规则, 4=进程代理, 5=系统设置
+    RECT rcNavItems_[6]{}; // 0=总览, 1=流量审计, 2=监控规则, 3=实时流量, 4=进程代理, 5=系统设置
     RECT rcLiveFooter_{};
     RECT rcProbeFooter_{};
 
-    struct ScopeBtn {
-        RECT rect{};
-        std::string scope;
-        const char* locKey = nullptr;
-    };
-
     RECT rcHeader_{};
-    RECT rcScopeDock_{};
-    std::vector<ScopeBtn> scopeBtns_;
     RECT rcRangeDock_{};
     RECT rcRangeBtns_[5]{};
     RECT rcBtnRefresh_{};
     RECT rcBtnExport_{};
+    RECT rcHeroBand_{};
+    KpiScopeStrip kpiStrip_;
+    RECT rcLiveHero_{};
+    RECT rcLiveSpark_{};
     RECT rcContent_{};
 
     // 悬浮态
     int hoveredNav_ = -1;
     bool hoveredProbe_ = false;
-    int hoveredScopeIdx_ = -1;
     int hoveredRange_ = -1;
     int hoveredTool_ = -1; // 0=Refresh, 1=Export
+    int hoveredLiveSpark_ = -1;
 
     static bool IsProcessElevated();
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -142,6 +143,7 @@ private:
     void PostToUi(std::function<void()> fn);
     void DrainUiQueue();
 
+    bool ShowHeroBand() const;
     void LayoutAll();
     void LayoutActiveViewOnly();
     void SwitchNav(int nav);
@@ -156,6 +158,7 @@ private:
     void PaintAll(HDC hdc, const RECT& paintRc);
     void PaintSidebar(HDC hdc, Gdiplus::Graphics& g);
     void PaintContextHeader(HDC hdc, Gdiplus::Graphics& g);
+    void PaintLiveHeroCard(HDC hdc, Gdiplus::Graphics& g);
 
     void OpenCustomDateRangePopup();
     void OpenProbeHealthPopup();

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "ViewContext.h"
-#include "../widgets/SparklineChart.h"
 #include "../widgets/TrendBarChart.h"
 #include <windows.h>
 #include <string>
@@ -40,17 +39,6 @@ public:
     bool HandleSetCursor(POINT clientPt);
 
 private:
-    struct KpiSlot {
-        RECT rect{};
-        std::string scopeKey;
-        std::wstring title;
-        int64_t totalBytes = 0;
-        int64_t downBytes = 0;
-        int64_t upBytes = 0;
-        double sharePct = 0.0;
-        bool clickable = true;
-    };
-
     ViewHost& host_;
     bool visible_ = false;
     RECT bounds_{};
@@ -61,10 +49,6 @@ private:
     HWND btnViewAllLive_ = nullptr;
 
     // 几何缓存
-    RECT rcKpiStrip_{};
-    std::vector<KpiSlot> kpiSlots_;
-    RECT rcLiveHero_{};
-    RECT rcLiveSpark_{};
     RECT rcTrendCard_{};
     RECT rcTrendPlot_{};
     RECT rcProcCard_{};
@@ -73,9 +57,7 @@ private:
     RECT rcBtnViewAllLive_{};
 
     // 数据缓存
-    OverviewStats stats_{};
     LiveSummary liveSummary_{};
-    std::vector<RateSample> rateHistory_;
     std::vector<LiveConnectionRow> liveConns_;
     std::vector<std::string> liveKeys_;
 
@@ -88,17 +70,12 @@ private:
     bool suppressLvNotify_ = false;
 
     // 悬浮态
-    int hoveredKpi_ = -1;
-    int hoveredLiveSpark_ = -1;
     int hoveredTrendIdx_ = -1;
     std::wstring dispBuf_;
 
-    void RebuildKpiSlots();
     void SyncTopProcList();
     void SyncLiveList();
     void FitAllTableColumns();
-    void PaintKpiStrip(HDC hdc, Gdiplus::Graphics& g);
-    void PaintLiveHeroCard(HDC hdc, Gdiplus::Graphics& g);
     void PaintTrendCard(HDC hdc, Gdiplus::Graphics& g);
     void PaintBottomHeaders(HDC hdc, Gdiplus::Graphics& g);
 

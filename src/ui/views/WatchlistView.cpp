@@ -1,9 +1,11 @@
 #include "WatchlistView.h"
 #include "../../probes/WatchRuleMatcher.h"
 #include "../../services/Localization.h"
+#include "../../services/ProcessPathService.h"
 #include "../ThemeManager.h"
 #include "../VectorGraphics.h"
 #include "../dialogs/AppDialogs.h"
+#include "../widgets/HoverTooltip.h"
 #include <algorithm>
 #include <cstdio>
 
@@ -48,19 +50,39 @@ void WatchlistView::CreateControls() {
         { Localization::TW("Col.RuleName"), res.S(140), LVCFMT_LEFT },
         { Localization::TW("Col.Condition"), res.S(160), LVCFMT_LEFT },
         { Localization::TW("Col.Alert"), res.S(82), LVCFMT_LEFT },
-        { Localization::TW("Col.ActiveCount"), res.S(50), LVCFMT_RIGHT },
-        { Localization::TW("Col.DownRate"), res.S(82), LVCFMT_RIGHT },
-        { Localization::TW("Col.UpRate"), res.S(82), LVCFMT_RIGHT },
-        { Localization::TW("Col.PeriodTotal"), res.S(86), LVCFMT_RIGHT },
-        { Localization::TW("Col.Share"), res.S(56), LVCFMT_RIGHT },
-        { Localization::TW("Col.Download"), res.S(84), LVCFMT_RIGHT },
-        { Localization::TW("Col.Upload"), res.S(84), LVCFMT_RIGHT }
+        { Localization::TW("Col.ActiveCount"), res.S(52), LVCFMT_RIGHT },
+        { Localization::TW("Col.DownRate"), res.S(96), LVCFMT_RIGHT },
+        { Localization::TW("Col.UpRate"), res.S(96), LVCFMT_RIGHT },
+        { Localization::TW("Col.PeriodTotal"), res.S(92), LVCFMT_RIGHT },
+        { Localization::TW("Col.Share"), res.S(60), LVCFMT_RIGHT },
+        { Localization::TW("Col.Download"), res.S(90), LVCFMT_RIGHT },
+        { Localization::TW("Col.Upload"), res.S(90), LVCFMT_RIGHT }
     });
     auto savedCfg = host_.coordinator->GetConfig();
     hasSavedRulesCols_ = (savedCfg.columnWidths.count("watch_rules_v3") > 0);
     hasSavedDetailCols_ = (savedCfg.columnWidths.count("watch_detail_v3") > 0);
     if (host_.onApplySavedColumnWidths) host_.onApplySavedColumnWidths("watch_rules_v3", lvRules_);
     VirtualListView::UpdateSortArrows(lvRules_, host_.state->watchSort);
+    VirtualListView::SetCellTooltipProvider(lvRules_, [this](int row, int col) -> std::wstring {
+        if (row < 0 || row >= static_cast<int>(rules_.size())) return {};
+        const auto& r = rules_[static_cast<size_t>(row)];
+        switch (col) {
+            case 1: return Utf8ToWide(CompiledWatchRule::LocalizedDisplayName(r.rule));
+            case 2: return Utf8ToWide(r.TargetSummary());
+            case 3: {
+                std::wstring a = FormatAlertSpec(r.rule);
+                return (a == L"-") ? std::wstring{} : a;
+            }
+            case 4: return std::to_wstring(r.activeMatchCount);
+            case 5: return r.liveDownloadBps > 0 ? FormatRateW(r.liveDownloadBps) : std::wstring{};
+            case 6: return r.liveUploadBps > 0 ? FormatRateW(r.liveUploadBps) : std::wstring{};
+            case 7: return FormatBytesW(r.TotalBytes());
+            case 8: return FormatSharePercentW(r.sharePercent);
+            case 9: return FormatBytesW(r.downloadBytes);
+            case 10: return FormatBytesW(r.uploadBytes);
+            default: return {};
+        }
+    });
 
     lvDetail_ = VirtualListView::Create(host_.hwnd, host_.hInst, kIdDetailList, res, host_.rowHeightImgList);
     VirtualListView::SetColumns(lvDetail_, {
@@ -71,12 +93,54 @@ void WatchlistView::CreateControls() {
         { Localization::TW("Col.Protocol"), res.S(46), LVCFMT_CENTER },
         { Localization::TW("Col.Rule"), res.S(120), LVCFMT_LEFT },
         { Localization::TW("Col.Outbound"), res.S(98), LVCFMT_LEFT },
-        { Localization::TW("Col.Total"), res.S(82), LVCFMT_RIGHT },
-        { Localization::TW("Col.Download"), res.S(82), LVCFMT_RIGHT },
-        { Localization::TW("Col.Upload"), res.S(82), LVCFMT_RIGHT }
+        { Localization::TW("Col.Total"), res.S(96), LVCFMT_RIGHT },
+        { Localization::TW("Col.Download"), res.S(96), LVCFMT_RIGHT },
+        { Localization::TW("Col.Upload"), res.S(90), LVCFMT_RIGHT }
     });
     if (host_.onApplySavedColumnWidths) host_.onApplySavedColumnWidths("watch_detail_v3", lvDetail_);
     VirtualListView::UpdateSortArrows(lvDetail_, host_.state->watchDetailSort);
+    VirtualListView::SetCellTooltipProvider(lvDetail_, [this](int row, int col) -> std::wstring {
+        auto formatProcWithPath = [](const std::string& proc) -> std::wstring {
+            std::wstring p = Utf8ToWide(proc);
+            std::wstring fullPath = ProcessPathService::LookupCachedPathOnly(proc);
+            if (!fullPath.empty() && _wcsicmp(fullPath.c_str(), p.c_str()) != 0) {
+                p += L"\n" + fullPath;
+            }
+            return p;
+        };
+        if (host_.state->watchDetailLiveMode) {
+            if (row < 0 || row >= static_cast<int>(filteredLiveFlows_.size())) return {};
+            const auto& c = filteredLiveFlows_[static_cast<size_t>(row)];
+            switch (col) {
+                case 0: return Utf8ToWide(c.trafficType);
+                case 1: return formatProcWithPath(c.process);
+                case 2: return c.host.empty() ? std::wstring{} : Utf8ToWide(c.host);
+                case 3: return Utf8ToWide(c.EndpointDisplay());
+                case 4: return Utf8ToWide(c.protocol);
+                case 5: return c.rule.empty() ? std::wstring{} : Utf8ToWide(c.rule);
+                case 6: return Utf8ToWide(c.chainSummary.empty() ? c.outbound : c.chainSummary);
+                case 7: return c.downloadRateBps > 0 ? FormatRateW(c.downloadRateBps) : std::wstring{};
+                case 8: return c.uploadRateBps > 0 ? FormatRateW(c.uploadRateBps) : std::wstring{};
+                case 9: return FormatBytesW(c.TotalBytes());
+                default: return {};
+            }
+        }
+        if (row < 0 || row >= static_cast<int>(filteredHistoryFlows_.size())) return {};
+        const auto& f = filteredHistoryFlows_[static_cast<size_t>(row)];
+        switch (col) {
+            case 0: return Utf8ToWide(f.trafficType);
+            case 1: return formatProcWithPath(f.process);
+            case 2: return f.host.empty() ? std::wstring{} : Utf8ToWide(f.host);
+            case 3: return Utf8ToWide(f.EndpointText());
+            case 4: return Utf8ToWide(f.protocol);
+            case 5: return f.rule.empty() ? std::wstring{} : Utf8ToWide(f.rule);
+            case 6: return Utf8ToWide(f.outbound);
+            case 7: return FormatBytesW(f.TotalBytes());
+            case 8: return FormatBytesW(f.downloadBytes);
+            case 9: return FormatBytesW(f.uploadBytes);
+            default: return {};
+        }
+    });
 
     auto mkBtn = [&](int id, const char* key) {
         HWND b = CreateWindowExW(
@@ -143,7 +207,17 @@ void WatchlistView::ApplyThemeAndLanguage() {
         SendMessageW(editDetailSearch_, WM_SETFONT, reinterpret_cast<WPARAM>(res.fontRegular), TRUE);
         SendMessageW(editDetailSearch_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("Watch.DetailSearch").c_str()));
     }
-    if (visible_) Layout(bounds_);
+    if (visible_) {
+        Layout(bounds_);
+        InvalidateRect(host_.hwnd, &bounds_, FALSE);
+    }
+}
+
+void WatchlistView::OnConfigUpdated() {
+    if (visible_) {
+        Layout(bounds_);
+        InvalidateRect(host_.hwnd, &bounds_, FALSE);
+    }
 }
 
 void WatchlistView::UpdateDetailHeaders() {
@@ -192,9 +266,18 @@ void WatchlistView::Layout(const RECT& rc) {
     int pad = res.S(14);
     int hdrH = res.S(54);
 
-    int topH = std::max(res.S(210), (H - gap) * 46 / 100);
-    rcRulesCard_ = { rc.left, rc.top, rc.right, rc.top + topH };
-    rcDetailCard_ = { rc.left, rc.top + topH + gap, rc.right, rc.bottom };
+    int availH = std::max<int>(0, H - gap);
+    int minCardH = res.S(140);
+    int topH = 0;
+    if (availH >= minCardH * 2) {
+        topH = std::clamp<int>(availH * 46 / 100, minCardH, availH - minCardH);
+    } else {
+        topH = availH / 2;
+    }
+    LONG rulesBottom = std::min<LONG>(rc.bottom, rc.top + topH);
+    LONG detailTop = std::min<LONG>(rc.bottom, rulesBottom + gap);
+    rcRulesCard_ = { rc.left, rc.top, rc.right, rulesBottom };
+    rcDetailCard_ = { rc.left, detailTop, rc.right, rc.bottom };
 
     // 顶部规则卡右侧按钮排布
     int btnH = res.S(34);
@@ -218,20 +301,20 @@ void WatchlistView::Layout(const RECT& rc) {
             rcRulesCard_.left + res.S(1),
             rcRulesCard_.top + hdrH,
             lvW,
-            std::max(10, static_cast<int>(rcRulesCard_.bottom - rcRulesCard_.top - hdrH - res.S(2))));
+            std::max(0, static_cast<int>(rcRulesCard_.bottom - rcRulesCard_.top - hdrH - res.S(2))));
         if (!hasSavedRulesCols_) {
             VirtualListView::FitColumnsToWidth(lvRules_, {
                 { 0.00, res.S(38),  res.S(42) },  // Checkbox
-                { 0.20, res.S(160), 0 },          // Rule Name
-                { 0.22, res.S(168), 0 },          // Condition
-                { 0.08, res.S(76),  res.S(136) }, // Alert
+                { 0.20, res.S(140), 0 },          // Rule Name
+                { 0.22, res.S(150), 0 },          // Condition
+                { 0.08, res.S(82),  res.S(136) }, // Alert
                 { 0.04, res.S(52),  res.S(72) },  // Active
-                { 0.08, res.S(82),  res.S(120) }, // Down Rate
-                { 0.08, res.S(80),  res.S(118) }, // Up Rate
-                { 0.09, res.S(88),  res.S(124) }, // Period Total
+                { 0.08, res.S(96),  res.S(126) }, // Down Rate
+                { 0.08, res.S(96),  res.S(124) }, // Up Rate
+                { 0.09, res.S(92),  res.S(128) }, // Period Total
                 { 0.05, res.S(60),  res.S(82) },  // Share
-                { 0.08, res.S(84),  res.S(120) }, // Download
-                { 0.08, res.S(80),  res.S(116) }  // Upload
+                { 0.08, res.S(90),  res.S(124) }, // Download
+                { 0.08, res.S(90),  res.S(120) }  // Upload
             }, lvW, res.dpi);
         }
     }
@@ -279,19 +362,19 @@ void WatchlistView::Layout(const RECT& rc) {
             rcDetailCard_.left + res.S(1),
             rcDetailCard_.top + hdrH,
             lvW,
-            std::max(10, static_cast<int>(rcDetailCard_.bottom - rcDetailCard_.top - hdrH - res.S(2))));
+            std::max(0, static_cast<int>(rcDetailCard_.bottom - rcDetailCard_.top - hdrH - res.S(2))));
         if (!hasSavedDetailCols_) {
             VirtualListView::FitColumnsToWidth(lvDetail_, {
                 { 0.00, res.S(74),  res.S(80) },  // Type
-                { 0.14, res.S(126), res.S(210) }, // Process
-                { 0.21, res.S(162), 0 },          // Host
-                { 0.15, res.S(126), 0 },          // Endpoint
+                { 0.14, res.S(120), res.S(210) }, // Process
+                { 0.21, res.S(152), 0 },          // Host
+                { 0.15, res.S(120), 0 },          // Endpoint
                 { 0.00, res.S(52),  res.S(58) },  // Proto
-                { 0.13, res.S(112), 0 },          // Rule
-                { 0.12, res.S(102), res.S(190) }, // Outbound
-                { 0.09, res.S(90),  res.S(126) }, // Total / DownRate
-                { 0.08, res.S(88),  res.S(124) }, // Download / UpRate
-                { 0.08, res.S(86),  res.S(120) }  // Upload / Total
+                { 0.13, res.S(106), 0 },          // Rule
+                { 0.12, res.S(100), res.S(190) }, // Outbound
+                { 0.09, res.S(96),  res.S(130) }, // Total / DownRate
+                { 0.08, res.S(96),  res.S(128) }, // Download / UpRate
+                { 0.08, res.S(90),  res.S(124) }  // Upload / Total
             }, lvW, res.dpi);
         }
     }
@@ -302,14 +385,23 @@ void WatchlistView::RequestDbRefresh() {
     auto [startEp, endEp] = ResolveTimeRangeEpochs(spec);
     std::string scope = host_.state->scope;
 
+    struct WatchRefreshPayload {
+        std::vector<WatchStatRow> stats;
+        OverviewStats ov;
+    };
+
     host_.RunGuarded(
         TaskLane::Query,
         true,
-        [startEp, endEp, scope](TelemetryCoordinator& coord) {
-            return coord.ComputeWatchStatsEpoch(startEp, endEp, scope);
+        [startEp, endEp, scope](TelemetryCoordinator& coord) -> WatchRefreshPayload {
+            WatchRefreshPayload p;
+            p.stats = coord.ComputeWatchStatsEpoch(startEp, endEp, scope);
+            p.ov = coord.QueryOverviewMerged(startEp, endEp);
+            return p;
         },
-        [this](std::vector<WatchStatRow> stats) {
-            rules_ = std::move(stats);
+        [this](WatchRefreshPayload p) {
+            if (host_.onOverviewStatsUpdated) host_.onOverviewStatsUpdated(p.ov);
+            rules_ = std::move(p.stats);
             SortRules();
             if (host_.state->selectedWatchRuleId.empty() && !rules_.empty()) {
                 host_.state->selectedWatchRuleId = rules_[0].rule.id;
@@ -680,7 +772,9 @@ void WatchlistView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         ? (rcBtnAdd_.left - res.S(10))
         : (rcRulesCard_.right - pad);
     RECT rTitle = { rcRulesCard_.left + pad, rcRulesCard_.top, rTitleMaxR, rcRulesCard_.top + hdrH };
-    DrawTextW(hdc, Localization::TW("Watch.RulesTitle").c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    std::wstring rulesTitle = Localization::TW("Watch.RulesTitle");
+    DrawTextW(hdc, rulesTitle.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, rulesTitle, rTitle);
 
     // 明细卡片头部
     DrawElevatedCard(g, rcDetailCard_, res.Sf(6.0f));
@@ -689,7 +783,8 @@ void WatchlistView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         ? Localization::F1W("Watch.DetailSelected", Utf8ToWide(CompiledWatchRule::LocalizedDisplayName(sel->rule)))
         : Localization::TW("Watch.DetailEmpty");
     RECT dRect = { rcDetailCard_.left + pad, rcDetailCard_.top, rcModeHist_.left - res.S(10), rcDetailCard_.top + hdrH };
-    DrawTextW(hdc, dTitle.c_str(), -1, &dRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextW(hdc, dTitle.c_str(), -1, &dRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, dTitle, dRect);
 
     // 历史明细 / 实时活跃 分段槽
     RECT mTrack = { rcModeHist_.left - res.S(2), rcModeHist_.top - res.S(2), rcModeLive_.right + res.S(2), rcModeLive_.bottom + res.S(2) };

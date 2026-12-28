@@ -19,11 +19,23 @@
 
 namespace tl {
 
+class HoverTooltip;
+
+namespace NavIndex {
+constexpr int Overview = 0;
+constexpr int Audit = 1;
+constexpr int Watchlist = 2;
+constexpr int Live = 3;
+constexpr int ProcessProxy = 4;
+constexpr int Settings = 5;
+} // namespace NavIndex
+
 // 跨视图共享的界面会话状态（最小化至托盘销毁窗口后仍由 main 持久保留，恢复窗口时无损复原）
-// 左侧导航顺序：0=总览, 1=实时流量, 2=流量审计, 3=监控规则, 4=进程代理, 5=系统设置
+// 左侧导航顺序：0=总览, 1=流量审计, 2=监控规则, 3=实时流量, 4=进程代理, 5=系统设置
 struct UiSessionState {
-    int activeNav = 0;
+    int activeNav = NavIndex::Overview;
     std::string scope = "ALL";
+    OverviewStats cachedOverviewStats{};
     int rangeIndex = 2; // 0=Today, 1=7d, 2=30d, 3=All, 4=Custom
     SYSTEMTIME customStart{};
     SYSTEMTIME customEnd{};
@@ -34,8 +46,8 @@ struct UiSessionState {
     std::optional<int64_t> exactEndEpoch;
     std::wstring exactRangeLabel;
 
-    // Overview 状态：右下半区在“出站策略”与“目标域名”间切换
-    bool overviewShowHosts = false;
+    // Traffic Audit 右栏子模块标签：0=出站策略, 1=关联维度/域名, 2=接入端口, 3=连接时间线
+    int analyticsRightTab = 0;
 
     // Traffic Audit 状态
     int analyticsDim = 7; // 0=Process, 1=Host, 2=Ip, 3=Port, 4=Rule, 5=Outbound, 6=Client, 7=Logs（默认首栏）
@@ -183,6 +195,7 @@ struct ViewHost {
     HWND hwnd = nullptr;
     HINSTANCE hInst = nullptr;
     UiResources* res = nullptr;
+    HoverTooltip* tooltip = nullptr;
     HIMAGELIST rowHeightImgList = nullptr;
     TelemetryCoordinator* coordinator = nullptr;
     AsyncTaskRunner* runner = nullptr;
@@ -222,6 +235,7 @@ struct ViewHost {
     std::function<void(std::function<void()>)> postToUi;
     std::function<void(int nav)> onNavigate;
     std::function<void(const std::string& scope)> onScopeChanged;
+    std::function<void(const OverviewStats& stats)> onOverviewStatsUpdated;
     std::function<void(int dim, const DrillFilter& drill)> onDrillIntoAnalytics;
     std::function<void(int64_t startEpoch, int64_t endEpoch, const std::wstring& label)> onZoomTimeInterval;
     std::function<void()> onClearExactTime;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(TrafficLens VERSION 1.7.1 LANGUAGES CXX)
+project(TrafficLens VERSION 1.7.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -35,6 +35,8 @@ set(SOURCES
     src/ui/widgets/VirtualListView.cpp
     src/ui/widgets/SparklineChart.cpp
     src/ui/widgets/TrendBarChart.cpp
+    src/ui/widgets/KpiScopeStrip.cpp
+    src/ui/widgets/HoverTooltip.cpp
     src/ui/widgets/ToastBanner.cpp
     src/ui/widgets/CalendarPopup.cpp
     src/ui/dialogs/AppDialogs.cpp

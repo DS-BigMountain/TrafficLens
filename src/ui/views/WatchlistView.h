@@ -24,6 +24,7 @@ public:
     void SetVisible(bool visible);
     void Layout(const RECT& rc);
     void ApplyThemeAndLanguage();
+    void OnConfigUpdated();
     void InvalidateIcons();
     void SaveColumnWidths() const;
 

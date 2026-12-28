@@ -1,29 +1,20 @@
 #include "OverviewView.h"
 #include "../../services/Localization.h"
+#include "../../services/ProcessPathService.h"
 #include "../ThemeManager.h"
 #include "../VectorGraphics.h"
+#include "../widgets/HoverTooltip.h"
 #include <algorithm>
 
 namespace tl {
 
 namespace {
 
-bool PtIn(const RECT& r, POINT p) {
-    return PtInRect(&r, p) != FALSE;
-}
-
 std::string FormatLiveEndpoint(const LiveConnectionRow& c) {
     if (!c.host.empty()) {
         return c.destPort > 0 ? (c.host + ":" + std::to_string(c.destPort)) : c.host;
     }
     return c.EndpointDisplay();
-}
-
-COLORREF ScopeAccentColor(const std::string& scopeKey, const ThemeColors& pal, const SystemAccent& acc) {
-    if (EqualsIgnoreCase(scopeKey, "DIRECT")) return pal.seriesDirect;
-    if (EqualsIgnoreCase(scopeKey, "SYSTEM")) return pal.seriesSystem;
-    if (EqualsIgnoreCase(scopeKey, "REJECT")) return pal.seriesReject;
-    return acc.base;
 }
 
 } // namespace
@@ -49,13 +40,50 @@ void OverviewView::CreateControls() {
         { Localization::TW("Col.Download"), res.S(86), LVCFMT_RIGHT },
         { Localization::TW("Col.Upload"), res.S(82), LVCFMT_RIGHT }
     });
+    VirtualListView::SetCellTooltipProvider(lvTopProc_, [this](int row, int col) -> std::wstring {
+        if (row < 0 || row >= static_cast<int>(topProcs_.size())) return {};
+        const auto& r = topProcs_[static_cast<size_t>(row)];
+        switch (col) {
+            case 0: {
+                std::wstring name = Utf8ToWide(r.name);
+                std::wstring path = ProcessPathService::LookupCachedPathOnly(r.name);
+                return path.empty() ? name : (name + L"\n" + path);
+            }
+            case 1: return FormatBytesW(r.TotalBytes());
+            case 2: return FormatSharePercentW(r.sharePercent);
+            case 3: return FormatBytesW(r.downloadBytes);
+            case 4: return FormatBytesW(r.uploadBytes);
+            default: return {};
+        }
+    });
 
     lvLive_ = VirtualListView::Create(host_.hwnd, host_.hInst, kIdLiveList, res, host_.rowHeightImgList);
     VirtualListView::SetColumns(lvLive_, {
         { Localization::TW("Col.Process"), res.S(116), LVCFMT_LEFT },
         { Localization::TW("Col.Host"), res.S(156), LVCFMT_LEFT },
         { Localization::TW("Col.Rate"), res.S(96), LVCFMT_RIGHT },
-        { Localization::TW("Col.Outbound"), res.S(86), LVCFMT_LEFT }
+        { Localization::TW("Col.Outbound"), res.S(112), LVCFMT_LEFT }
+    });
+    VirtualListView::SetCellTooltipProvider(lvLive_, [this](int row, int col) -> std::wstring {
+        if (row < 0 || row >= static_cast<int>(liveConns_.size())) return {};
+        const auto& c = liveConns_[static_cast<size_t>(row)];
+        switch (col) {
+            case 0: {
+                std::wstring name = Utf8ToWide(c.process);
+                std::wstring path = ProcessPathService::LookupCachedPathOnly(c.process);
+                return path.empty() ? name : (name + L"\n" + path);
+            }
+            case 1: return Utf8ToWide(FormatLiveEndpoint(c));
+            case 2:
+                if (c.downloadRateBps > 0 && c.uploadRateBps > 0) {
+                    return L"↓ " + FormatRateW(c.downloadRateBps) + L"  ↑ " + FormatRateW(c.uploadRateBps);
+                }
+                if (c.downloadRateBps > 0) return L"↓ " + FormatRateW(c.downloadRateBps);
+                if (c.uploadRateBps > 0) return L"↑ " + FormatRateW(c.uploadRateBps);
+                return FormatBytesW(c.TotalBytes());
+            case 3: return Utf8ToWide(!c.outbound.empty() ? c.outbound : c.trafficType);
+            default: return {};
+        }
     });
 
     auto mkGhost = [&](int id, const char* key) {
@@ -102,13 +130,14 @@ void OverviewView::ApplyThemeAndLanguage() {
     }
     if (btnViewAllProc_) SetWindowTextW(btnViewAllProc_, Localization::TW("Overview.ViewAll").c_str());
     if (btnViewAllLive_) SetWindowTextW(btnViewAllLive_, Localization::TW("Overview.ViewLive").c_str());
-    RebuildKpiSlots();
     FitAllTableColumns();
 }
 
 void OverviewView::OnConfigUpdated() {
-    RebuildKpiSlots();
-    if (visible_) Layout(bounds_);
+    if (visible_) {
+        Layout(bounds_);
+        InvalidateRect(host_.hwnd, &bounds_, FALSE);
+    }
 }
 
 void OverviewView::InvalidateIcons() {
@@ -134,10 +163,10 @@ void OverviewView::FitAllTableColumns() {
         RECT r{};
         GetClientRect(lvLive_, &r);
         VirtualListView::FitColumnsToWidth(lvLive_, {
-            { 0.26, res.S(112), res.S(196) },
-            { 0.35, res.S(136), 0 },
-            { 0.21, res.S(102), res.S(138) },
-            { 0.18, res.S(82),  res.S(156) }
+            { 0.24, res.S(106), res.S(184) },
+            { 0.33, res.S(126), 0 },
+            { 0.19, res.S(98),  res.S(132) },
+            { 0.24, res.S(112), res.S(200) }
         }, r.right - r.left, res.dpi);
     }
 }
@@ -151,37 +180,9 @@ void OverviewView::Layout(const RECT& rc) {
 
     int gap = res.S(12);
 
-    // 1. 顶部双联遥测主带：左 63% 历史统计 KPI | 右 37% 集成实时带宽波形
-    int heroH = res.S(130);
-    int minLiveW = std::min<int>(res.S(310), std::max<int>(res.S(220), (W - gap) * 37 / 100));
-    int kpiW = (W - gap) * 63 / 100;
-    if (W - gap - kpiW < minLiveW) kpiW = std::max<int>(res.S(320), W - gap - minLiveW);
-
-    rcKpiStrip_ = { rc.left, rc.top, rc.left + kpiW, rc.top + heroH };
-    rcLiveHero_ = { rcKpiStrip_.right + gap, rc.top, rc.right, rc.top + heroH };
-
-    if (kpiSlots_.empty()) RebuildKpiSlots();
-    int slotCount = std::max<int>(1, static_cast<int>(kpiSlots_.size()));
-    int slotW = (rcKpiStrip_.right - rcKpiStrip_.left) / slotCount;
-    for (size_t i = 0; i < kpiSlots_.size(); ++i) {
-        int sx = rcKpiStrip_.left + static_cast<int>(i) * slotW;
-        int ex = (static_cast<int>(i) == slotCount - 1) ? rcKpiStrip_.right : (sx + slotW);
-        kpiSlots_[i].rect = { sx, rcKpiStrip_.top, ex, rcKpiStrip_.bottom };
-    }
-
-    int liveW = rcLiveHero_.right - rcLiveHero_.left;
-    int rateColW = std::clamp<int>(liveW * 42 / 100, res.S(116), res.S(204));
-    rcLiveSpark_ = {
-        rcLiveHero_.left + rateColW + res.S(12),
-        rcLiveHero_.top + res.S(38),
-        rcLiveHero_.right - res.S(12),
-        rcLiveHero_.bottom - res.S(10)
-    };
-
-    // 2. 中部：历史流量时序趋势柱状图
-    int trendY = rcKpiStrip_.bottom + gap;
-    int trendH = std::clamp<int>((H - heroH - gap * 2) * 28 / 100, res.S(152), res.S(216));
-    rcTrendCard_ = { rc.left, trendY, rc.right, trendY + trendH };
+    // 1. 上半区：历史流量时序趋势柱状图（紧接 MainWindow 共享顶部双联遥测带下方）
+    int trendH = std::clamp<int>((H - gap) * 28 / 100, res.S(152), res.S(216));
+    rcTrendCard_ = { rc.left, rc.top, rc.right, rc.top + trendH };
     rcTrendPlot_ = {
         rcTrendCard_.left + res.S(14),
         rcTrendCard_.top + res.S(44),
@@ -189,7 +190,7 @@ void OverviewView::Layout(const RECT& rc) {
         rcTrendCard_.bottom - res.S(10)
     };
 
-    // 3. 下半区全高双栏：左 55% 应用流量排行（Top 100） | 右 45% 实时活跃连接（全高铺满，严格不超出 rc.bottom）
+    // 2. 下半区全高双栏：左 55% 应用流量排行（Top 100） | 右 45% 实时活跃连接（全高铺满，严格不超出 rc.bottom）
     int botY = rcTrendCard_.bottom + gap;
     int botH = std::max<int>(res.S(120), static_cast<int>(rc.bottom - botY));
     int leftW = std::clamp<int>((W - gap) * 55 / 100, res.S(360), std::max<int>(res.S(360), W - gap - res.S(300)));
@@ -253,12 +254,11 @@ void OverviewView::RequestDbRefresh() {
             return p;
         },
         [this](OverviewPayload p) {
-            stats_ = std::move(p.st);
+            if (host_.onOverviewStatsUpdated) host_.onOverviewStatsUpdated(p.st);
             trendPoints_ = std::move(p.trend);
             trendHourly_ = p.hourly;
             topProcs_ = std::move(p.procs);
             hoveredTrendIdx_ = -1;
-            RebuildKpiSlots();
             SyncTopProcList();
             if (visible_) InvalidateRect(host_.hwnd, &bounds_, FALSE);
         });
@@ -266,7 +266,6 @@ void OverviewView::RequestDbRefresh() {
 
 void OverviewView::RefreshLive() {
     liveSummary_ = host_.coordinator->GetLiveSummary("ALL");
-    rateHistory_ = host_.coordinator->GetRateHistory("ALL");
     liveConns_ = host_.coordinator->GetLiveConnections();
 
     std::sort(liveConns_.begin(), liveConns_.end(), [](const LiveConnectionRow& a, const LiveConnectionRow& b) {
@@ -282,53 +281,9 @@ void OverviewView::RefreshLive() {
 
     SyncLiveList();
     if (visible_) {
-        InvalidateRect(host_.hwnd, &rcLiveHero_, FALSE);
         RECT liveHdr{ rcLiveListCard_.left, rcLiveListCard_.top, rcLiveListCard_.right, rcLiveListCard_.top + host_.res->S(48) };
         InvalidateRect(host_.hwnd, &liveHdr, FALSE);
     }
-}
-
-void OverviewView::RebuildKpiSlots() {
-    auto cfg = host_.coordinator->GetConfig();
-    int64_t allTotal = std::max<int64_t>(0, stats_.AllTotalBytes());
-    int64_t allDown = stats_.proxyDownloadBytes + stats_.directDownloadBytes + stats_.systemDownloadBytes + stats_.rejectDownloadBytes;
-    int64_t allUp = stats_.proxyUploadBytes + stats_.directUploadBytes + stats_.systemUploadBytes + stats_.rejectUploadBytes;
-    if (allDown + allUp == 0 && allTotal > 0) allDown = allTotal;
-
-    auto pct = [allTotal](int64_t v) -> double {
-        return allTotal > 0 ? (static_cast<double>(v) * 100.0 / static_cast<double>(allTotal)) : 0.0;
-    };
-
-    std::vector<KpiSlot> slots;
-    slots.reserve(4);
-    if (cfg.probeMode == ProbeMode::EtwOnly) {
-        int64_t sysTotal = stats_.SystemTotalBytes();
-        slots.push_back({ {}, "SYSTEM", Localization::TW("Kpi.SystemTotal"), sysTotal, stats_.systemDownloadBytes, stats_.systemUploadBytes, 100.0, true });
-        slots.push_back({ {}, "ALL", Localization::TW("Col.Download"), stats_.systemDownloadBytes, stats_.systemDownloadBytes, 0, sysTotal > 0 ? stats_.systemDownloadBytes * 100.0 / sysTotal : 0.0, false });
-        slots.push_back({ {}, "ALL", Localization::TW("Col.Upload"), stats_.systemUploadBytes, 0, stats_.systemUploadBytes, sysTotal > 0 ? stats_.systemUploadBytes * 100.0 / sysTotal : 0.0, false });
-        slots.push_back({ {}, "ALL", Localization::TW("Kpi.AllTotal"), allTotal, allDown, allUp, 100.0, true });
-    } else if (cfg.probeMode == ProbeMode::ProxyOnly) {
-        // 移除「规则拦截」无效零流量卡片，保留核心 3 槽均分展示空间
-        slots.push_back({ {}, "ALL", Localization::TW("Kpi.AllTotal"), allTotal, allDown, allUp, 100.0, true });
-        slots.push_back({ {}, "PROXY", Localization::TW("Kpi.ProxyTotal"), stats_.ProxyTotalBytes(), stats_.proxyDownloadBytes, stats_.proxyUploadBytes, pct(stats_.ProxyTotalBytes()), true });
-        slots.push_back({ {}, "DIRECT", Localization::TW("Kpi.DirectTotal"), stats_.DirectTotalBytes(), stats_.directDownloadBytes, stats_.directUploadBytes, pct(stats_.DirectTotalBytes()), true });
-    } else {
-        slots.push_back({ {}, "ALL", Localization::TW("Kpi.AllTotal"), allTotal, allDown, allUp, 100.0, true });
-        slots.push_back({ {}, "PROXY", Localization::TW("Kpi.ProxyTotal"), stats_.ProxyTotalBytes(), stats_.proxyDownloadBytes, stats_.proxyUploadBytes, pct(stats_.ProxyTotalBytes()), true });
-        slots.push_back({ {}, "DIRECT", Localization::TW("Kpi.DirectTotal"), stats_.DirectTotalBytes(), stats_.directDownloadBytes, stats_.directUploadBytes, pct(stats_.DirectTotalBytes()), true });
-        slots.push_back({ {}, "SYSTEM", Localization::TW("Kpi.SystemTotal"), stats_.SystemTotalBytes(), stats_.systemDownloadBytes, stats_.systemUploadBytes, pct(stats_.SystemTotalBytes()), true });
-    }
-
-    if (rcKpiStrip_.right > rcKpiStrip_.left && !slots.empty()) {
-        int slotCount = static_cast<int>(slots.size());
-        int slotW = (rcKpiStrip_.right - rcKpiStrip_.left) / slotCount;
-        for (int i = 0; i < slotCount; ++i) {
-            int sx = rcKpiStrip_.left + i * slotW;
-            int ex = (i == slotCount - 1) ? rcKpiStrip_.right : (sx + slotW);
-            slots[static_cast<size_t>(i)].rect = { sx, rcKpiStrip_.top, ex, rcKpiStrip_.bottom };
-        }
-    }
-    kpiSlots_ = std::move(slots);
 }
 
 void OverviewView::SyncTopProcList() {
@@ -354,131 +309,8 @@ void OverviewView::SyncLiveList() {
 
 void OverviewView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     if (!visible_) return;
-    PaintKpiStrip(hdc, g);
-    PaintLiveHeroCard(hdc, g);
     PaintTrendCard(hdc, g);
     PaintBottomHeaders(hdc, g);
-}
-
-void OverviewView::PaintKpiStrip(HDC hdc, Gdiplus::Graphics& g) {
-    auto& res = *host_.res;
-    const auto& pal = ThemeManager::Colors();
-    const auto& acc = ThemeManager::Accent();
-    SetBkMode(hdc, TRANSPARENT);
-
-    DrawElevatedCard(g, rcKpiStrip_, res.Sf(6.0f));
-    Gdiplus::Pen divPen(ToGpColor(pal.hairline), 1.0f);
-
-    for (size_t i = 0; i < kpiSlots_.size(); ++i) {
-        const auto& s = kpiSlots_[i];
-        if (s.rect.right <= s.rect.left) continue;
-
-        bool active = s.clickable && EqualsIgnoreCase(host_.state->scope, s.scopeKey);
-        bool hov = (static_cast<int>(i) == hoveredKpi_) && s.clickable;
-        COLORREF accentCol = ScopeAccentColor(s.scopeKey, pal, acc);
-
-        if (hov && !active) {
-            RECT hrc = { s.rect.left + 1, s.rect.top + 1, s.rect.right - 1, s.rect.bottom - 1 };
-            DrawRoundRectAA(g, hrc, res.Sf(4.0f), ToGpColor(pal.bgHover), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-        } else if (active) {
-            RECT arc = { s.rect.left + 1, s.rect.top + 1, s.rect.right - 1, s.rect.bottom - 1 };
-            DrawRoundRectAA(g, arc, res.Sf(4.0f), ToGpColor(pal.bgSurfaceAlt), Gdiplus::Color(0, 0, 0, 0), 0.0f);
-            Gdiplus::SolidBrush topBar(ToGpColor(accentCol));
-            g.FillRectangle(&topBar,
-                static_cast<float>(s.rect.left + res.S(14)),
-                static_cast<float>(s.rect.top + 1),
-                static_cast<float>((s.rect.right - s.rect.left) - res.S(28)),
-                res.Sf(2.5f));
-        }
-
-        if (i > 0) {
-            g.DrawLine(&divPen,
-                static_cast<float>(s.rect.left), static_cast<float>(s.rect.top + res.S(16)),
-                static_cast<float>(s.rect.left), static_cast<float>(s.rect.bottom - res.S(16)));
-        }
-
-        int pad = res.S(14);
-        HGDIOBJ oldF = SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
-        SetTextColor(hdc, active ? accentCol : pal.textSecondary);
-        RECT tr = { s.rect.left + pad, s.rect.top + res.S(14), s.rect.right - res.S(64), s.rect.top + res.S(38) };
-        DrawTextW(hdc, s.title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-        SelectObject(hdc, res.fontBadge);
-        SetTextColor(hdc, active ? pal.textPrimary : pal.textMuted);
-        std::wstring pctTxt = FormatSharePercentW(s.sharePct);
-        RECT pr = { s.rect.right - res.S(64), s.rect.top + res.S(14), s.rect.right - pad, s.rect.top + res.S(38) };
-        DrawTextW(hdc, pctTxt.c_str(), -1, &pr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-        SelectObject(hdc, res.fontKpiSm);
-        SetTextColor(hdc, pal.textPrimary);
-        std::wstring valTxt = FormatBytesW(s.totalBytes);
-        RECT vr = { s.rect.left + pad, s.rect.top + res.S(42), s.rect.right - pad, s.rect.top + res.S(84) };
-        DrawTextW(hdc, valTxt.c_str(), -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-        int subY1 = s.rect.bottom - res.S(34);
-        int subY2 = s.rect.bottom - res.S(12);
-        std::wstring dnStr = L"↓ " + FormatBytesW(s.downBytes);
-        std::wstring upStr = L"↑ " + FormatBytesW(s.upBytes);
-        SelectObject(hdc, res.fontSmallBold);
-        SIZE dsz{};
-        GetTextExtentPoint32W(hdc, dnStr.c_str(), static_cast<int>(dnStr.size()), &dsz);
-        int dnEnd = std::min<int>(s.rect.left + pad + dsz.cx + res.S(2), s.rect.right - pad);
-        RECT dr = { s.rect.left + pad, subY1, dnEnd, subY2 };
-        SetTextColor(hdc, pal.textPrimary);
-        DrawTextW(hdc, dnStr.c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-        if (dnEnd + res.S(8) < s.rect.right - pad) {
-            SelectObject(hdc, res.fontSmall);
-            RECT ur = { dnEnd + res.S(8), subY1, s.rect.right - pad, subY2 };
-            SetTextColor(hdc, pal.textSecondary);
-            DrawTextW(hdc, upStr.c_str(), -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        }
-        SelectObject(hdc, oldF);
-    }
-}
-
-void OverviewView::PaintLiveHeroCard(HDC hdc, Gdiplus::Graphics& g) {
-    auto& res = *host_.res;
-    const auto& pal = ThemeManager::Colors();
-    SetBkMode(hdc, TRANSPARENT);
-
-    DrawElevatedCard(g, rcLiveHero_, res.Sf(6.0f));
-    int pad = res.S(14);
-    int splitX = rcLiveSpark_.left - res.S(10);
-
-    HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
-    SetTextColor(hdc, pal.textPrimary);
-    std::wstring title = Localization::TW("Overview.LiveBandwidth");
-    SIZE tsz{};
-    GetTextExtentPoint32W(hdc, title.c_str(), static_cast<int>(title.size()), &tsz);
-    RECT tr = { rcLiveHero_.left + pad, rcLiveHero_.top + res.S(10), rcLiveHero_.left + pad + tsz.cx + res.S(6), rcLiveHero_.top + res.S(34) };
-    DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-    SelectObject(hdc, res.fontSmall);
-    SetTextColor(hdc, pal.textMuted);
-    std::wstring activeTxt = Localization::F1W("Overview.ActiveBadge", std::to_wstring(liveSummary_.activeConnections));
-    RECT ar = { tr.right + res.S(6), rcLiveHero_.top + res.S(11), rcLiveHero_.right - pad, rcLiveHero_.top + res.S(34) };
-    DrawTextW(hdc, activeTxt.c_str(), -1, &ar, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-    SelectObject(hdc, res.fontKpiSm);
-    SetTextColor(hdc, pal.textPrimary);
-    std::wstring dnTxt = L"↓ " + FormatRateW(liveSummary_.liveDownloadBps);
-    RECT drc = { rcLiveHero_.left + pad, rcLiveHero_.top + res.S(42), splitX - res.S(4), rcLiveHero_.top + res.S(78) };
-    DrawTextW(hdc, dnTxt.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-    SelectObject(hdc, res.fontRegular);
-    SetTextColor(hdc, pal.textSecondary);
-    std::wstring upTxt = L"↑ " + FormatRateW(liveSummary_.liveUploadBps);
-    RECT urc = { rcLiveHero_.left + pad, rcLiveHero_.top + res.S(82), splitX - res.S(4), rcLiveHero_.bottom - res.S(12) };
-    DrawTextW(hdc, upTxt.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-
-    Gdiplus::Pen divPen(ToGpColor(pal.hairline), 1.0f);
-    g.DrawLine(&divPen,
-        static_cast<float>(splitX), static_cast<float>(rcLiveHero_.top + res.S(40)),
-        static_cast<float>(splitX), static_cast<float>(rcLiveHero_.bottom - res.S(12)));
-
-    SelectObject(hdc, oldF);
-    SparklineChart::Draw(hdc, g, rcLiveSpark_, rateHistory_, res, hoveredLiveSpark_);
 }
 
 void OverviewView::PaintTrendCard(HDC hdc, Gdiplus::Graphics& g) {
@@ -502,6 +334,7 @@ void OverviewView::PaintTrendCard(HDC hdc, Gdiplus::Graphics& g) {
     RECT hr = { tr.right + res.S(4), rcTrendCard_.top + res.S(11), rcTrendCard_.right - res.S(250), rcTrendCard_.top + res.S(35) };
     if (hr.right > hr.left + res.S(40)) {
         DrawTextW(hdc, meta.c_str(), -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, meta, hr);
     }
 
     struct LegendItem { std::wstring label; COLORREF color; };
@@ -549,6 +382,7 @@ void OverviewView::PaintBottomHeaders(HDC hdc, Gdiplus::Graphics& g) {
     GetTextExtentPoint32W(hdc, procTitle.c_str(), static_cast<int>(procTitle.size()), &ptsz);
     RECT pr = { rcProcCard_.left + pad, rcProcCard_.top, std::min<int>(procMaxR, rcProcCard_.left + pad + ptsz.cx + res.S(6)), rcProcCard_.top + hdrH };
     DrawTextW(hdc, procTitle.c_str(), -1, &pr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, procTitle, pr);
 
     if (!topProcs_.empty() && procMaxR > pr.right + res.S(36)) {
         SelectObject(hdc, res.fontSmall);
@@ -556,6 +390,7 @@ void OverviewView::PaintBottomHeaders(HDC hdc, Gdiplus::Graphics& g) {
         std::wstring cnt = Localization::F1W("Overview.ResultCount", std::to_wstring(topProcs_.size()));
         RECT pcr = { pr.right + res.S(6), rcProcCard_.top, procMaxR, rcProcCard_.top + hdrH };
         DrawTextW(hdc, cnt.c_str(), -1, &pcr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, cnt, pcr);
     }
 
     // 2. 右侧实时活跃连接卡片头（严格锚定 Layout 产出的 rcBtnViewAllLive_.left）
@@ -570,6 +405,7 @@ void OverviewView::PaintBottomHeaders(HDC hdc, Gdiplus::Graphics& g) {
     GetTextExtentPoint32W(hdc, liveTitle.c_str(), static_cast<int>(liveTitle.size()), &ltsz);
     RECT lr = { rcLiveListCard_.left + pad, rcLiveListCard_.top, std::min<int>(liveMaxR, rcLiveListCard_.left + pad + ltsz.cx + res.S(6)), rcLiveListCard_.top + hdrH };
     DrawTextW(hdc, liveTitle.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, liveTitle, lr);
 
     if (liveMaxR > lr.right + res.S(24)) {
         SelectObject(hdc, res.fontSmall);
@@ -577,6 +413,7 @@ void OverviewView::PaintBottomHeaders(HDC hdc, Gdiplus::Graphics& g) {
         std::wstring liveCnt = std::to_wstring(liveSummary_.activeConnections);
         RECT lcr = { lr.right + res.S(6), rcLiveListCard_.top, liveMaxR, rcLiveListCard_.top + hdrH };
         DrawTextW(hdc, liveCnt.c_str(), -1, &lcr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, liveCnt, lcr);
     }
 
     SelectObject(hdc, oldF);
@@ -590,7 +427,7 @@ bool OverviewView::HandleCommand(WORD id, WORD code, HWND) {
         return true;
     }
     if (id == kIdBtnViewAllLive) {
-        host_.onNavigate(1);
+        host_.onNavigate(NavIndex::Live);
         return true;
     }
     return false;
@@ -851,47 +688,25 @@ LRESULT OverviewView::OnLiveCustomDraw(NMLVCUSTOMDRAW* cd) {
 
 bool OverviewView::HandleMouseMove(POINT pt) {
     if (!visible_) return false;
-    bool changed = false;
-
-    int nk = -1;
-    for (size_t i = 0; i < kpiSlots_.size(); ++i) {
-        if (kpiSlots_[i].clickable && PtIn(kpiSlots_[i].rect, pt)) { nk = static_cast<int>(i); break; }
-    }
-    if (nk != hoveredKpi_) { hoveredKpi_ = nk; changed = true; }
-
-    int nls = SparklineChart::HitTestSlot(rcLiveSpark_, pt);
-    if (nls != hoveredLiveSpark_) {
-        hoveredLiveSpark_ = nls;
-        InvalidateRect(host_.hwnd, &rcLiveHero_, FALSE);
-    }
 
     int nt = TrendBarChart::HitTest(trendHits_, pt);
     if (nt != hoveredTrendIdx_) {
         hoveredTrendIdx_ = nt;
         InvalidateRect(host_.hwnd, &rcTrendCard_, FALSE);
+        return true;
     }
-
-    if (changed) InvalidateRect(host_.hwnd, &rcKpiStrip_, FALSE);
-    return changed;
+    return false;
 }
 
 void OverviewView::HandleMouseLeave() {
-    bool dirty = (hoveredKpi_ != -1 || hoveredLiveSpark_ != -1 || hoveredTrendIdx_ != -1);
-    hoveredKpi_ = -1;
-    hoveredLiveSpark_ = -1;
-    hoveredTrendIdx_ = -1;
-    if (dirty && visible_) InvalidateRect(host_.hwnd, &bounds_, FALSE);
+    if (hoveredTrendIdx_ != -1) {
+        hoveredTrendIdx_ = -1;
+        if (visible_) InvalidateRect(host_.hwnd, &rcTrendCard_, FALSE);
+    }
 }
 
 bool OverviewView::HandleLButtonDown(POINT pt) {
     if (!visible_) return false;
-
-    for (const auto& s : kpiSlots_) {
-        if (s.clickable && PtIn(s.rect, pt)) {
-            host_.onScopeChanged(s.scopeKey);
-            return true;
-        }
-    }
 
     int hitBar = TrendBarChart::HitTest(trendHits_, pt);
     if (hitBar >= 0 && hitBar < static_cast<int>(trendPoints_.size())) {
@@ -915,9 +730,6 @@ bool OverviewView::HandleLButtonDown(POINT pt) {
 
 bool OverviewView::HandleSetCursor(POINT clientPt) {
     if (!visible_) return false;
-    for (const auto& s : kpiSlots_) {
-        if (s.clickable && PtIn(s.rect, clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
-    }
     if (TrendBarChart::HitTest(trendHits_, clientPt) >= 0) {
         SetCursor(LoadCursorW(nullptr, IDC_HAND));
         return true;
