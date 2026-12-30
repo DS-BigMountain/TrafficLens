@@ -3,7 +3,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <cctype>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace tl {
@@ -34,11 +36,39 @@ void DualDeduplicator::SetSelfRelayPid(uint32_t pid) {
 void DualDeduplicator::SetRedirectedPortPredicate(RedirectedPortPredicate predicate) {
     std::lock_guard<std::mutex> lock(mutex_);
     redirectedPortPred_ = std::move(predicate);
+    hasStdPred_.store(static_cast<bool>(redirectedPortPred_), std::memory_order_release);
+}
+
+void DualDeduplicator::SetRedirectedPortCallback(RawRedirectedPortFn fn, void* ctx) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    rawPredActive_.store(false, std::memory_order_seq_cst);
+    while (predInFlight_.load(std::memory_order_seq_cst) != 0) {
+        std::this_thread::yield();
+    }
+    rawPredFn_.store(fn, std::memory_order_release);
+    rawPredCtx_.store(ctx, std::memory_order_release);
+    if (fn != nullptr) {
+        rawPredActive_.store(true, std::memory_order_seq_cst);
+    }
 }
 
 bool DualDeduplicator::ShouldExcludeRedirectedLocalPort(bool isUdp, bool isIpv6, uint16_t localPort) const {
     if (localPort == 0) return false;
     if (!dedupEnabled_.load(std::memory_order_relaxed) || !proxyConnected_.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (rawPredActive_.load(std::memory_order_acquire)) {
+        predInFlight_.fetch_add(1, std::memory_order_seq_cst);
+        if (rawPredActive_.load(std::memory_order_seq_cst)) {
+            RawRedirectedPortFn fn = rawPredFn_.load(std::memory_order_acquire);
+            void* ctx = rawPredCtx_.load(std::memory_order_acquire);
+            bool excluded = fn ? fn(ctx, isUdp, isIpv6, localPort) : false;
+            predInFlight_.fetch_sub(1, std::memory_order_release);
+            return excluded;
+        }
+        predInFlight_.fetch_sub(1, std::memory_order_release);
+    }
+    if (!hasStdPred_.load(std::memory_order_acquire)) {
         return false;
     }
     RedirectedPortPredicate pred;
@@ -147,15 +177,46 @@ void DualDeduplicator::RefreshTunAdaptersIfStale() {
         if (aa->OperStatus != IfOperStatusUp) continue;
         std::string desc = aa->Description ? ToLowerAscii(WideToUtf8(aa->Description)) : "";
         std::string friendly = aa->FriendlyName ? ToLowerAscii(WideToUtf8(aa->FriendlyName)) : "";
-        bool looksTun =
+        bool isWintunOrTap =
             desc.find("wintun") != std::string::npos ||
-            desc.find("wireguard") != std::string::npos ||
-            desc.find("tap-windows") != std::string::npos ||
+            desc.find("tap-windows") != std::string::npos;
+        bool isMetaName =
+            friendly == "meta" ||
+            friendly.rfind("meta-", 0) == 0 ||
+            friendly.rfind("meta_", 0) == 0 ||
+            friendly.rfind("meta ", 0) == 0;
+        bool isUtunName =
+            friendly == "utun" ||
+            (friendly.size() > 4 && friendly.rfind("utun", 0) == 0 &&
+             std::isdigit(static_cast<unsigned char>(friendly[4])) != 0);
+        bool isGenericTunName =
+            friendly == "tun" ||
+            (friendly.size() > 3 && friendly.rfind("tun", 0) == 0 &&
+             std::isdigit(static_cast<unsigned char>(friendly[3])) != 0);
+        bool hasExplicitProxyName =
             friendly.find("mihomo") != std::string::npos ||
-            friendly.find("meta") != std::string::npos ||
             friendly.find("clash") != std::string::npos ||
             friendly.find("sing-tun") != std::string::npos ||
-            friendly.find("flclash") != std::string::npos;
+            friendly.find("sing-box") != std::string::npos ||
+            friendly.find("flclash") != std::string::npos ||
+            friendly.find("nyanpasu") != std::string::npos ||
+            desc.find("mihomo") != std::string::npos ||
+            desc.find("clash") != std::string::npos ||
+            desc.find("sing-tun") != std::string::npos ||
+            desc.find("flclash") != std::string::npos ||
+            isUtunName;
+        bool hasProxyLikeTunName =
+            isMetaName ||
+            isGenericTunName ||
+            friendly == "wintun" ||
+            friendly.find("cfw") != std::string::npos ||
+            friendly.find("verge") != std::string::npos ||
+            friendly.find("hiddify") != std::string::npos ||
+            friendly.find("nekobox") != std::string::npos ||
+            friendly.find("nekoray") != std::string::npos ||
+            friendly.find("v2ray") != std::string::npos ||
+            friendly.find("proxy") != std::string::npos;
+        bool looksTun = hasExplicitProxyName || (isWintunOrTap && hasProxyLikeTunName);
         if (!looksTun) continue;
 
         for (auto* ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
@@ -195,39 +256,12 @@ void DualDeduplicator::RefreshTunAdaptersIfStale() {
     tunSubnetsV6_ = std::move(detectedV6);
 }
 
-bool DualDeduplicator::ShouldExcludeEtwFlow(
-    uint32_t pid,
-    const std::string& processName,
+bool DualDeduplicator::MatchesExcludedProcOrTun(
+    const std::string& lowerNormalizedProcName,
     const std::array<uint8_t, 16>& destIpBytes,
-    bool isIpv6,
-    int /*destPort*/) const {
-    if (ignoreLan_.load(std::memory_order_relaxed)) {
-        if (IsPrivateOrMulticastIp(destIpBytes, isIpv6)) return true;
-    }
-
-    if (!dedupEnabled_.load(std::memory_order_relaxed) || !proxyConnected_.load(std::memory_order_relaxed)) {
-        return false;
-    }
-
-    // 1. 排除已识别的活跃代理内核进程 PID 及本机进程透明代理中继自身 PID
-    uint32_t proxyPid = activeProxyPid_.load(std::memory_order_relaxed);
-    if (proxyPid > 4 && pid == proxyPid) {
-        return true;
-    }
-    uint32_t selfRelay = selfRelayPid_.load(std::memory_order_relaxed);
-    if (selfRelay > 4 && pid == selfRelay) {
-        return true;
-    }
-
-    // 2. 排除 Fake-IP 虚拟目标段（必然已被代理内核通过 TUN 捕获并计入 Proxy 平面）
-    if (IsFakeIpRange(destIpBytes, isIpv6)) {
-        return true;
-    }
-
-    // 3. 排除配置的已知代理核心可执行进程名及 TUN 虚拟网关子网目标
-    std::string normProc = ProcessPathService::NormalizeProcessKey(processName);
+    bool isIpv6) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!normProc.empty() && excludedProcessNames_.count(normProc) > 0) {
+    if (!lowerNormalizedProcName.empty() && excludedProcessNames_.count(lowerNormalizedProcName) > 0) {
         return true;
     }
     bool effectiveV6 = isIpv6;
@@ -270,6 +304,69 @@ bool DualDeduplicator::ShouldExcludeEtwFlow(
         }
     }
     return false;
+}
+
+bool DualDeduplicator::ShouldExcludeEtwFlowNormalized(
+    uint32_t pid,
+    const std::string& lowerNormalizedProcName,
+    const std::array<uint8_t, 16>& destIpBytes,
+    bool isIpv6,
+    int /*destPort*/) const {
+    if (ignoreLan_.load(std::memory_order_relaxed)) {
+        if (IsPrivateOrMulticastIp(destIpBytes, isIpv6)) return true;
+    }
+
+    uint32_t selfRelay = selfRelayPid_.load(std::memory_order_relaxed);
+    if (selfRelay > 4 && pid == selfRelay) {
+        return true;
+    }
+
+    if (!dedupEnabled_.load(std::memory_order_relaxed) || !proxyConnected_.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
+    uint32_t proxyPid = activeProxyPid_.load(std::memory_order_relaxed);
+    if (proxyPid > 4 && pid == proxyPid) {
+        return true;
+    }
+
+    if (IsFakeIpRange(destIpBytes, isIpv6)) {
+        return true;
+    }
+
+    return MatchesExcludedProcOrTun(lowerNormalizedProcName, destIpBytes, isIpv6);
+}
+
+bool DualDeduplicator::ShouldExcludeEtwFlow(
+    uint32_t pid,
+    const std::string& processName,
+    const std::array<uint8_t, 16>& destIpBytes,
+    bool isIpv6,
+    int /*destPort*/) const {
+    if (ignoreLan_.load(std::memory_order_relaxed)) {
+        if (IsPrivateOrMulticastIp(destIpBytes, isIpv6)) return true;
+    }
+
+    uint32_t selfRelay = selfRelayPid_.load(std::memory_order_relaxed);
+    if (selfRelay > 4 && pid == selfRelay) {
+        return true;
+    }
+
+    if (!dedupEnabled_.load(std::memory_order_relaxed) || !proxyConnected_.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
+    uint32_t proxyPid = activeProxyPid_.load(std::memory_order_relaxed);
+    if (proxyPid > 4 && pid == proxyPid) {
+        return true;
+    }
+
+    if (IsFakeIpRange(destIpBytes, isIpv6)) {
+        return true;
+    }
+
+    std::string normProc = ProcessPathService::NormalizeProcessKey(processName);
+    return MatchesExcludedProcOrTun(normProc, destIpBytes, isIpv6);
 }
 
 uint32_t DualDeduplicator::FindListeningTcpPid(uint16_t port) {

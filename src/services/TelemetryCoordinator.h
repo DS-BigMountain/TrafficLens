@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -20,19 +21,6 @@
 #include <vector>
 
 namespace tl {
-
-struct RateSample {
-    int64_t downBps = 0;
-    int64_t upBps = 0;
-    int64_t proxyDownBps = 0;
-    int64_t proxyUpBps = 0;
-    int64_t directDownBps = 0;
-    int64_t directUpBps = 0;
-    int64_t systemDownBps = 0;
-    int64_t systemUpBps = 0;
-    int64_t rejectDownBps = 0;
-    int64_t rejectUpBps = 0;
-};
 
 struct LiveSummary {
     bool proxyEnabled = false;
@@ -68,6 +56,7 @@ public:
     void SetAlertCallback(AlertCallback cb);
 
     AppConfig GetConfig() const;
+    uint64_t GetConfigVersion() const { return configVersion_.load(std::memory_order_acquire); }
     void UpdateConfig(const AppConfig& updated);
     void UpdateUiGeometry(
         const std::optional<WindowPlacementConfig>& placement,
@@ -151,18 +140,6 @@ public:
         std::optional<int64_t> endEpoch,
         const std::string& scope) const;
 
-    // 兼容旧字符串桶接口
-    std::vector<WatchStatRow> ComputeWatchStats(
-        const std::optional<std::string>& startBucket,
-        const std::string& scope,
-        const std::optional<std::string>& endBucket = std::nullopt) const;
-
-    std::vector<DetailedFlowRow> GetWatchMatchedFlows(
-        const WatchRule& rule,
-        const std::optional<std::string>& startBucket,
-        const std::string& scope,
-        const std::optional<std::string>& endBucket = std::nullopt) const;
-
     // 主动代理控制与诊断汇总
     std::vector<std::string> FetchProxyGroups() const;
     std::pair<bool, std::string> CloseProxyConnection(const std::string& connId) const;
@@ -171,13 +148,10 @@ public:
 
     // 进程级透明 SOCKS5 转发引擎控制与观测
     ProcessProxyStats GetProcessProxyStats() const;
-    ProxyRuntimeInfo GetProxyRuntimeInfo() const;
-    ProxyRuntimeInfo RefreshProxyRuntimeInfoNow();
     bool AddProcessToProxyWhitelist(
         const std::string& processName,
         const std::string& fullPath = {},
         const std::string& groupId = {});
-    bool IsProcessInProxyWhitelist(const std::string& processName, const std::string& fullPath = {}) const;
     bool IsProcessInProxyWhitelistGroup(const std::string& processName, const std::string& groupId, const std::string& fullPath = {}) const;
     std::string CreateProcessProxyGroup(
         const std::string& name,
@@ -187,6 +161,7 @@ public:
 
     // 阶段二扩展可观测性与运维接口
     ProcessProxyTelemetrySnapshot GetProcessProxyTelemetry() const;
+    std::vector<LiveConnectionRow> GetProcessProxyLiveConnections() const;
     ClashCoreInfo GetClashCoreInfo() const;
     ClashCoreInfo RefreshClashCoreInfoNow();
     ProcessProxyPortProbeResult ProbeProcessProxyPort(
@@ -210,8 +185,10 @@ private:
     TrafficDatabase& database_;
     DualDeduplicator deduplicator_;
 
+    mutable std::mutex configWriteMutex_;
     mutable std::mutex configMutex_;
     AppConfig config_;
+    std::atomic<uint64_t> configVersion_{ 1 };
 
     std::atomic<bool> uiActive_{ true };
     std::atomic<bool> stopRequested_{ false };
@@ -220,13 +197,32 @@ private:
     EtwNetworkProbe etwProbe_;
     ProcessProxyEngine processProxy_;
 
+    using PendingMap = std::unordered_map<TrafficBucketKey, TrafficMetrics, TrafficBucketKeyHash>;
+
+    struct PendingSnapshot {
+        PendingMap local;
+        std::shared_ptr<const PendingMap> inFlight;
+
+        bool Empty() const noexcept {
+            return local.empty() && (!inFlight || inFlight->empty());
+        }
+
+        template <typename Fn>
+        void ForEach(Fn&& fn) const {
+            for (const auto& [k, v] : local) fn(k, v);
+            if (inFlight) {
+                for (const auto& [k, v] : *inFlight) fn(k, v);
+            }
+        }
+    };
+
     mutable std::mutex probeLifecycleMutex_;
     mutable std::mutex flushMutex_;
     mutable std::mutex bufferMutex_;
-    std::unordered_map<TrafficBucketKey, TrafficMetrics, TrafficBucketKeyHash> pending_;
-    std::unordered_map<TrafficBucketKey, TrafficMetrics, TrafficBucketKeyHash> inFlightPending_;
+    PendingMap pending_;
+    std::shared_ptr<const PendingMap> inFlightPending_;
     std::deque<ConnectionEventRow> pendingEvents_;
-    std::vector<ConnectionEventRow> inFlightEvents_;
+    std::shared_ptr<const std::vector<ConnectionEventRow>> inFlightEvents_;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> recentDialErrors_;
 
     mutable std::mutex rawLogMutex_;
@@ -259,6 +255,8 @@ private:
     mutable WindowsSystemProxyInfo cachedSysProxy_{};
     mutable std::chrono::steady_clock::time_point lastSysProxyCheck_{};
 
+    static bool StaticIsRedirectedPort(void* ctx, bool isUdp, bool isIpv6, uint16_t localPort) noexcept;
+    void UpdateConfigLocked(AppConfig updated);
     void BindEngineCallbacks();
     void UnbindEngineCallbacks();
     WindowsSystemProxyInfo GetCachedWindowsSystemProxy() const;
@@ -270,11 +268,12 @@ private:
     void OnRelayFailureEvent(ConnectionEventRow ev);
     void OnProxyRawLog(ProxyLogEntry entry);
     void SynthClockLoop();
-    void EvaluateLiveAlerts();
+    void EvaluateLiveRateAlerts();
+    void EvaluateDailyQuotaAlerts();
     void FlushLoop();
     void RunAutoPruneIfNeeded(bool force);
 
-    std::unordered_map<TrafficBucketKey, TrafficMetrics, TrafficBucketKeyHash> SnapshotPending() const;
+    PendingSnapshot SnapshotPending() const;
     std::vector<ConnectionEventRow> SnapshotPendingEvents() const;
     static bool MatchesBucketFilter(
         const TrafficBucketKey& k,
@@ -300,7 +299,7 @@ private:
         const std::string& keyword,
         const DrillFilter& drill);
     static ProxyLogEntry ConvertEventToLogEntry(const ConnectionEventRow& ev);
-    std::vector<ProxyLogEntry> SnapshotLiveLogs() const;
+    std::vector<ProxyLogEntry> SnapshotLiveLogs(uint64_t minSeq = 0) const;
 };
 
 } // namespace tl

@@ -33,6 +33,7 @@ public:
     static constexpr int kIdEditSocksPass   = 2620;
     static constexpr int kIdEditDnsUpstream = 2621;
     static constexpr int kIdEditCustomCidrs = 2622;
+    static constexpr int kIdLiveList        = 2623;
     static constexpr UINT_PTR kTimerAnimId  = 2690;
 
     explicit ProcessProxyView(ViewHost& host);
@@ -73,11 +74,11 @@ private:
 
     ViewHost& host_;
     bool visible_ = false;
-    bool hasSavedRuleColWidths_ = false;
     RECT bounds_{};
 
     HWND lvGroups_ = nullptr;
     HWND lvRules_ = nullptr;
+    HWND lvProxyLive_ = nullptr;
     HWND editHost_ = nullptr;
     HWND editPort_ = nullptr;
     HWND editSocksUser_ = nullptr;
@@ -102,6 +103,10 @@ private:
 
     // 几何布局缓存（Layout 单一真相源，Paint 直接复用）
     RECT rcEngineCard_{};
+    RECT rcStatusCard_{};
+    RECT rcKpiCard_{};
+    RECT rcConfigCard_{};
+    int configDivY_ = 0;
     RECT rcGroupsCard_{};
     RECT rcRulesCard_{};
     RECT rcMasterToggle_{};
@@ -112,14 +117,20 @@ private:
     RECT rcBtnRefreshDrv_{};
     RECT rcBtnNewGroup_{};
     RECT rcBtnAddApp_{};
+    RECT rcGwModeDock_{};
     RECT rcGwModeBtns_[2]{};     // 0=自动探测 Clash, 1=手动指定
     RECT rcHostBox_{};
     RECT rcPortBox_{};
+    RECT rcTestResult_{};
     RECT rcAdvancedBtn_{};
     RECT rcTglBypassLan_{};
+    RECT rcLanHit_{};
     int lanLblRight_ = 0;
     RECT rcTglLocalSniff_{};
+    RECT rcSniffHit_{};
     int sniffLblRight_ = 0;
+    int policyDivX_ = 0;
+    RECT rcFailPolicyDock_{};
     RECT rcFailPolicyBtns_[2]{}; // 0=Fail-Closed, 1=Fail-Open
     RECT rcRow2Meta_{};
     RECT rcAdvancedPanel_{};
@@ -132,8 +143,12 @@ private:
     RECT rcSocksPassTip_{};
     RECT rcDnsUpstreamTip_{};
     RECT rcCustomCidrsTip_{};
+    RECT rcKpiStrip_{};
     RECT rcKpiCards_[4]{};
     RECT rcListenersBar_{};
+    RECT rcLiveFilterDock_{};
+    RECT rcLiveFilterBtns_[3]{}; // 0=All, 1=TCP, 2=UDP
+    RECT rcLivePauseBtn_{};
 
     // 状态、遥测与草稿
     ProcessProxyConfig draft_{};
@@ -147,9 +162,11 @@ private:
     bool suppressGroupNotify_ = false;
     bool testingGateway_ = false;
     bool startingDriver_ = false;
+    bool togglingMaster_ = false;
     bool fetchingClashGroups_ = false;
     bool advancedExpanded_ = false;
     bool socksPassVisible_ = false;
+    uint64_t lastConfigVersion_ = 0;
     uint64_t lastTelemetryHash_ = 0;
     std::wstring testResultText_;
     bool testResultOk_ = false;
@@ -160,6 +177,20 @@ private:
     int hoveredFailPolicy_ = -1; // 0=FailClosed, 1=FailOpen
     bool hoveredAdvanced_ = false;
     bool hoveredPassEye_ = false;
+    bool hoveredKpiCard_ = false;
+
+    // A 区双态：策略分组规则列表 <-> 被代理进程透明转发实时连接表
+    bool showingLive_ = false;
+    int liveFilter_ = 0; // 0=All, 1=TCP, 2=UDP
+    bool livePaused_ = false;
+    int hoveredLiveFilter_ = -1;
+    bool hoveredLivePause_ = false;
+    int64_t liveNowEpochSec_ = 0;
+    SortState liveSort_{ -1, false };
+    bool suppressLiveNotify_ = false;
+    std::vector<LiveConnectionRow> liveSnapshot_;
+    std::vector<LiveConnectionRow> filteredLiveRows_;
+    std::vector<std::string> liveRowKeys_;
 
     struct ToggleAnim {
         float from = 0.0f;
@@ -187,6 +218,12 @@ private:
     void UpdateEditEnableState();
     void SyncGroupsList(const std::string& selectGroupId = {});
     void SyncRulesList(const std::string& selectRuleId = {});
+    void ShowLiveConnectionsView();
+    void ShowGroupRulesView(const std::string& groupId);
+    void RefreshProxyLiveConnections(bool force = false);
+    void ApplyLiveFilterAndSort();
+    void SyncLiveListView();
+    void PaintLiveAreaHeader(HDC hdc, Gdiplus::Graphics& g, int rHdrH);
     void ToggleMasterEnabled();
     void SaveGatewaySettings();
     void RunTestGatewayAsync();
@@ -195,6 +232,8 @@ private:
     void RefreshDriverDetection();
 
     void OpenNewGroupDialog();
+    int FindGroupIndexById(const std::string& groupId) const;
+    int FindVisibleRuleIndexById(const std::string& ruleId) const;
     void EditGroupAt(int groupIdx);
     void ToggleGroupAt(int groupIdx);
     void DeleteGroupAt(int groupIdx);
@@ -205,10 +244,12 @@ private:
 
     void OpenAddAppDialog();
     void OpenAddDirPicker();
+    void EditRuleAt(int visibleRowIdx);
     void EditSelectedRule();
     void ToggleRuleAt(int visibleRowIdx);
     void OpenRuleRootDirectory(int visibleRowIdx);
     void MoveRuleToGroup(int visibleRowIdx, const std::string& targetGroupId);
+    void DeleteRuleAt(int visibleRowIdx);
     void DeleteSelectedRule();
     void ShowRuleContextMenu(int visibleRowIdx, POINT screenPt);
 

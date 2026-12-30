@@ -66,10 +66,11 @@ POINT ToastBanner::ComputeAnchorPos(HWND owner, int w, int h) const {
     int cw = std::max<int>(1, cli.right - cli.left);
     int ch = std::max<int>(1, cli.bottom - cli.top);
 
-    UINT dpi = GetDpiForWindow(owner);
+    UINT dpi = dpi_ ? dpi_ : GetDpiForWindow(owner);
     if (!dpi) dpi = 96;
     int marginX = MulDiv(20, static_cast<int>(dpi), 96);
     int marginY = MulDiv(18, static_cast<int>(dpi), 96);
+    int waPad   = MulDiv(8,  static_cast<int>(dpi), 96);
 
     POINT local{ cw - marginX - w, ch - marginY - h };
     if (local.x < marginX) local.x = marginX;
@@ -82,21 +83,41 @@ POINT ToastBanner::ComputeAnchorPos(HWND owner, int w, int h) const {
     mi.cbSize = sizeof(mi);
     if (mon && GetMonitorInfoW(mon, &mi)) {
         const RECT& wa = mi.rcWork;
-        if (local.x + w > wa.right - 8) local.x = wa.right - 8 - w;
-        if (local.y + h > wa.bottom - 8) local.y = wa.bottom - 8 - h;
-        if (local.x < wa.left + 8) local.x = wa.left + 8;
-        if (local.y < wa.top + 8) local.y = wa.top + 8;
+        if (local.x + w > wa.right - waPad) local.x = wa.right - waPad - w;
+        if (local.y + h > wa.bottom - waPad) local.y = wa.bottom - waPad - h;
+        if (local.x < wa.left + waPad) local.x = wa.left + waPad;
+        if (local.y < wa.top + waPad) local.y = wa.top + waPad;
     }
     return local;
 }
 
-void ToastBanner::RenderLayered(HWND owner, const UiResources& res, BYTE alpha) {
-    if (!popupHwnd_ || !IsWindow(popupHwnd_) || text_.empty()) return;
+void ToastBanner::ReleaseSurface() {
+    if (surfaceDc_) {
+        if (surfaceOldBmp_) {
+            SelectObject(surfaceDc_, surfaceOldBmp_);
+            surfaceOldBmp_ = nullptr;
+        }
+        DeleteDC(surfaceDc_);
+        surfaceDc_ = nullptr;
+    }
+    if (surfaceBmp_) {
+        DeleteObject(surfaceBmp_);
+        surfaceBmp_ = nullptr;
+    }
+    popupW_ = 0;
+    popupH_ = 0;
+    anchorPos_ = { 0, 0 };
+}
+
+bool ToastBanner::RenderSurface(HWND owner, const UiResources& res, BYTE alpha) {
+    ReleaseSurface();
+    if (!popupHwnd_ || !IsWindow(popupHwnd_) || text_.empty()) return false;
     if (!owner || !IsWindow(owner) || IsIconic(owner) || !IsWindowVisible(owner)) {
         ShowWindow(popupHwnd_, SW_HIDE);
-        return;
+        return false;
     }
 
+    dpi_ = res.dpi ? res.dpi : 96;
     const auto& th = ThemeManager::Colors();
     const auto& acc = ThemeManager::Accent();
     float sf = res.Sf(1.0f);
@@ -106,7 +127,7 @@ void ToastBanner::RenderLayered(HWND owner, const UiResources& res, BYTE alpha) 
     int maxCardW = std::clamp(static_cast<int>(cli.right - cli.left) - res.S(48), res.S(220), res.S(520));
 
     HDC screenDc = GetDC(nullptr);
-    if (!screenDc) return;
+    if (!screenDc) return false;
 
     // 1. 测量文本尺寸（使用与主界面一致的 Microsoft YaHei UI 字号）
     Gdiplus::FontFamily family(L"Microsoft YaHei UI");
@@ -157,7 +178,7 @@ void ToastBanner::RenderLayered(HWND owner, const UiResources& res, BYTE alpha) 
         if (bmp) DeleteObject(bmp);
         if (memDc) DeleteDC(memDc);
         ReleaseDC(nullptr, screenDc);
-        return;
+        return false;
     }
     std::memset(bits, 0, static_cast<size_t>(totalW) * static_cast<size_t>(totalH) * 4);
     HGDIOBJ oldBmp = SelectObject(memDc, bmp);
@@ -222,49 +243,69 @@ void ToastBanner::RenderLayered(HWND owner, const UiResources& res, BYTE alpha) 
         g.DrawString(text_.c_str(), static_cast<INT>(text_.size()), &font, txtRect, &fmt, &txtBr);
     }
 
+    surfaceDc_ = memDc;
+    surfaceBmp_ = bmp;
+    surfaceOldBmp_ = oldBmp;
     popupW_ = totalW;
     popupH_ = totalH;
+    anchorPos_ = ComputeAnchorPos(owner, totalW, totalH);
     lastAlpha_ = alpha;
 
-    POINT ptDst = ComputeAnchorPos(owner, totalW, totalH);
     POINT ptSrc{ 0, 0 };
-    SIZE wndSz{ totalW, totalH };
+    SIZE wndSz{ popupW_, popupH_ };
     BLENDFUNCTION bf{};
     bf.BlendOp = AC_SRC_OVER;
     bf.BlendFlags = 0;
     bf.SourceConstantAlpha = alpha;
     bf.AlphaFormat = AC_SRC_ALPHA;
 
-    UpdateLayeredWindow(popupHwnd_, screenDc, &ptDst, &wndSz, memDc, &ptSrc, 0, &bf, ULW_ALPHA);
+    UpdateLayeredWindow(popupHwnd_, screenDc, &anchorPos_, &wndSz, surfaceDc_, &ptSrc, 0, &bf, ULW_ALPHA);
     if (!IsWindowVisible(popupHwnd_)) {
         ShowWindow(popupHwnd_, SW_SHOWNOACTIVATE);
     }
 
-    SelectObject(memDc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(memDc);
     ReleaseDC(nullptr, screenDc);
+    return true;
+}
+
+void ToastBanner::UpdateAlpha(BYTE alpha) {
+    if (!popupHwnd_ || !IsWindow(popupHwnd_)) return;
+    BLENDFUNCTION bf{};
+    bf.BlendOp = AC_SRC_OVER;
+    bf.BlendFlags = 0;
+    bf.SourceConstantAlpha = alpha;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    if (!UpdateLayeredWindow(popupHwnd_, nullptr, nullptr, nullptr, nullptr, nullptr, 0, &bf, ULW_ALPHA) && surfaceDc_) {
+        HDC screenDc = GetDC(nullptr);
+        if (screenDc) {
+            POINT ptSrc{ 0, 0 };
+            SIZE wndSz{ popupW_, popupH_ };
+            UpdateLayeredWindow(popupHwnd_, screenDc, &anchorPos_, &wndSz, surfaceDc_, &ptSrc, 0, &bf, ULW_ALPHA);
+            ReleaseDC(nullptr, screenDc);
+        }
+    }
+    lastAlpha_ = alpha;
 }
 
 void ToastBanner::Show(HWND owner, HINSTANCE hInst, const std::wstring& message, bool isError, const UiResources& res, int durationMs) {
-    if (message.empty() || !owner || !IsWindow(owner)) {
+    if (message.empty() || !owner || !IsWindow(owner) || IsIconic(owner) || !IsWindowVisible(owner)) {
         Hide();
         return;
     }
     text_ = message;
     isError_ = isError;
     durationMs_ = std::max(1000, durationMs);
+    dpi_ = res.dpi ? res.dpi : 96;
     shownAt_ = std::chrono::steady_clock::now();
     active_ = true;
 
-    if (!EnsureWindow(owner, hInst)) {
-        active_ = false;
+    if (!EnsureWindow(owner, hInst) || !RenderSurface(owner, res, 48)) {
+        Hide();
         return;
     }
-    RenderLayered(owner, res, 48);
 }
 
-bool ToastBanner::Tick(HWND owner, const UiResources& res) {
+bool ToastBanner::Tick(HWND owner, const UiResources& /*res*/) {
     if (!active_) return false;
     if (!owner || !IsWindow(owner) || IsIconic(owner) || !IsWindowVisible(owner)) {
         Hide();
@@ -290,7 +331,7 @@ bool ToastBanner::Tick(HWND owner, const UiResources& res) {
     }
 
     if (targetAlpha != lastAlpha_) {
-        RenderLayered(owner, res, targetAlpha);
+        UpdateAlpha(targetAlpha);
     }
     return true;
 }
@@ -301,8 +342,8 @@ void ToastBanner::Reposition(HWND owner) {
         ShowWindow(popupHwnd_, SW_HIDE);
         return;
     }
-    POINT pt = ComputeAnchorPos(owner, popupW_, popupH_);
-    SetWindowPos(popupHwnd_, nullptr, pt.x, pt.y, 0, 0,
+    anchorPos_ = ComputeAnchorPos(owner, popupW_, popupH_);
+    SetWindowPos(popupHwnd_, nullptr, anchorPos_.x, anchorPos_.y, 0, 0,
         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
@@ -310,6 +351,7 @@ void ToastBanner::Hide() {
     active_ = false;
     text_.clear();
     lastAlpha_ = 0;
+    ReleaseSurface();
     if (popupHwnd_ && IsWindow(popupHwnd_)) {
         ShowWindow(popupHwnd_, SW_HIDE);
     }
@@ -319,6 +361,7 @@ void ToastBanner::Destroy() {
     active_ = false;
     text_.clear();
     lastAlpha_ = 0;
+    ReleaseSurface();
     if (popupHwnd_) {
         if (IsWindow(popupHwnd_)) DestroyWindow(popupHwnd_);
         popupHwnd_ = nullptr;

@@ -28,17 +28,24 @@ public:
 private:
     HWND popupHwnd_ = nullptr;
     HWND ownerHwnd_ = nullptr;
+    HDC surfaceDc_ = nullptr;
+    HBITMAP surfaceBmp_ = nullptr;
+    HGDIOBJ surfaceOldBmp_ = nullptr;
     std::wstring text_;
     bool isError_ = false;
     bool active_ = false;
     int durationMs_ = 2400;
     int popupW_ = 0;
     int popupH_ = 0;
+    POINT anchorPos_{ 0, 0 };
+    UINT dpi_ = 96;
     BYTE lastAlpha_ = 0;
     std::chrono::steady_clock::time_point shownAt_{};
 
     bool EnsureWindow(HWND owner, HINSTANCE hInst);
-    void RenderLayered(HWND owner, const UiResources& res, BYTE alpha);
+    bool RenderSurface(HWND owner, const UiResources& res, BYTE alpha);
+    void UpdateAlpha(BYTE alpha);
+    void ReleaseSurface();
     POINT ComputeAnchorPos(HWND owner, int w, int h) const;
 };
 

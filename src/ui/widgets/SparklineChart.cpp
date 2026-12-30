@@ -3,6 +3,7 @@
 #include "../VectorGraphics.h"
 #include "../../common/Types.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace tl {
@@ -46,8 +47,8 @@ void SparklineChart::Draw(
     Gdiplus::Pen basePen(ToGpColor(th.borderSubtle), 1.0f);
     g.DrawLine(&basePen, x, botY, x + w, botY);
 
-    std::vector<double> downVals(kSlots, 0.0);
-    std::vector<double> upVals(kSlots, 0.0);
+    std::array<double, kSlots> downVals{};
+    std::array<double, kSlots> upVals{};
     if (!history.empty()) {
         size_t copyCount = std::min(kSlots, history.size());
         for (size_t i = 0; i < copyCount; ++i) {
@@ -66,8 +67,8 @@ void SparklineChart::Draw(
     float topPad = 4.0f;
     float usableH = std::max(4.0f, botY - (y + topPad));
 
-    auto drawSeries = [&](const std::vector<double>& vals, COLORREF col, BYTE fillTopAlpha, float strokeW, bool dashed) {
-        std::vector<Gdiplus::PointF> pts(kSlots);
+    auto drawSeries = [&](const std::array<double, kSlots>& vals, COLORREF col, BYTE fillTopAlpha, float strokeW) {
+        std::array<Gdiplus::PointF, kSlots> pts{};
         for (size_t i = 0; i < kSlots; ++i) {
             float px = x + (w * static_cast<float>(i)) / static_cast<float>(kSlots - 1);
             float norm = static_cast<float>(std::clamp(vals[i] / scaleMax, 0.0, 1.0));
@@ -91,7 +92,6 @@ void SparklineChart::Draw(
         }
 
         Gdiplus::Pen linePen(ToGpColor(col), strokeW);
-        if (dashed) linePen.SetDashStyle(Gdiplus::DashStyleDash);
         linePen.SetLineJoin(Gdiplus::LineJoinRound);
         linePen.SetStartCap(Gdiplus::LineCapRound);
         linePen.SetEndCap(Gdiplus::LineCapRound);
@@ -100,8 +100,8 @@ void SparklineChart::Draw(
 
     Gdiplus::GraphicsState savedState = g.Save();
     g.SetClip(Gdiplus::RectF(x, y, w, std::max(1.0f, botY - y + 1.0f)), Gdiplus::CombineModeIntersect);
-    drawSeries(upVals,   th.textSecondary, th.isDark ? 14 : 10, 1.25f * sf, false);
-    drawSeries(downVals, th.textPrimary,   th.isDark ? 36 : 22, 1.90f * sf, false);
+    drawSeries(upVals,   th.textSecondary, th.isDark ? 14 : 10, 1.25f * sf);
+    drawSeries(downVals, th.textPrimary,   th.isDark ? 36 : 22, 1.90f * sf);
     g.Restore(savedState);
 
     // 右上角峰值标尺文本

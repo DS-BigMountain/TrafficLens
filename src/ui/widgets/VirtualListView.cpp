@@ -1,5 +1,5 @@
 #include "VirtualListView.h"
-#include <uxtheme.h>
+#include "HoverTooltip.h"
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -9,93 +9,154 @@ namespace tl {
 namespace {
 
 constexpr UINT_PTR kLvTooltipSubclassId = 101;
-constexpr UINT_PTR kLvTooltipTimerId = 4201;
+constexpr UINT_PTR kLvHeaderGuardSubclassId = 102;
 
 struct LvTooltipState {
     HWND lv = nullptr;
-    HWND tipHwnd = nullptr;
+    HWND hdr = nullptr;
+    TrackedTooltip tooltip;
     UINT dpi = 96;
     bool mouseTracking = false;
-    bool trackingActive = false;
-    bool pendingShow = false;
     int activeRow = -1;
     int activeCol = -1;
-    POINT pendingPt{};
-    std::wstring activeText;
+    int lastCheckedRow = -1;
+    int lastCheckedCol = -1;
     VirtualListView::CellTooltipProvider provider;
+    std::vector<FlexColumn> lastFitSpecs;
+    UINT lastFitDpi = 96;
+    int lastFittedClientW = -1;
+    bool userCustomizedCols = false;
+    bool inFitColumns = false;
 };
 
-TTTOOLINFOW MakeLvToolInfo(HWND lv, const wchar_t* text) {
-    TTTOOLINFOW ti{};
-    ti.cbSize = TTTOOLINFOW_V2_SIZE;
-    ti.uFlags = TTF_IDISHWND | TTF_TRACK | TTF_ABSOLUTE;
-    ti.hwnd = lv;
-    ti.uId = reinterpret_cast<UINT_PTR>(lv);
-    ti.lpszText = const_cast<LPWSTR>(text ? text : L"");
-    return ti;
+bool IsFixedColumn(const LvTooltipState* st, int col) {
+    if (!st || col < 0 || col >= static_cast<int>(st->lastFitSpecs.size())) return false;
+    return st->lastFitSpecs[static_cast<size_t>(col)].weight <= 0.0;
 }
 
-void ApplyLvTooltipTheme(LvTooltipState* st, bool isDark, UINT dpi) {
-    if (!st) return;
-    st->dpi = dpi ? dpi : 96;
-    if (!st->tipHwnd || !IsWindow(st->tipHwnd)) return;
-    SetWindowTheme(st->tipHwnd, isDark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
-    const auto& pal = ThemeManager::Colors();
-    SendMessageW(st->tipHwnd, TTM_SETTIPBKCOLOR, static_cast<WPARAM>(pal.bgSurface), 0);
-    SendMessageW(st->tipHwnd, TTM_SETTIPTEXTCOLOR, static_cast<WPARAM>(pal.textPrimary), 0);
-    SendMessageW(st->tipHwnd, TTM_SETMAXTIPWIDTH, 0, MulDiv(480, static_cast<int>(st->dpi), 96));
+int ColumnMinWidth(const LvTooltipState* st, int col) {
+    if (!st || col < 0 || col >= static_cast<int>(st->lastFitSpecs.size())) return 24;
+    return std::max(24, st->lastFitSpecs[static_cast<size_t>(col)].minWidth);
 }
 
-void HideLvTooltip(LvTooltipState* st) {
-    if (!st) return;
-    if (st->lv && IsWindow(st->lv)) {
-        KillTimer(st->lv, kLvTooltipTimerId);
-    }
-    if (st->trackingActive && st->tipHwnd && IsWindow(st->tipHwnd) && st->lv) {
-        TTTOOLINFOW ti = MakeLvToolInfo(st->lv, L"");
-        SendMessageW(st->tipHwnd, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&ti));
-    }
-    st->trackingActive = false;
-    st->pendingShow = false;
-    st->activeRow = -1;
-    st->activeCol = -1;
-    st->activeText.clear();
-}
+void FillRightEdgeAfterDrag(HWND lv, LvTooltipState* st, int trackedCol, bool allowLeftOfTracked) {
+    if (!lv || !st || st->inFitColumns || st->lastFitSpecs.empty()) return;
+    RECT cli{};
+    GetClientRect(lv, &cli);
+    int cliW = static_cast<int>(cli.right - cli.left);
+    if (cliW <= 0) return;
 
-void ShowLvTooltipTracked(LvTooltipState* st, POINT clientPt) {
-    if (!st || !st->lv || !st->tipHwnd || !IsWindow(st->lv) || !IsWindow(st->tipHwnd) ||
-        !IsWindowVisible(st->lv) || st->activeText.empty()) {
-        HideLvTooltip(st);
+    HWND hdr = ListView_GetHeader(lv);
+    int colCount = hdr ? Header_GetItemCount(hdr) : 0;
+    size_t n = std::min<size_t>(st->lastFitSpecs.size(), static_cast<size_t>(std::max(0, colCount)));
+    if (n == 0) return;
+
+    int sum = 0;
+    for (size_t i = 0; i < n; ++i) sum += ListView_GetColumnWidth(lv, static_cast<int>(i));
+    if (sum >= cliW) {
+        st->lastFittedClientW = cliW;
         return;
     }
 
-    HWND root = GetAncestor(st->lv, GA_ROOT);
-    if (root && (!IsWindowVisible(root) || IsIconic(root))) {
-        HideLvTooltip(st);
-        return;
-    }
+    int extra = cliW - sum;
+    size_t targetIdx = n;
+    auto pickTarget = [&](bool uncappedOnly, bool rightOnly) -> size_t {
+        for (size_t i = n; i > 0; --i) {
+            size_t idx = i - 1;
+            if (static_cast<int>(idx) == trackedCol) continue;
+            if (rightOnly && static_cast<int>(idx) <= trackedCol) continue;
+            if (st->lastFitSpecs[idx].weight <= 0.0) continue;
+            if (uncappedOnly && st->lastFitSpecs[idx].maxWidth != 0) continue;
+            return idx;
+        }
+        return n;
+    };
 
-    POINT scrPt = clientPt;
-    ClientToScreen(st->lv, &scrPt);
-    int x = scrPt.x + MulDiv(12, static_cast<int>(st->dpi), 96);
-    int y = scrPt.y + MulDiv(20, static_cast<int>(st->dpi), 96);
-
-    HMONITOR hMon = MonitorFromWindow(root ? root : st->lv, MONITOR_DEFAULTTONULL);
-    if (hMon) {
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(hMon, &mi)) {
-            int maxX = std::max<int>(mi.rcWork.left, mi.rcWork.right - MulDiv(120, static_cast<int>(st->dpi), 96));
-            int maxY = std::max<int>(mi.rcWork.top, mi.rcWork.bottom - MulDiv(40, static_cast<int>(st->dpi), 96));
-            x = std::clamp<int>(x, mi.rcWork.left + MulDiv(4, static_cast<int>(st->dpi), 96), maxX);
-            y = std::clamp<int>(y, mi.rcWork.top + MulDiv(4, static_cast<int>(st->dpi), 96), maxY);
+    targetIdx = pickTarget(true, true);
+    if (targetIdx == n) targetIdx = pickTarget(false, true);
+    if (targetIdx == n && allowLeftOfTracked) targetIdx = pickTarget(true, false);
+    if (targetIdx == n && allowLeftOfTracked) targetIdx = pickTarget(false, false);
+    if (targetIdx == n && allowLeftOfTracked) {
+        for (size_t i = n; i > 0; --i) {
+            size_t idx = i - 1;
+            if (st->lastFitSpecs[idx].weight > 0.0) {
+                targetIdx = idx;
+                break;
+            }
         }
     }
+    if (targetIdx == n) return;
 
-    SendMessageW(st->tipHwnd, TTM_TRACKPOSITION, 0, MAKELPARAM(x, y));
-    TTTOOLINFOW ti = MakeLvToolInfo(st->lv, st->activeText.c_str());
-    SendMessageW(st->tipHwnd, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&ti));
-    st->trackingActive = true;
+    st->inFitColumns = true;
+    ListView_SetColumnWidth(lv, static_cast<int>(targetIdx),
+        ListView_GetColumnWidth(lv, static_cast<int>(targetIdx)) + extra);
+    st->lastFittedClientW = cliW;
+    st->inFitColumns = false;
+}
+
+LRESULT CALLBACK LvHeaderGuardSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    auto* st = reinterpret_cast<LvTooltipState*>(dwRefData);
+    switch (msg) {
+        case WM_SETCURSOR: {
+            if (st && LOWORD(lParam) == HTCLIENT) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                HDHITTESTINFO hti{};
+                hti.pt = pt;
+                SendMessageW(hwnd, HDM_HITTEST, 0, reinterpret_cast<LPARAM>(&hti));
+                if ((hti.flags & (HHT_ONDIVIDER | HHT_ONDIVOPEN)) != 0 && IsFixedColumn(st, hti.iItem)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    return TRUE;
+                }
+            }
+            break;
+        }
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            if (st) {
+                POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                HDHITTESTINFO hti{};
+                hti.pt = pt;
+                SendMessageW(hwnd, HDM_HITTEST, 0, reinterpret_cast<LPARAM>(&hti));
+                if ((hti.flags & (HHT_ONDIVIDER | HHT_ONDIVOPEN)) != 0 && IsFixedColumn(st, hti.iItem)) {
+                    return 0;
+                }
+            }
+            break;
+        }
+        case WM_NCDESTROY:
+            if (st && st->hdr == hwnd) st->hdr = nullptr;
+            RemoveWindowSubclass(hwnd, LvHeaderGuardSubclassProc, uIdSubclass);
+            break;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void HideLvTooltip(LvTooltipState* st, bool resetChecked = false) {
+    if (!st) return;
+    st->tooltip.Hide();
+    st->activeRow = -1;
+    st->activeCol = -1;
+    if (resetChecked) {
+        st->lastCheckedRow = -1;
+        st->lastCheckedCol = -1;
+    }
+}
+
+void RefreshFitIfClientChanged(HWND lv, LvTooltipState* st) {
+    if (!lv || !st || !IsWindow(lv)) return;
+    if (st->inFitColumns || st->lastFitSpecs.empty()) return;
+    RECT cli{};
+    GetClientRect(lv, &cli);
+    int cliW = static_cast<int>(cli.right - cli.left);
+    if (cliW > 0 && cliW != st->lastFittedClientW) {
+        auto specsCopy = st->lastFitSpecs;
+        UINT dpiCopy = st->lastFitDpi;
+        VirtualListView::FitColumnsToWidth(lv, specsCopy, cliW, dpiCopy);
+    }
 }
 
 LRESULT CALLBACK LvTooltipSubclassProc(
@@ -117,13 +178,19 @@ LRESULT CALLBACK LvTooltipSubclassProc(
             int row = hti.iItem;
             int col = hti.iSubItem;
             if (row < 0 || col < 0) {
-                HideLvTooltip(st);
+                HideLvTooltip(st, true);
                 break;
             }
-            if (row == st->activeRow && col == st->activeCol && (st->trackingActive || st->pendingShow)) {
-                if (st->pendingShow) st->pendingPt = pt;
+            if (row == st->activeRow && col == st->activeCol && st->tooltip.IsActiveOrPending()) {
+                st->tooltip.UpdatePendingPos(pt);
                 break;
             }
+            if (row == st->lastCheckedRow && col == st->lastCheckedCol &&
+                st->activeRow < 0 && !st->tooltip.IsActiveOrPending()) {
+                break;
+            }
+            st->lastCheckedRow = row;
+            st->lastCheckedCol = col;
 
             wchar_t dispBuf[1024]{};
             ListView_GetItemText(hwnd, row, col, dispBuf, 1024);
@@ -131,7 +198,7 @@ LRESULT CALLBACK LvTooltipSubclassProc(
             std::wstring provText = st->provider ? st->provider(row, col) : std::wstring{};
             std::wstring fullText = !provText.empty() ? provText : dispText;
             if (fullText.empty()) {
-                HideLvTooltip(st);
+                HideLvTooltip(st, false);
                 break;
             }
 
@@ -142,7 +209,7 @@ LRESULT CALLBACK LvTooltipSubclassProc(
                 RECT cellRc{};
                 if (VirtualListView::GetSubItemRectFixed(hwnd, row, col, cellRc)) {
                     int pad = MulDiv(16, static_cast<int>(st->dpi), 96);
-                    if (col == 0) pad += MulDiv(24, static_cast<int>(st->dpi), 96);
+                    if (col == 0) pad += MulDiv(36, static_cast<int>(st->dpi), 96);
                     int availW = std::max<int>(4, static_cast<int>(cellRc.right - cellRc.left) - pad);
                     HDC hdc = GetDC(hwnd);
                     if (hdc) {
@@ -159,43 +226,19 @@ LRESULT CALLBACK LvTooltipSubclassProc(
             }
 
             if (!richer && !overflows) {
-                HideLvTooltip(st);
+                HideLvTooltip(st, false);
                 break;
             }
 
             st->activeRow = row;
             st->activeCol = col;
-            st->activeText = std::move(fullText);
-            st->pendingPt = pt;
-
-            if (st->tipHwnd && IsWindow(st->tipHwnd)) {
-                TTTOOLINFOW ti = MakeLvToolInfo(hwnd, st->activeText.c_str());
-                SendMessageW(st->tipHwnd, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
-            }
-            if (st->trackingActive) {
-                KillTimer(hwnd, kLvTooltipTimerId);
-                st->pendingShow = false;
-                ShowLvTooltipTracked(st, pt);
-            } else {
-                st->pendingShow = true;
-                SetTimer(hwnd, kLvTooltipTimerId, 200, nullptr);
-            }
+            st->tooltip.ShowDelayedOrUpdate(fullText, pt);
             break;
         }
-        case WM_TIMER:
-            if (wParam == kLvTooltipTimerId && st) {
-                KillTimer(hwnd, kLvTooltipTimerId);
-                if (st->pendingShow && !st->activeText.empty()) {
-                    st->pendingShow = false;
-                    ShowLvTooltipTracked(st, st->pendingPt);
-                }
-                return 0;
-            }
-            break;
         case WM_MOUSELEAVE:
             if (st) {
                 st->mouseTracking = false;
-                HideLvTooltip(st);
+                HideLvTooltip(st, true);
             }
             break;
         case WM_LBUTTONDOWN:
@@ -204,17 +247,142 @@ LRESULT CALLBACK LvTooltipSubclassProc(
         case WM_HSCROLL:
         case WM_MOUSEWHEEL:
         case WM_KILLFOCUS:
-            HideLvTooltip(st);
+            HideLvTooltip(st, true);
             break;
         case WM_SHOWWINDOW:
-            if (!wParam) HideLvTooltip(st);
+            if (!wParam) HideLvTooltip(st, true);
             break;
+        case WM_SIZE: {
+            LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+            if (st) {
+                st->lastCheckedRow = -1;
+                st->lastCheckedCol = -1;
+                if (!st->inFitColumns && !st->lastFitSpecs.empty()) {
+                    RefreshFitIfClientChanged(hwnd, st);
+                }
+            }
+            return res;
+        }
+        case LVM_SETITEMCOUNT: {
+            LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+            if (st) {
+                st->lastCheckedRow = -1;
+                st->lastCheckedCol = -1;
+                if (!st->inFitColumns && !st->lastFitSpecs.empty()) {
+                    RefreshFitIfClientChanged(hwnd, st);
+                }
+            }
+            return res;
+        }
+        case WM_NOTIFY: {
+            auto* nh = reinterpret_cast<const NMHDR*>(lParam);
+            if (nh && st && !st->inFitColumns && !st->lastFitSpecs.empty()) {
+                UINT code = nh->code;
+                if (code == HDN_BEGINTRACKW || code == HDN_BEGINTRACKA) {
+                    auto* nmh = reinterpret_cast<const NMHEADERW*>(lParam);
+                    if (nmh && IsFixedColumn(st, nmh->iItem)) {
+                        return TRUE;
+                    }
+                }
+                if (code == HDN_DIVIDERDBLCLICKW || code == HDN_DIVIDERDBLCLICKA) {
+                    auto* nmh = reinterpret_cast<const NMHEADERW*>(lParam);
+                    if (nmh && IsFixedColumn(st, nmh->iItem)) {
+                        return TRUE;
+                    }
+                    int col = nmh ? nmh->iItem : -1;
+                    LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+                    if (col >= 0 && col < static_cast<int>(st->lastFitSpecs.size())) {
+                        int minW = ColumnMinWidth(st, col);
+                        if (ListView_GetColumnWidth(hwnd, col) < minW) {
+                            st->inFitColumns = true;
+                            ListView_SetColumnWidth(hwnd, col, minW);
+                            st->inFitColumns = false;
+                        }
+                        st->userCustomizedCols = true;
+                        st->lastCheckedRow = -1;
+                        st->lastCheckedCol = -1;
+                        FillRightEdgeAfterDrag(hwnd, st, col, true);
+                    }
+                    return res;
+                }
+                if (code == HDN_ITEMCHANGINGW || code == HDN_ITEMCHANGINGA ||
+                    code == HDN_TRACKW || code == HDN_TRACKA) {
+                    auto* nmh = reinterpret_cast<NMHEADERW*>(lParam);
+                    if (nmh && nmh->pitem && (nmh->pitem->mask & HDI_WIDTH)) {
+                        int col = nmh->iItem;
+                        if (col >= 0 && col < static_cast<int>(st->lastFitSpecs.size())) {
+                            int minW = ColumnMinWidth(st, col);
+                            if (IsFixedColumn(st, col)) {
+                                if (nmh->pitem->cxy != minW) {
+                                    if (ListView_GetColumnWidth(hwnd, col) != minW) {
+                                        st->inFitColumns = true;
+                                        ListView_SetColumnWidth(hwnd, col, minW);
+                                        st->inFitColumns = false;
+                                    }
+                                    return TRUE;
+                                }
+                            } else if (nmh->pitem->cxy < minW) {
+                                if (ListView_GetColumnWidth(hwnd, col) != minW) {
+                                    st->inFitColumns = true;
+                                    ListView_SetColumnWidth(hwnd, col, minW);
+                                    st->inFitColumns = false;
+                                    FillRightEdgeAfterDrag(hwnd, st, col, false);
+                                }
+                                return TRUE;
+                            }
+                        }
+                    }
+                }
+                if (code == HDN_ITEMCHANGEDW || code == HDN_ITEMCHANGEDA) {
+                    auto* nmh = reinterpret_cast<const NMHEADERW*>(lParam);
+                    int col = (nmh && nmh->pitem && (nmh->pitem->mask & HDI_WIDTH)) ? nmh->iItem : -1;
+                    LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+                    if (col >= 0 && col < static_cast<int>(st->lastFitSpecs.size())) {
+                        int minW = ColumnMinWidth(st, col);
+                        int curW = ListView_GetColumnWidth(hwnd, col);
+                        if (IsFixedColumn(st, col) ? (curW != minW) : (curW < minW)) {
+                            st->inFitColumns = true;
+                            ListView_SetColumnWidth(hwnd, col, minW);
+                            st->inFitColumns = false;
+                        }
+                        HWND hdr = ListView_GetHeader(hwnd);
+                        if (hdr && GetCapture() == hdr) {
+                            FillRightEdgeAfterDrag(hwnd, st, col, false);
+                        }
+                        st->lastCheckedRow = -1;
+                        st->lastCheckedCol = -1;
+                    }
+                    return res;
+                }
+                if (code == HDN_ENDTRACKW || code == HDN_ENDTRACKA) {
+                    auto* nmh = reinterpret_cast<const NMHEADERW*>(lParam);
+                    int trackedCol = nmh ? nmh->iItem : -1;
+                    LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+                    if (trackedCol >= 0 && trackedCol < static_cast<int>(st->lastFitSpecs.size())) {
+                        int minW = ColumnMinWidth(st, trackedCol);
+                        int curW = ListView_GetColumnWidth(hwnd, trackedCol);
+                        if (IsFixedColumn(st, trackedCol) ? (curW != minW) : (curW < minW)) {
+                            st->inFitColumns = true;
+                            ListView_SetColumnWidth(hwnd, trackedCol, minW);
+                            st->inFitColumns = false;
+                        }
+                    }
+                    st->userCustomizedCols = true;
+                    st->lastCheckedRow = -1;
+                    st->lastCheckedCol = -1;
+                    FillRightEdgeAfterDrag(hwnd, st, trackedCol, true);
+                    return res;
+                }
+            }
+            return DefSubclassProc(hwnd, msg, wParam, lParam);
+        }
         case WM_NCDESTROY:
             if (st) {
-                HideLvTooltip(st);
-                if (st->tipHwnd && IsWindow(st->tipHwnd)) {
-                    DestroyWindow(st->tipHwnd);
+                if (st->hdr && IsWindow(st->hdr)) {
+                    RemoveWindowSubclass(st->hdr, LvHeaderGuardSubclassProc, kLvHeaderGuardSubclassId);
+                    st->hdr = nullptr;
                 }
+                st->tooltip.Detach();
                 delete st;
             }
             RemoveWindowSubclass(hwnd, LvTooltipSubclassProc, uIdSubclass);
@@ -234,19 +402,16 @@ LvTooltipState* EnsureLvTooltipSubclass(HWND lv, HINSTANCE hInst, UINT dpi) {
     st->dpi = dpi ? dpi : GetDpiForWindow(lv);
     if (st->dpi == 0) st->dpi = 96;
     if (!hInst) hInst = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(lv, GWLP_HINSTANCE));
-    st->tipHwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        TOOLTIPS_CLASSW,
-        nullptr,
-        WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
-        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
-        lv, nullptr, hInst, nullptr);
-    if (st->tipHwnd) {
-        TTTOOLINFOW ti = MakeLvToolInfo(lv, L"");
-        SendMessageW(st->tipHwnd, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
-        ApplyLvTooltipTheme(st, ThemeManager::IsDark(), st->dpi);
-    }
+    st->tooltip.Attach(lv, hInst, st->dpi, 480);
     SetWindowSubclass(lv, LvTooltipSubclassProc, kLvTooltipSubclassId, reinterpret_cast<DWORD_PTR>(st));
+    if (HWND hdr = ListView_GetHeader(lv)) {
+        LONG_PTR hStyle = GetWindowLongPtrW(hdr, GWL_STYLE);
+        if ((hStyle & HDS_FULLDRAG) == 0) {
+            SetWindowLongPtrW(hdr, GWL_STYLE, hStyle | HDS_FULLDRAG);
+        }
+        st->hdr = hdr;
+        SetWindowSubclass(hdr, LvHeaderGuardSubclassProc, kLvHeaderGuardSubclassId, reinterpret_cast<DWORD_PTR>(st));
+    }
     return st;
 }
 
@@ -255,7 +420,7 @@ LvTooltipState* EnsureLvTooltipSubclass(HWND lv, HINSTANCE hInst, UINT dpi) {
 HWND VirtualListView::Create(HWND parent, HINSTANCE hInst, int id, const UiResources& res, HIMAGELIST rowHeightImgList) {
     HWND lv = CreateWindowExW(
         0, WC_LISTVIEWW, L"",
-        WS_CHILD | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        WS_CHILD | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
         0, 0, 100, 100,
         parent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst, nullptr);
     ListView_SetExtendedListViewStyle(lv, LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT);
@@ -273,11 +438,34 @@ void VirtualListView::SetCellTooltipProvider(HWND lv, CellTooltipProvider provid
     auto* st = EnsureLvTooltipSubclass(lv, nullptr, GetDpiForWindow(lv));
     if (st) {
         st->provider = std::move(provider);
+        st->lastCheckedRow = -1;
+        st->lastCheckedCol = -1;
     }
 }
 
 void VirtualListView::SetColumns(HWND lv, const std::vector<std::tuple<std::wstring, int, int>>& cols) {
     if (!lv) return;
+    LvTooltipState* st = nullptr;
+    DWORD_PTR refData = 0;
+    if (GetWindowSubclass(lv, LvTooltipSubclassProc, kLvTooltipSubclassId, &refData) && refData) {
+        st = reinterpret_cast<LvTooltipState*>(refData);
+    }
+    struct FitGuard {
+        LvTooltipState* s;
+        bool prev = false;
+        explicit FitGuard(LvTooltipState* p) : s(p), prev(p ? p->inFitColumns : false) {
+            if (s) s->inFitColumns = true;
+        }
+        ~FitGuard() {
+            if (s) s->inFitColumns = prev;
+        }
+    } guard(st);
+    if (st) {
+        st->lastFitSpecs.clear();
+        st->lastFittedClientW = -1;
+        HideLvTooltip(st, true);
+    }
+
     HWND hdr = ListView_GetHeader(lv);
     int oldCount = hdr ? Header_GetItemCount(hdr) : 0;
     for (int i = oldCount - 1; i >= 0; --i) ListView_DeleteColumn(lv, i);
@@ -309,81 +497,209 @@ void VirtualListView::FitColumnsToWidth(HWND lv, const std::vector<FlexColumn>& 
     int colCount = hdr ? Header_GetItemCount(hdr) : static_cast<int>(specs.size());
     if (colCount <= 0) return;
 
-    int vscroll = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi ? dpi : 96);
-    if (vscroll <= 0) vscroll = GetSystemMetrics(SM_CXVSCROLL);
-    int targetW = std::max(64, availWidth - vscroll - 2);
+    LvTooltipState* st = EnsureLvTooltipSubclass(lv, nullptr, dpi ? dpi : GetDpiForWindow(lv));
+    if (st && st->inFitColumns) return;
 
-    size_t n = std::min<size_t>(specs.size(), static_cast<size_t>(colCount));
-    std::vector<int> widths(n, 0);
-    std::vector<bool> locked(n, false);
+    struct FitGuard {
+        LvTooltipState* s;
+        explicit FitGuard(LvTooltipState* p) : s(p) { if (s) s->inFitColumns = true; }
+        ~FitGuard() { if (s) s->inFitColumns = false; }
+    } guard(st);
 
-    int minSum = 0;
-    for (size_t i = 0; i < n; ++i) {
-        widths[i] = std::max(24, specs[i].minWidth);
-        minSum += widths[i];
-        if (specs[i].weight <= 0.0) locked[i] = true;
+    if (st) {
+        st->lastFitSpecs = specs;
+        st->lastFitDpi = dpi;
+        st->lastCheckedRow = -1;
+        st->lastCheckedCol = -1;
     }
 
-    if (targetW > minSum) {
-        int extra = targetW - minSum;
-        for (int pass = 0; pass < 4 && extra > 0; ++pass) {
-            double totalWeight = 0.0;
-            for (size_t i = 0; i < n; ++i) {
-                if (!locked[i] && specs[i].weight > 0.0) totalWeight += specs[i].weight;
-            }
-            if (totalWeight <= 0.0) break;
+    size_t n = std::min<size_t>(specs.size(), static_cast<size_t>(colCount));
+    std::vector<int> minWidths(n, 24);
+    int minSum = 0;
+    for (size_t i = 0; i < n; ++i) {
+        minWidths[i] = std::max(24, specs[i].minWidth);
+        minSum += minWidths[i];
+    }
 
-            int distributed = 0;
-            bool hitCap = false;
+    auto distributeRemainderToFlexible = [&](std::vector<int>& widths, int extra, bool respectMaxFirst) {
+        if (extra <= 0) return;
+        std::vector<bool> locked(n, false);
+        for (size_t i = 0; i < n; ++i) {
+            if (specs[i].weight <= 0.0) locked[i] = true;
+            else if (respectMaxFirst && specs[i].maxWidth > 0 && widths[i] >= specs[i].maxWidth) locked[i] = true;
+        }
+        if (respectMaxFirst) {
+            for (size_t pass = 0; pass < n + 2 && extra > 0; ++pass) {
+                double totalWeight = 0.0;
+                for (size_t i = 0; i < n; ++i) {
+                    if (!locked[i] && specs[i].weight > 0.0) totalWeight += specs[i].weight;
+                }
+                if (totalWeight <= 0.0) break;
+
+                int distributed = 0;
+                bool hitCap = false;
+                for (size_t i = 0; i < n; ++i) {
+                    if (locked[i] || specs[i].weight <= 0.0) continue;
+                    int add = static_cast<int>(std::floor(extra * (specs[i].weight / totalWeight)));
+                    if (specs[i].maxWidth > 0 && widths[i] + add >= specs[i].maxWidth) {
+                        int allowed = std::max(0, specs[i].maxWidth - widths[i]);
+                        widths[i] += allowed;
+                        distributed += allowed;
+                        locked[i] = true;
+                        hitCap = true;
+                    } else {
+                        widths[i] += add;
+                        distributed += add;
+                    }
+                }
+                extra -= distributed;
+                if (!hitCap) break;
+            }
+            if (extra > 0) {
+                size_t best = n;
+                double bestW = -1.0;
+                for (size_t i = 0; i < n; ++i) {
+                    if (!locked[i] && specs[i].weight > bestW) {
+                        bestW = specs[i].weight;
+                        best = i;
+                    }
+                }
+                if (best < n) {
+                    if (specs[best].maxWidth > 0) {
+                        int allow = std::max(0, specs[best].maxWidth - widths[best]);
+                        int give = std::min(extra, allow);
+                        widths[best] += give;
+                        extra -= give;
+                    } else {
+                        widths[best] += extra;
+                        extra = 0;
+                    }
+                }
+            }
+        }
+        // 所有带权重列均触及 maxWidth 仍有剩余宽度时，突破 maxWidth 按权重继续分配，确保始终顶满右边缘
+        if (extra > 0) {
+            double totalWeight = 0.0;
+            size_t bestIdx = n;
+            double bestW = -1.0;
             for (size_t i = 0; i < n; ++i) {
-                if (locked[i] || specs[i].weight <= 0.0) continue;
-                int add = static_cast<int>(std::floor(extra * (specs[i].weight / totalWeight)));
-                if (specs[i].maxWidth > 0 && widths[i] + add >= specs[i].maxWidth) {
-                    int allowed = std::max(0, specs[i].maxWidth - widths[i]);
-                    widths[i] += allowed;
-                    distributed += allowed;
-                    locked[i] = true;
-                    hitCap = true;
-                } else {
+                if (specs[i].weight > 0.0) {
+                    totalWeight += specs[i].weight;
+                    if (specs[i].weight > bestW) {
+                        bestW = specs[i].weight;
+                        bestIdx = i;
+                    }
+                }
+            }
+            if (totalWeight > 0.0) {
+                int distributed = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if (specs[i].weight <= 0.0) continue;
+                    int add = static_cast<int>(std::floor(extra * (specs[i].weight / totalWeight)));
                     widths[i] += add;
                     distributed += add;
                 }
+                extra -= distributed;
+                if (extra > 0 && bestIdx < n) {
+                    widths[bestIdx] += extra;
+                    extra = 0;
+                }
+            } else if (n > 0) {
+                widths[n - 1] += extra;
+                extra = 0;
             }
-            extra -= distributed;
-            if (!hitCap) break;
         }
-        if (extra > 0) {
-            size_t best = n;
-            double bestW = -1.0;
+    };
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        RECT cli{};
+        GetClientRect(lv, &cli);
+        int cliW = static_cast<int>(cli.right - cli.left);
+        int targetW = (cliW > 0) ? std::max(64, cliW) : std::max(64, availWidth - 2);
+
+        std::vector<int> widths(n, 0);
+        bool preserveUser = (st && st->userCustomizedCols);
+        if (preserveUser) {
+            int curSum = 0;
             for (size_t i = 0; i < n; ++i) {
-                if (!locked[i] && specs[i].weight > bestW) {
-                    bestW = specs[i].weight;
-                    best = i;
+                if (specs[i].weight <= 0.0) {
+                    widths[i] = minWidths[i];
+                } else {
+                    int cur = ListView_GetColumnWidth(lv, static_cast<int>(i));
+                    widths[i] = std::max(minWidths[i], cur);
+                }
+                curSum += widths[i];
+            }
+            if (curSum < targetW) {
+                distributeRemainderToFlexible(widths, targetW - curSum, true);
+            } else if (curSum > targetW && targetW >= minSum) {
+                int excess = curSum - targetW;
+                int shrinkableSum = 0;
+                for (size_t i = 0; i < n; ++i) shrinkableSum += std::max(0, widths[i] - minWidths[i]);
+                if (shrinkableSum > 0) {
+                    int reduced = 0;
+                    for (size_t i = 0; i < n && excess > reduced; ++i) {
+                        int avail = std::max(0, widths[i] - minWidths[i]);
+                        if (avail <= 0) continue;
+                        int cut = std::min(avail, static_cast<int>(std::floor(static_cast<double>(excess) * avail / shrinkableSum)));
+                        widths[i] -= cut;
+                        reduced += cut;
+                    }
+                    int rem = excess - reduced;
+                    for (size_t i = n; i > 0 && rem > 0; --i) {
+                        size_t idx = i - 1;
+                        int avail = std::max(0, widths[idx] - minWidths[idx]);
+                        int cut = std::min(avail, rem);
+                        widths[idx] -= cut;
+                        rem -= cut;
+                    }
                 }
             }
-            if (best < n) {
-                widths[best] += extra;
+        } else {
+            widths = minWidths;
+            if (targetW > minSum) {
+                distributeRemainderToFlexible(widths, targetW - minSum, true);
             }
         }
-    }
 
-    bool anyChanged = false;
-    for (size_t i = 0; i < n; ++i) {
-        if (ListView_GetColumnWidth(lv, static_cast<int>(i)) != widths[i]) {
-            anyChanged = true;
-            break;
-        }
-    }
-    if (!anyChanged) return;
+        if (st) st->lastFittedClientW = targetW;
 
-    SendMessageW(lv, WM_SETREDRAW, FALSE, 0);
-    for (size_t i = 0; i < n; ++i) {
-        if (ListView_GetColumnWidth(lv, static_cast<int>(i)) != widths[i]) {
-            ListView_SetColumnWidth(lv, static_cast<int>(i), widths[i]);
+        bool anyChanged = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (ListView_GetColumnWidth(lv, static_cast<int>(i)) != widths[i]) {
+                anyChanged = true;
+                break;
+            }
         }
+        if (anyChanged) {
+            SendMessageW(lv, WM_SETREDRAW, FALSE, 0);
+            for (size_t i = 0; i < n; ++i) {
+                if (ListView_GetColumnWidth(lv, static_cast<int>(i)) != widths[i]) {
+                    ListView_SetColumnWidth(lv, static_cast<int>(i), widths[i]);
+                }
+            }
+            SendMessageW(lv, WM_SETREDRAW, TRUE, 0);
+            RedrawWindow(lv, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+
+        RECT cliAfter{};
+        GetClientRect(lv, &cliAfter);
+        int cliAfterW = static_cast<int>(cliAfter.right - cliAfter.left);
+        if (cliAfterW <= 0 || cliAfterW == targetW) break;
     }
-    SendMessageW(lv, WM_SETREDRAW, TRUE, 0);
-    RedrawWindow(lv, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+bool VirtualListView::HasUserCustomizedColumns(HWND lv) {
+    if (!lv || !IsWindow(lv)) return false;
+    DWORD_PTR refData = 0;
+    if (!GetWindowSubclass(lv, LvTooltipSubclassProc, kLvTooltipSubclassId, &refData) || !refData) return false;
+    return reinterpret_cast<LvTooltipState*>(refData)->userCustomizedCols;
+}
+
+void VirtualListView::MarkUserCustomizedColumns(HWND lv, bool customized) {
+    if (!lv || !IsWindow(lv)) return;
+    auto* st = EnsureLvTooltipSubclass(lv, nullptr, GetDpiForWindow(lv));
+    if (st) st->userCustomizedCols = customized;
 }
 
 void VirtualListView::ApplyTheme(HWND lv, const UiResources& res, HIMAGELIST rowHeightImgList) {
@@ -396,9 +712,25 @@ void VirtualListView::ApplyTheme(HWND lv, const UiResources& res, HIMAGELIST row
     UpdateModernListHeader(lv, res.fontHeader, res.dpi);
     DWORD_PTR refData = 0;
     if (GetWindowSubclass(lv, LvTooltipSubclassProc, kLvTooltipSubclassId, &refData) && refData) {
-        ApplyLvTooltipTheme(reinterpret_cast<LvTooltipState*>(refData), ThemeManager::IsDark(), res.dpi);
+        auto* st = reinterpret_cast<LvTooltipState*>(refData);
+        st->dpi = res.dpi ? res.dpi : 96;
+        st->tooltip.ApplyTheme(ThemeManager::IsDark(), st->dpi);
+        st->lastCheckedRow = -1;
+        st->lastCheckedCol = -1;
     }
     InvalidateRect(lv, nullptr, TRUE);
+}
+
+void VirtualListView::CycleSort(SortState& state, int clickedCol, bool firstAsc) {
+    if (state.column != clickedCol) {
+        state.column = clickedCol;
+        state.ascending = firstAsc;
+    } else if (state.ascending == firstAsc) {
+        state.ascending = !firstAsc;
+    } else {
+        state.column = -1;
+        state.ascending = false;
+    }
 }
 
 void VirtualListView::UpdateSortArrows(HWND lv, const SortState& sort) {
@@ -444,7 +776,24 @@ void VirtualListView::SyncCountAndSelection(
 
     bool prevSuppress = suppressNotify;
     suppressNotify = true;
-    ListView_SetItemCountEx(lv, newCount, LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
+    int topIdx = ListView_GetTopIndex(lv);
+    int perPage = std::max(1, ListView_GetCountPerPage(lv));
+    bool keepScroll = (newCount > 0 && topIdx < newCount);
+    DWORD countFlags = keepScroll ? (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) : 0;
+    ListView_SetItemCountEx(lv, newCount, countFlags);
+    if (newCount > 0) {
+        int afterTop = ListView_GetTopIndex(lv);
+        if (topIdx >= newCount || afterTop >= newCount || newCount <= perPage) {
+            if (afterTop > 0) {
+                ListView_EnsureVisible(lv, 0, FALSE);
+            }
+        } else if (topIdx > 0 && (topIdx + perPage) > newCount) {
+            ListView_EnsureVisible(lv, newCount - 1, FALSE);
+            if (ListView_GetTopIndex(lv) + perPage > newCount) {
+                ListView_EnsureVisible(lv, std::max(0, newCount - perPage), FALSE);
+            }
+        }
+    }
 
     if (oldSelIdx >= 0 && oldSelIdx != newSelIdx && oldSelIdx < newCount) {
         ListView_SetItemState(lv, oldSelIdx, 0, LVIS_SELECTED | LVIS_FOCUSED);
@@ -508,6 +857,8 @@ void VirtualListView::FillEmptyAreaPostPaint(HWND lv, NMLVCUSTOMDRAW* cd) {
         RECT lastRc{};
         if (ListView_GetItemRect(lv, count - 1, &lastRc, LVIR_BOUNDS)) {
             emptyTop = std::max<int>(topY, lastRc.bottom);
+        } else {
+            emptyTop = cli.bottom;
         }
     }
     if (emptyTop < cli.bottom) {

@@ -1,12 +1,10 @@
 #include "ProcessPathService.h"
-#include "Localization.h"
 #include "../common/Types.h"
-#include "../core/AsyncTaskRunner.h"
 #include <tlhelp32.h>
-#include <shellapi.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <filesystem>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -40,6 +38,7 @@ std::unordered_map<std::string, PathCacheEntry> g_pathCache;
 std::unordered_map<std::string, std::chrono::steady_clock::time_point> g_negPathCache;
 std::unordered_map<std::string, std::string> g_dirtyPaths;
 std::chrono::steady_clock::time_point g_lastSnapshotTime{};
+std::atomic<bool> g_snapshotInProgress{ false };
 uint64_t g_lruSeq = 0;
 std::atomic<uint64_t> g_cacheVersion{ 1 };
 
@@ -129,8 +128,20 @@ std::wstring CleanExeCommandLine(const std::wstring& rawInput) {
     return s;
 }
 
-std::vector<std::pair<std::wstring, std::wstring>> BuildDosDeviceMap() {
-    std::vector<std::pair<std::wstring, std::wstring>> map;
+using DosDeviceMap = std::vector<std::pair<std::wstring, std::wstring>>;
+
+FnNtQuerySystemInformation GetNtQuerySystemInformation() {
+    static const FnNtQuerySystemInformation fn = []() -> FnNtQuerySystemInformation {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        return hNtdll
+            ? reinterpret_cast<FnNtQuerySystemInformation>(GetProcAddress(hNtdll, "NtQuerySystemInformation"))
+            : nullptr;
+    }();
+    return fn;
+}
+
+DosDeviceMap BuildDosDeviceMap() {
+    DosDeviceMap map;
     wchar_t drv[3] = { L'A', L':', L'\0' };
     wchar_t target[512]{};
     for (wchar_t c = L'A'; c <= L'Z'; ++c) {
@@ -142,7 +153,30 @@ std::vector<std::pair<std::wstring, std::wstring>> BuildDosDeviceMap() {
     return map;
 }
 
-std::wstring QueryProcessPathByNt(DWORD pid, FnNtQuerySystemInformation fnNt, const std::vector<std::pair<std::wstring, std::wstring>>& dosMap) {
+std::shared_ptr<const DosDeviceMap> GetCachedDosDeviceMap() {
+    static std::mutex s_dosMapMutex;
+    static std::shared_ptr<const DosDeviceMap> s_dosMap;
+    static std::chrono::steady_clock::time_point s_dosMapUpdated{};
+
+    auto now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(s_dosMapMutex);
+        if (s_dosMap && s_dosMapUpdated.time_since_epoch().count() != 0 &&
+            (now - s_dosMapUpdated) < std::chrono::seconds(30)) {
+            return s_dosMap;
+        }
+    }
+
+    auto fresh = std::make_shared<DosDeviceMap>(BuildDosDeviceMap());
+    {
+        std::lock_guard<std::mutex> lock(s_dosMapMutex);
+        s_dosMap = fresh;
+        s_dosMapUpdated = std::chrono::steady_clock::now();
+    }
+    return fresh;
+}
+
+std::wstring QueryProcessPathByNt(DWORD pid, FnNtQuerySystemInformation fnNt, const DosDeviceMap& dosMap) {
     if (!fnNt || pid <= 4) return {};
     wchar_t buf[1024]{};
     TlSystemProcessIdInformation info{};
@@ -319,8 +353,10 @@ void ProcessPathService::LoadPersistedPaths(const std::unordered_map<std::string
         std::lock_guard<std::mutex> lock(g_pathCacheMutex);
         for (const auto& [k, v] : persistedUtf8) {
             if (k.empty() || v.empty()) continue;
-            if (g_pathCache.find(k) == g_pathCache.end()) {
-                g_pathCache.emplace(k, PathCacheEntry{ Utf8ToWide(v), ++g_lruSeq });
+            std::string normKey = NormalizeProcKey(k);
+            if (normKey.empty() || normKey[0] == '<' || normKey == "system" || normKey.rfind("pid:", 0) == 0) continue;
+            if (g_pathCache.find(normKey) == g_pathCache.end()) {
+                g_pathCache.emplace(std::move(normKey), PathCacheEntry{ Utf8ToWide(v), ++g_lruSeq });
                 changed = true;
             }
         }
@@ -361,11 +397,10 @@ std::unordered_map<std::string, std::string> ProcessPathService::SnapshotCachedP
 
 std::wstring ProcessPathService::QueryPidImagePath(DWORD pid) {
     if (pid <= 4) return {};
-    auto fnNt = reinterpret_cast<FnNtQuerySystemInformation>(
-        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
+    auto fnNt = GetNtQuerySystemInformation();
     if (fnNt) {
-        auto dosMap = BuildDosDeviceMap();
-        std::wstring p = QueryProcessPathByNt(pid, fnNt, dosMap);
+        auto dosMap = GetCachedDosDeviceMap();
+        std::wstring p = QueryProcessPathByNt(pid, fnNt, *dosMap);
         if (!p.empty()) return p;
     }
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -403,16 +438,23 @@ void ProcessPathService::RefreshRunningProcessCache() {
             (now - g_lastSnapshotTime) < std::chrono::seconds(8)) {
             return;
         }
-        g_lastSnapshotTime = now;
     }
+    if (g_snapshotInProgress.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    struct SnapshotGuard {
+        std::atomic<bool>& flag;
+        ~SnapshotGuard() { flag.store(false, std::memory_order_release); }
+    } snapshotGuard{ g_snapshotInProgress };
 
-    auto fnNt = reinterpret_cast<FnNtQuerySystemInformation>(
-        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
-    auto dosMap = fnNt ? BuildDosDeviceMap() : std::vector<std::pair<std::wstring, std::wstring>>{};
+    auto fnNt = GetNtQuerySystemInformation();
+    auto dosMap = fnNt ? GetCachedDosDeviceMap() : nullptr;
 
     std::unordered_map<std::string, std::wstring> discovered;
+    bool snapshotOk = false;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap != INVALID_HANDLE_VALUE) {
+        snapshotOk = true;
         PROCESSENTRY32W pe{};
         pe.dwSize = sizeof(pe);
         if (Process32FirstW(snap, &pe)) {
@@ -421,8 +463,8 @@ void ProcessPathService::RefreshRunningProcessCache() {
                 if (key.empty() || key == "system" || discovered.count(key)) continue;
 
                 std::wstring found;
-                if (fnNt) {
-                    found = QueryProcessPathByNt(pe.th32ProcessID, fnNt, dosMap);
+                if (fnNt && dosMap) {
+                    found = QueryProcessPathByNt(pe.th32ProcessID, fnNt, *dosMap);
                 }
                 if (found.empty()) {
                     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
@@ -443,7 +485,7 @@ void ProcessPathService::RefreshRunningProcessCache() {
         CloseHandle(snap);
     }
 
-    if (!discovered.empty()) {
+    if (snapshotOk) {
         bool anyNew = false;
         {
             std::lock_guard<std::mutex> lock(g_pathCacheMutex);
@@ -457,7 +499,8 @@ void ProcessPathService::RefreshRunningProcessCache() {
                     it->second.seq = ++g_lruSeq;
                 }
             }
-            EvictLruLocked();
+            if (!discovered.empty()) EvictLruLocked();
+            g_lastSnapshotTime = std::chrono::steady_clock::now();
         }
         if (anyNew) g_cacheVersion.fetch_add(1, std::memory_order_relaxed);
     }
@@ -490,15 +533,38 @@ std::wstring ProcessPathService::ResolveProcessPath(const std::string& processNa
     }
 
     std::string targetKey = NormalizeProcKey(trimmed);
-    if (targetKey.empty() || targetKey == "system" || targetKey.rfind("pid:", 0) == 0) return {};
+    if (targetKey.empty() || targetKey == "system" || targetKey.rfind("pid:", 0) == 0 ||
+        targetKey.rfind("[hotspot] ", 0) == 0 || targetKey.rfind("[lan] ", 0) == 0) {
+        return {};
+    }
 
     auto now = std::chrono::steady_clock::now();
+    std::wstring cachedPath;
+    bool snapshotFresh = false;
     {
         std::lock_guard<std::mutex> lock(g_pathCacheMutex);
         auto it = g_pathCache.find(targetKey);
-        if (it != g_pathCache.end() && FileExistsFast(it->second.path)) {
+        if (it != g_pathCache.end()) {
             it->second.seq = ++g_lruSeq;
-            return it->second.path;
+            cachedPath = it->second.path;
+        } else {
+            auto negIt = g_negPathCache.find(targetKey);
+            if (negIt != g_negPathCache.end() && negIt->second > now) {
+                return {};
+            }
+        }
+        snapshotFresh = (g_lastSnapshotTime.time_since_epoch().count() != 0 &&
+                         (now - g_lastSnapshotTime) < std::chrono::seconds(8));
+    }
+
+    if (!cachedPath.empty()) {
+        if (FileExistsFast(cachedPath)) {
+            return cachedPath;
+        }
+        std::lock_guard<std::mutex> lock(g_pathCacheMutex);
+        auto it = g_pathCache.find(targetKey);
+        if (it != g_pathCache.end() && it->second.path == cachedPath) {
+            g_pathCache.erase(it);
         }
         auto negIt = g_negPathCache.find(targetKey);
         if (negIt != g_negPathCache.end() && negIt->second > now) {
@@ -506,39 +572,40 @@ std::wstring ProcessPathService::ResolveProcessPath(const std::string& processNa
         }
     }
 
-    auto fnNt = reinterpret_cast<FnNtQuerySystemInformation>(
-        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
-    auto dosMap = fnNt ? BuildDosDeviceMap() : std::vector<std::pair<std::wstring, std::wstring>>{};
+    if (!snapshotFresh) {
+        auto fnNt = GetNtQuerySystemInformation();
+        auto dosMap = fnNt ? GetCachedDosDeviceMap() : nullptr;
 
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap != INVALID_HANDLE_VALUE) {
-        PROCESSENTRY32W pe{};
-        pe.dwSize = sizeof(pe);
-        if (Process32FirstW(snap, &pe)) {
-            do {
-                std::string curKey = NormalizeProcKey(WideToUtf8(pe.szExeFile));
-                if (curKey == targetKey) {
-                    std::wstring found = fnNt ? QueryProcessPathByNt(pe.th32ProcessID, fnNt, dosMap) : std::wstring{};
-                    if (found.empty()) {
-                        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-                        if (hProc) {
-                            wchar_t pathBuf[MAX_PATH * 2]{};
-                            DWORD sz = MAX_PATH * 2;
-                            if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &sz) && sz > 0) {
-                                found.assign(pathBuf, sz);
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe)) {
+                do {
+                    std::string curKey = NormalizeProcKey(WideToUtf8(pe.szExeFile));
+                    if (curKey == targetKey) {
+                        std::wstring found = (fnNt && dosMap) ? QueryProcessPathByNt(pe.th32ProcessID, fnNt, *dosMap) : std::wstring{};
+                        if (found.empty()) {
+                            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                            if (hProc) {
+                                wchar_t pathBuf[MAX_PATH * 2]{};
+                                DWORD sz = MAX_PATH * 2;
+                                if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &sz) && sz > 0) {
+                                    found.assign(pathBuf, sz);
+                                }
+                                CloseHandle(hProc);
                             }
-                            CloseHandle(hProc);
+                        }
+                        if (FileExistsFast(found)) {
+                            CloseHandle(snap);
+                            RememberProcessPath(trimmed, found);
+                            return found;
                         }
                     }
-                    if (FileExistsFast(found)) {
-                        CloseHandle(snap);
-                        RememberProcessPath(trimmed, found);
-                        return found;
-                    }
-                }
-            } while (Process32NextW(snap, &pe));
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
         }
-        CloseHandle(snap);
     }
 
     EnsureRegistryIndexLoaded();
@@ -599,35 +666,6 @@ std::wstring ProcessPathService::ResolveProcessPath(const std::string& processNa
         g_negPathCache[targetKey] = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     }
     return {};
-}
-
-void ProcessPathService::OpenProcessDirectory(HWND owner, const std::string& processName) {
-    std::wstring fullPath = ResolveProcessPath(processName);
-    if (fullPath.empty()) {
-        MessageBoxW(
-            owner,
-            Localization::F1W("Ctx.ProcessDirNotFound", Utf8ToWide(processName)).c_str(),
-            Localization::TW("Common.Prompt").c_str(),
-            MB_OK | MB_ICONINFORMATION);
-        return;
-    }
-    std::wstring args = L"/select,\"" + fullPath + L"\"";
-    ShellExecuteW(owner, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
-}
-
-void ProcessPathService::OpenProcessDirectoryAsync(AsyncTaskRunner& runner, HWND /*owner*/, const std::string& processName) {
-    runner.Post(TaskLane::Maintenance, [processName]() {
-        std::wstring fullPath = ResolveProcessPath(processName);
-        if (fullPath.empty()) return;
-        std::wstring cmdLine = L"explorer.exe /select,\"" + fullPath + L"\"";
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (CreateProcessW(nullptr, cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        }
-    });
 }
 
 } // namespace tl

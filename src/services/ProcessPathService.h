@@ -8,8 +8,6 @@
 
 namespace tl {
 
-class AsyncTaskRunner;
-
 class ProcessPathService {
 public:
     static std::string NormalizeProcessKey(std::string_view name);
@@ -25,8 +23,6 @@ public:
     static std::string QueryPidProcessName(DWORD pid);
     static std::wstring LookupCachedPathOnly(const std::string& processName);
     static std::wstring ResolveProcessPath(const std::string& processName);
-    static void OpenProcessDirectory(HWND owner, const std::string& processName);
-    static void OpenProcessDirectoryAsync(AsyncTaskRunner& runner, HWND owner, const std::string& processName);
 };
 
 } // namespace tl

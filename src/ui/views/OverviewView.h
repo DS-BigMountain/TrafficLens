@@ -3,6 +3,9 @@
 #include "ViewContext.h"
 #include "../widgets/TrendBarChart.h"
 #include <windows.h>
+#include <atomic>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -24,7 +27,6 @@ public:
     void ApplyThemeAndLanguage();
     void OnConfigUpdated();
     void InvalidateIcons();
-    void SaveColumnWidths() const;
 
     void RequestDbRefresh();
     void RefreshLive();
@@ -57,6 +59,8 @@ private:
     RECT rcBtnViewAllLive_{};
 
     // 数据缓存
+    uint64_t refreshGen_ = 0;
+    std::shared_ptr<std::atomic<uint64_t>> latestRefreshGen_ = std::make_shared<std::atomic<uint64_t>>(0);
     LiveSummary liveSummary_{};
     std::vector<LiveConnectionRow> liveConns_;
     std::vector<std::string> liveKeys_;

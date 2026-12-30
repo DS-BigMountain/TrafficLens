@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace fs = std::filesystem;
@@ -85,8 +86,14 @@ std::string ConfigStore::UnprotectSecretDpapi(const std::string& base64Blob) {
     if (!CryptUnprotectData(&inBlob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outBlob)) {
         return {};
     }
-    std::string plain(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
-    LocalFree(outBlob.pbData);
+    std::string plain;
+    if (outBlob.pbData && outBlob.cbData > 0) {
+        plain.assign(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
+        SecureZeroMemory(outBlob.pbData, outBlob.cbData);
+    }
+    if (outBlob.pbData) {
+        LocalFree(outBlob.pbData);
+    }
     return plain;
 }
 
@@ -501,7 +508,12 @@ AppConfig ConfigStore::Load() const {
         wchar_t suf[48];
         std::swprintf(suf, 48, L".corrupt.%04u%02u%02u_%02u%02u%02u",
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        ec.clear();
         fs::rename(configPath_, configPath_ + suf, ec);
+        if (ec) {
+            Logger::Error("ConfigStore", "Failed to back up corrupt config.json (" + ec.message() + "); using defaults without overwriting file.");
+            return AppConfig::CreateDefaults(Localization::DetectSystemDefaultLanguage());
+        }
         Logger::Warn("ConfigStore", "Corrupt config.json backed up before regenerating defaults.");
     }
 
@@ -558,6 +570,223 @@ bool ConfigStore::ImportConfigFromFile(const std::wstring& filePath, AppConfig& 
     ss << ifs.rdbuf();
     bool dummyMod = false;
     return ParseConfigJson(ss.str(), outConfig, dummyMod);
+}
+
+bool ConfigStore::ExportProcessProxyGroupsJson(
+    const ProcessProxyConfig& config,
+    const std::vector<std::string>& groupIds,
+    const std::string& defaultGroupName,
+    std::string& outJson) {
+    if (groupIds.empty()) return false;
+
+    JsonValue root = JsonValue::MakeObject();
+    root.Set("Format", "TrafficLensProcessProxyPolicy");
+    root.Set("Version", 1);
+
+    JsonValue groupsArr = JsonValue::MakeArray();
+    for (const auto& gid : groupIds) {
+        for (const auto& g : config.groups) {
+            if (g.id != gid) continue;
+            JsonValue gObj = JsonValue::MakeObject();
+            std::string exportName = g.name.empty() ? defaultGroupName : g.name;
+            gObj.Set("Name", exportName);
+            gObj.Set("Enabled", g.enabled);
+            if (g.socksPort >= 1 && g.socksPort <= 65535) {
+                gObj.Set("SocksPort", g.socksPort);
+            }
+            gObj.Set("Note", g.note);
+
+            JsonValue rulesArr = JsonValue::MakeArray();
+            for (const auto& r : config.rules) {
+                if (r.groupId != g.id || TrimAscii(r.target).empty()) continue;
+                JsonValue rObj = JsonValue::MakeObject();
+                rObj.Set("Target", r.target);
+                rObj.Set("MatchMode", static_cast<int>(r.matchMode));
+                rObj.Set("Action", static_cast<int>(r.action));
+                rObj.Set("ProxyTcp", r.proxyTcp);
+                rObj.Set("ProxyUdp", r.proxyUdp);
+                rObj.Set("ProxyDns", r.proxyDns);
+                rObj.Set("IncludeChildren", r.includeChildren);
+                rObj.Set("Enabled", r.enabled);
+                rObj.Set("Note", r.note);
+                rulesArr.PushBack(std::move(rObj));
+            }
+            gObj.Set("Rules", std::move(rulesArr));
+            groupsArr.PushBack(std::move(gObj));
+            break;
+        }
+    }
+    root.Set("Groups", std::move(groupsArr));
+    outJson = root.Dump(2);
+    return true;
+}
+
+bool ConfigStore::ImportProcessProxyGroupsJson(
+    const std::string& jsonText,
+    const std::string& defaultGroupName,
+    int activeSocksPort,
+    ProcessProxyConfig& inOutConfig,
+    ProcessProxyImportResult& outResult) {
+    outResult = {};
+    JsonValue root;
+    if (!JsonValue::Parse(jsonText, root) || !root.IsObject()) {
+        return false;
+    }
+
+    struct ImportedGroup {
+        std::string name;
+        bool enabled = true;
+        int socksPort = 0;
+        std::string note;
+        std::vector<ProcessProxyRule> rules;
+    };
+    std::vector<ImportedGroup> parsedGroups;
+
+    auto parseRuleObj = [](const JsonValue& item, ProcessProxyRule& outR) -> bool {
+        if (!item.IsObject()) return false;
+        outR = ProcessProxyRule{};
+        outR.id = GenerateShortId();
+        if (auto* f = item.Find("Target", true)) outR.target = TrimAscii(f->AsString());
+        if (outR.target.empty()) return false;
+        if (auto* f = item.Find("MatchMode", true)) {
+            int m = static_cast<int>(f->AsInt64(0));
+            if (m >= 0 && m <= 2) outR.matchMode = static_cast<ProcessProxyMatchMode>(m);
+        }
+        if (auto* f = item.Find("Action", true)) {
+            if (f->IsString()) {
+                outR.action = EqualsIgnoreCase(TrimAscii(f->AsString()), "Direct")
+                    ? ProcessProxyRuleAction::Direct
+                    : ProcessProxyRuleAction::Proxy;
+            } else {
+                outR.action = (f->AsInt64(0) == 1)
+                    ? ProcessProxyRuleAction::Direct
+                    : ProcessProxyRuleAction::Proxy;
+            }
+        }
+        if (auto* f = item.Find("ProxyTcp", true)) outR.proxyTcp = f->AsBool(true);
+        if (auto* f = item.Find("ProxyUdp", true)) outR.proxyUdp = f->AsBool(true);
+        if (auto* f = item.Find("ProxyDns", true)) outR.proxyDns = f->AsBool(true);
+        if (auto* f = item.Find("IncludeChildren", true)) outR.includeChildren = f->AsBool(true);
+        if (auto* f = item.Find("Enabled", true)) outR.enabled = f->AsBool(true);
+        if (auto* f = item.Find("Note", true)) outR.note = f->AsString();
+        return true;
+    };
+
+    if (auto* gArr = root.Find("Groups", true); gArr && gArr->IsArray()) {
+        for (const auto& gItem : gArr->AsArray()) {
+            if (!gItem.IsObject()) continue;
+            ImportedGroup ig;
+            if (auto* f = gItem.Find("Name", true)) ig.name = TrimAscii(f->AsString());
+            if (ig.name.empty()) continue;
+            if (auto* f = gItem.Find("Enabled", true)) ig.enabled = f->AsBool(true);
+            if (auto* f = gItem.Find("SocksPort", true)) {
+                int sp = static_cast<int>(f->AsInt64(0));
+                ig.socksPort = (sp >= 1 && sp <= 65535) ? sp : 0;
+            }
+            if (auto* f = gItem.Find("Note", true)) ig.note = TrimAscii(f->AsString());
+            if (auto* rArr = gItem.Find("Rules", true); rArr && rArr->IsArray()) {
+                for (const auto& rItem : rArr->AsArray()) {
+                    ProcessProxyRule r;
+                    if (parseRuleObj(rItem, r)) ig.rules.push_back(std::move(r));
+                }
+            }
+            parsedGroups.push_back(std::move(ig));
+        }
+    } else if (auto* pp = root.Find("ProcessProxy", true); pp && pp->IsObject()) {
+        std::unordered_map<std::string, size_t> idToIdx;
+        if (auto* gArr2 = pp->Find("Groups", true); gArr2 && gArr2->IsArray()) {
+            for (const auto& gItem : gArr2->AsArray()) {
+                if (!gItem.IsObject()) continue;
+                ImportedGroup ig;
+                std::string oldId;
+                if (auto* f = gItem.Find("Id", true)) oldId = TrimAscii(f->AsString());
+                if (auto* f = gItem.Find("Name", true)) ig.name = TrimAscii(f->AsString());
+                if (ig.name.empty()) ig.name = defaultGroupName;
+                if (auto* f = gItem.Find("Enabled", true)) ig.enabled = f->AsBool(true);
+                if (auto* f = gItem.Find("SocksPort", true)) {
+                    int sp = static_cast<int>(f->AsInt64(0));
+                    ig.socksPort = (sp >= 1 && sp <= 65535) ? sp : 0;
+                }
+                if (auto* f = gItem.Find("Note", true)) ig.note = TrimAscii(f->AsString());
+                idToIdx[oldId] = parsedGroups.size();
+                parsedGroups.push_back(std::move(ig));
+            }
+        }
+        if (parsedGroups.empty()) {
+            ImportedGroup ig;
+            ig.name = defaultGroupName;
+            parsedGroups.push_back(std::move(ig));
+        }
+        if (auto* rArr2 = pp->Find("Rules", true); rArr2 && rArr2->IsArray()) {
+            for (const auto& rItem : rArr2->AsArray()) {
+                ProcessProxyRule r;
+                if (!parseRuleObj(rItem, r)) continue;
+                std::string oldGid;
+                if (auto* f = rItem.Find("GroupId", true)) oldGid = TrimAscii(f->AsString());
+                auto it = idToIdx.find(oldGid);
+                size_t gi = (it != idToIdx.end()) ? it->second : 0;
+                parsedGroups[gi].rules.push_back(std::move(r));
+            }
+        }
+    }
+
+    if (parsedGroups.empty()) {
+        return false;
+    }
+
+    inOutConfig.EnsureValidGroups();
+
+    std::unordered_set<int> usedPorts;
+    if (activeSocksPort >= 1 && activeSocksPort <= 65535) usedPorts.insert(activeSocksPort);
+    if (inOutConfig.socksPort >= 1 && inOutConfig.socksPort <= 65535) usedPorts.insert(inOutConfig.socksPort);
+    for (const auto& existing : inOutConfig.groups) {
+        if (existing.socksPort >= 1 && existing.socksPort <= 65535) usedPorts.insert(existing.socksPort);
+    }
+
+    for (auto& ig : parsedGroups) {
+        std::string targetGid;
+        for (const auto& existing : inOutConfig.groups) {
+            std::string existDisp = existing.name.empty() ? defaultGroupName : existing.name;
+            if (EqualsIgnoreCase(existDisp, ig.name)) {
+                targetGid = existing.id;
+                break;
+            }
+        }
+        if (targetGid.empty()) {
+            ProcessProxyGroup ng;
+            ng.id = GenerateShortId();
+            ng.name = ig.name;
+            ng.enabled = ig.enabled;
+            if (ig.socksPort >= 1 && ig.socksPort <= 65535 && usedPorts.insert(ig.socksPort).second) {
+                ng.socksPort = ig.socksPort;
+            } else {
+                ng.socksPort = 0;
+            }
+            ng.note = ig.note;
+            targetGid = ng.id;
+            inOutConfig.groups.push_back(std::move(ng));
+        }
+        ++outResult.groupCount;
+        outResult.lastGroupId = targetGid;
+
+        for (auto& r : ig.rules) {
+            bool dup = false;
+            for (const auto& er : inOutConfig.rules) {
+                if (er.groupId == targetGid && er.matchMode == r.matchMode && er.action == r.action && EqualsIgnoreCase(er.target, r.target)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                r.groupId = targetGid;
+                inOutConfig.rules.push_back(std::move(r));
+                ++outResult.ruleCount;
+            }
+        }
+    }
+
+    inOutConfig.EnsureValidGroups();
+    return true;
 }
 
 } // namespace tl

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -28,10 +29,6 @@ constexpr DWORD kMaxEtherFrame = 1514;
 
 // 适配器工作模式标志
 constexpr DWORD kFlagSentTunnel = 0x00000001;
-constexpr DWORD kFlagRecvTunnel = 0x00000002;
-constexpr DWORD kFlagSentListen = 0x00000004;
-constexpr DWORD kFlagRecvListen = 0x00000008;
-constexpr DWORD kFlagLoopbackFilter = 0x00000020;
 
 // 中间缓冲区方向标志
 constexpr DWORD kPacketFlagOnSend = 0x00000001;
@@ -39,32 +36,23 @@ constexpr DWORD kPacketFlagOnReceive = 0x00000002;
 
 // 静态过滤表常量
 constexpr DWORD kFilterPass = 0x00000001;
-constexpr DWORD kFilterDrop = 0x00000002;
 constexpr DWORD kFilterRedirect = 0x00000003;
 
-constexpr DWORD kDataLinkLayerValid = 0x00000001;
 constexpr DWORD kNetworkLayerValid = 0x00000002;
 constexpr DWORD kTransportLayerValid = 0x00000004;
-
-constexpr DWORD kEth8023Selector = 0x00000001;
-constexpr DWORD kEth8023Protocol = 0x00000004;
 
 constexpr DWORD kNetSelectorIpv4 = 0x00000001;
 constexpr DWORD kNetSelectorIpv6 = 0x00000002;
 
 constexpr DWORD kIpSubnetType = 0x00000001;
-constexpr DWORD kIpRangeType = 0x00000002;
 
-constexpr DWORD kIpFilterSrcAddr = 0x00000001;
 constexpr DWORD kIpFilterDstAddr = 0x00000002;
 constexpr DWORD kIpFilterProtocol = 0x00000004;
 
 constexpr DWORD kTransSelectorTcpUdp = 0x00000001;
-constexpr DWORD kTransSelectorIcmp = 0x00000002;
 
 constexpr DWORD kTcpUdpSrcPort = 0x00000001;
 constexpr DWORD kTcpUdpDstPort = 0x00000002;
-constexpr DWORD kTcpUdpTcpFlags = 0x00000004;
 
 // IOCTL 控制码（严格对齐 Common.h）
 constexpr DWORD kFileDeviceNdisrd = 0x00008300;
@@ -72,9 +60,7 @@ constexpr DWORD kIoctlBase = 0x830;
 
 constexpr DWORD kIoctlGetVersion          = CTL_CODE(kFileDeviceNdisrd, kIoctlBase + 0,  METHOD_BUFFERED, FILE_ANY_ACCESS);
 constexpr DWORD kIoctlGetTcpipInterfaces  = CTL_CODE(kFileDeviceNdisrd, kIoctlBase + 1,  METHOD_BUFFERED, FILE_ANY_ACCESS);
-constexpr DWORD kIoctlSendPacketToAdapter = CTL_CODE(kFileDeviceNdisrd, kIoctlBase + 2,  METHOD_BUFFERED, FILE_ANY_ACCESS);
 constexpr DWORD kIoctlSendPacketToMstcp   = CTL_CODE(kFileDeviceNdisrd, kIoctlBase + 3,  METHOD_BUFFERED, FILE_ANY_ACCESS);
-constexpr DWORD kIoctlReadPacket          = CTL_CODE(kFileDeviceNdisrd, kIoctlBase + 4,  METHOD_BUFFERED, FILE_ANY_ACCESS);
 constexpr DWORD kIoctlSetAdapterMode      = CTL_CODE(kFileDeviceNdisrd, kIoctlBase + 5,  METHOD_BUFFERED, FILE_ANY_ACCESS);
 constexpr DWORD kIoctlFlushAdapterQueue   = CTL_CODE(kFileDeviceNdisrd, kIoctlBase + 6,  METHOD_BUFFERED, FILE_ANY_ACCESS);
 constexpr DWORD kIoctlSetEvent            = CTL_CODE(kFileDeviceNdisrd, kIoctlBase + 7,  METHOD_BUFFERED, FILE_ANY_ACCESS);
@@ -335,13 +321,6 @@ struct Ipv6FragHdr {
     uint32_t identification;
 };
 
-struct Icmpv6PtbHdr {
-    uint8_t  type;     // 2 = Packet Too Big
-    uint8_t  code;     // 0
-    uint16_t checksum; // network byte order
-    uint32_t mtu;      // network byte order
-};
-
 #pragma warning(pop)
 #pragma pack(pop)
 
@@ -351,7 +330,6 @@ static_assert(sizeof(Ipv6Hdr) == 40, "IPv6 header size mismatch");
 static_assert(sizeof(TcpHdr) == 20, "TCP header size mismatch");
 static_assert(sizeof(UdpHdr) == 8, "UDP header size mismatch");
 static_assert(sizeof(Ipv6FragHdr) == 8, "IPv6 fragment header size mismatch");
-static_assert(sizeof(Icmpv6PtbHdr) == 8, "ICMPv6 PTB header size mismatch");
 static_assert(offsetof(IntermediateBuffer, buffer) == 16 + 36, "INTERMEDIATE_BUFFER x64 ABI mismatch");
 
 // =========================================================================
@@ -448,18 +426,6 @@ inline void RecalcTcpUdpChecksumV6(const Ipv6Hdr* ip6, uint8_t* l4, size_t l4Len
     } else {
         reinterpret_cast<TcpHdr*>(l4)->checksum = csum;
     }
-}
-
-inline void RecalcIcmpv6Checksum(const Ipv6Hdr* ip6, uint8_t* icmp, size_t icmpLen) noexcept {
-    reinterpret_cast<Icmpv6PtbHdr*>(icmp)->checksum = 0;
-    uint8_t pseudo[40]{};
-    std::memcpy(pseudo, ip6->srcAddr, 16);
-    std::memcpy(pseudo + 16, ip6->dstAddr, 16);
-    uint32_t lenBe = htonl(static_cast<uint32_t>(icmpLen));
-    std::memcpy(pseudo + 32, &lenBe, 4);
-    pseudo[39] = IPPROTO_ICMPV6;
-    uint32_t sum = ChecksumAccumulate(pseudo, sizeof(pseudo)) + ChecksumAccumulate(icmp, icmpLen);
-    reinterpret_cast<Icmpv6PtbHdr*>(icmp)->checksum = ChecksumFoldNetOrder(sum);
 }
 
 struct DriverServiceInfo {
@@ -689,11 +655,6 @@ public:
         return false;
     }
 
-    // 探测系统是否已安装 Windows Packet Filter 驱动（标准用户与管理员权限下均准确判定）
-    static bool IsDriverInstalled() {
-        return QueryDriverServiceStatus().installed;
-    }
-
     bool Open(DWORD* outLastError = nullptr) {
         Close();
         HANDLE h = CreateFileW(L"\\\\.\\NDISRD", 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -702,50 +663,68 @@ public:
             if (outLastError) *outLastError = GetLastError();
             return false;
         }
+        std::unique_lock<std::shared_mutex> guard(ioMutex_);
         hDevice_.store(h, std::memory_order_release);
+        closing_.store(false, std::memory_order_release);
         return true;
     }
 
     void Close() {
+        closing_.store(true, std::memory_order_release);
+        HANDLE cur = hDevice_.load(std::memory_order_acquire);
+        if (cur != INVALID_HANDLE_VALUE) {
+            ::CancelIoEx(cur, nullptr);
+        }
+        std::unique_lock<std::shared_mutex> guard(ioMutex_);
         HANDLE h = hDevice_.exchange(INVALID_HANDLE_VALUE, std::memory_order_acq_rel);
         if (h != INVALID_HANDLE_VALUE) {
+            ::CancelIoEx(h, nullptr);
             CloseHandle(h);
         }
+        closing_.store(false, std::memory_order_release);
     }
 
-    bool IsOpen() const { return hDevice_.load(std::memory_order_acquire) != INVALID_HANDLE_VALUE; }
+    bool IsOpen() const {
+        return !closing_.load(std::memory_order_acquire) &&
+               hDevice_.load(std::memory_order_acquire) != INVALID_HANDLE_VALUE;
+    }
 
-    // 崩溃兜底专用：不加锁、不分配堆内存、不关闭句柄，仅在句柄有效时紧急清空过滤表并恢复适配器模式
     void EmergencyResetNoLock(const HANDLE* adapterHandles, size_t count) const noexcept {
         HANDLE h = hDevice_.load(std::memory_order_acquire);
         if (h == INVALID_HANDLE_VALUE) return;
         HANDLE evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!evt) return;
+        bool abortedHungIrp = false;
         auto rawIoctl = [&](DWORD code, void* inBuf, DWORD inSize) {
+            if (abortedHungIrp) return;
             DWORD bytesRet = 0;
             OVERLAPPED ov{};
-            if (evt) {
-                ResetEvent(evt);
-                ov.hEvent = evt;
-            }
-            BOOL ok = ::DeviceIoControl(h, code, inBuf, inSize, nullptr, 0, &bytesRet, evt ? &ov : nullptr);
-            if (!ok && evt && GetLastError() == ERROR_IO_PENDING) {
+            ResetEvent(evt);
+            ov.hEvent = evt;
+            BOOL ok = ::DeviceIoControl(h, code, inBuf, inSize, nullptr, 0, &bytesRet, &ov);
+            if (!ok && GetLastError() == ERROR_IO_PENDING) {
                 if (WaitForSingleObject(evt, 300) == WAIT_OBJECT_0) {
                     ::GetOverlappedResult(h, &ov, &bytesRet, FALSE);
                 } else {
-                    ::CancelIoEx(h, &ov);
-                    ::GetOverlappedResult(h, &ov, &bytesRet, TRUE);
+                    if (::CancelIoEx(h, &ov) && WaitForSingleObject(evt, 100) == WAIT_OBJECT_0) {
+                        ::GetOverlappedResult(h, &ov, &bytesRet, FALSE);
+                    } else {
+                        abortedHungIrp = true;
+                    }
                 }
             }
         };
         rawIoctl(kIoctlResetPacketFilters, nullptr, 0);
         if (adapterHandles) {
-            for (size_t i = 0; i < count; ++i) {
+            for (size_t i = 0; i < count && !abortedHungIrp; ++i) {
                 if (!adapterHandles[i]) continue;
                 AdapterMode m{ adapterHandles[i], 0 };
                 rawIoctl(kIoctlSetAdapterMode, &m, sizeof(m));
             }
         }
-        if (evt) CloseHandle(evt);
+        if (!abortedHungIrp) {
+            CloseHandle(evt);
+        }
     }
 
     ULONG GetVersion() const {
@@ -820,12 +799,6 @@ public:
         return IoControlSync(kIoctlSendPacketToMstcp, &req, sizeof(req), nullptr, 0, ret);
     }
 
-    bool SendPacketToAdapter(HANDLE hAdapter, IntermediateBuffer* pkt) const {
-        EthRequest req{ hAdapter, { pkt } };
-        DWORD ret = 0;
-        return IoControlSync(kIoctlSendPacketToAdapter, &req, sizeof(req), nullptr, 0, ret);
-    }
-
     template <size_t N>
     bool ReadPackets(EthMultiRequest<N>& req) const {
         req.packetsSuccess = 0;
@@ -863,6 +836,11 @@ private:
 
     bool IoControlSync(DWORD code, void* inBuf, DWORD inSize, void* outBuf, DWORD outSize, DWORD& bytesRet) const {
         bytesRet = 0;
+        std::shared_lock<std::shared_mutex> guard(ioMutex_);
+        if (closing_.load(std::memory_order_acquire)) {
+            SetLastError(ERROR_INVALID_HANDLE);
+            return false;
+        }
         HANDLE h = hDevice_.load(std::memory_order_acquire);
         if (h == INVALID_HANDLE_VALUE) {
             SetLastError(ERROR_INVALID_HANDLE);
@@ -879,6 +857,8 @@ private:
         return ::GetOverlappedResult(h, &ov, &bytesRet, TRUE) != FALSE;
     }
 
+    mutable std::shared_mutex ioMutex_;
+    std::atomic<bool> closing_{ false };
     std::atomic<HANDLE> hDevice_{ INVALID_HANDLE_VALUE };
 };
 

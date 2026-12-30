@@ -2,16 +2,13 @@
 #include "HoverTooltip.h"
 #include "../../services/Localization.h"
 #include "../ThemeManager.h"
+#include "../UiHelpers.h"
 #include "../VectorGraphics.h"
 #include <algorithm>
 
 namespace tl {
 
 namespace {
-
-bool PtIn(const RECT& r, POINT p) {
-    return PtInRect(&r, p) != FALSE;
-}
 
 COLORREF ScopeAccentColor(const std::string& scopeKey, const ThemeColors& pal, const SystemAccent& acc) {
     if (EqualsIgnoreCase(scopeKey, "DIRECT")) return pal.seriesDirect;
@@ -47,23 +44,26 @@ void KpiScopeStrip::RebuildSlots() {
         return allTotal > 0 ? (static_cast<double>(v) * 100.0 / static_cast<double>(allTotal)) : 0.0;
     };
 
+    auto clampNonNeg = [](int64_t v) -> int64_t { return std::max<int64_t>(0, v); };
     std::vector<Slot> slots;
     slots.reserve(4);
     if (probeMode_ == ProbeMode::EtwOnly) {
-        int64_t sysTotal = stats_.SystemTotalBytes();
-        slots.push_back({ {}, "SYSTEM", Localization::TW("Kpi.SystemTotal"), sysTotal, stats_.systemDownloadBytes, stats_.systemUploadBytes, 100.0, true });
-        slots.push_back({ {}, "ALL", Localization::TW("Col.Download"), stats_.systemDownloadBytes, stats_.systemDownloadBytes, 0, sysTotal > 0 ? stats_.systemDownloadBytes * 100.0 / sysTotal : 0.0, false });
-        slots.push_back({ {}, "ALL", Localization::TW("Col.Upload"), stats_.systemUploadBytes, 0, stats_.systemUploadBytes, sysTotal > 0 ? stats_.systemUploadBytes * 100.0 / sysTotal : 0.0, false });
-        slots.push_back({ {}, "ALL", Localization::TW("Kpi.AllTotal"), allTotal, allDown, allUp, 100.0, true });
+        int64_t sysTotal = clampNonNeg(stats_.SystemTotalBytes());
+        int64_t sysDown = clampNonNeg(stats_.systemDownloadBytes);
+        int64_t sysUp = clampNonNeg(stats_.systemUploadBytes);
+        slots.push_back({ {}, "SYSTEM", Localization::TW("Kpi.SystemTotal"), sysTotal, sysDown, sysUp, pct(sysTotal), true });
+        slots.push_back({ {}, "ALL", Localization::TW("Col.Download"), sysDown, sysDown, -1, sysTotal > 0 ? static_cast<double>(sysDown) * 100.0 / static_cast<double>(sysTotal) : 0.0, false });
+        slots.push_back({ {}, "ALL", Localization::TW("Col.Upload"), sysUp, -1, sysUp, sysTotal > 0 ? static_cast<double>(sysUp) * 100.0 / static_cast<double>(sysTotal) : 0.0, false });
+        slots.push_back({ {}, "ALL", Localization::TW("Kpi.AllTotal"), allTotal, clampNonNeg(allDown), clampNonNeg(allUp), 100.0, true });
     } else if (probeMode_ == ProbeMode::ProxyOnly) {
-        slots.push_back({ {}, "ALL", Localization::TW("Kpi.AllTotal"), allTotal, allDown, allUp, 100.0, true });
-        slots.push_back({ {}, "PROXY", Localization::TW("Kpi.ProxyTotal"), stats_.ProxyTotalBytes(), stats_.proxyDownloadBytes, stats_.proxyUploadBytes, pct(stats_.ProxyTotalBytes()), true });
-        slots.push_back({ {}, "DIRECT", Localization::TW("Kpi.DirectTotal"), stats_.DirectTotalBytes(), stats_.directDownloadBytes, stats_.directUploadBytes, pct(stats_.DirectTotalBytes()), true });
+        slots.push_back({ {}, "ALL", Localization::TW("Kpi.AllTotal"), allTotal, clampNonNeg(allDown), clampNonNeg(allUp), 100.0, true });
+        slots.push_back({ {}, "PROXY", Localization::TW("Kpi.ProxyTotal"), stats_.ProxyTotalBytes(), clampNonNeg(stats_.proxyDownloadBytes), clampNonNeg(stats_.proxyUploadBytes), pct(stats_.ProxyTotalBytes()), true });
+        slots.push_back({ {}, "DIRECT", Localization::TW("Kpi.DirectTotal"), stats_.DirectTotalBytes(), clampNonNeg(stats_.directDownloadBytes), clampNonNeg(stats_.directUploadBytes), pct(stats_.DirectTotalBytes()), true });
     } else {
-        slots.push_back({ {}, "ALL", Localization::TW("Kpi.AllTotal"), allTotal, allDown, allUp, 100.0, true });
-        slots.push_back({ {}, "PROXY", Localization::TW("Kpi.ProxyTotal"), stats_.ProxyTotalBytes(), stats_.proxyDownloadBytes, stats_.proxyUploadBytes, pct(stats_.ProxyTotalBytes()), true });
-        slots.push_back({ {}, "DIRECT", Localization::TW("Kpi.DirectTotal"), stats_.DirectTotalBytes(), stats_.directDownloadBytes, stats_.directUploadBytes, pct(stats_.DirectTotalBytes()), true });
-        slots.push_back({ {}, "SYSTEM", Localization::TW("Kpi.SystemTotal"), stats_.SystemTotalBytes(), stats_.systemDownloadBytes, stats_.systemUploadBytes, pct(stats_.SystemTotalBytes()), true });
+        slots.push_back({ {}, "ALL", Localization::TW("Kpi.AllTotal"), allTotal, clampNonNeg(allDown), clampNonNeg(allUp), 100.0, true });
+        slots.push_back({ {}, "PROXY", Localization::TW("Kpi.ProxyTotal"), stats_.ProxyTotalBytes(), clampNonNeg(stats_.proxyDownloadBytes), clampNonNeg(stats_.proxyUploadBytes), pct(stats_.ProxyTotalBytes()), true });
+        slots.push_back({ {}, "DIRECT", Localization::TW("Kpi.DirectTotal"), stats_.DirectTotalBytes(), clampNonNeg(stats_.directDownloadBytes), clampNonNeg(stats_.directUploadBytes), pct(stats_.DirectTotalBytes()), true });
+        slots.push_back({ {}, "SYSTEM", Localization::TW("Kpi.SystemTotal"), stats_.SystemTotalBytes(), clampNonNeg(stats_.systemDownloadBytes), clampNonNeg(stats_.systemUploadBytes), pct(stats_.SystemTotalBytes()), true });
     }
 
     slots_ = std::move(slots);
@@ -128,19 +128,27 @@ void KpiScopeStrip::Paint(HDC hdc, Gdiplus::Graphics& g, const UiResources& res,
         int pad = res.S(14);
         int innerW = std::max<int>(0, static_cast<int>(s.rect.right - s.rect.left) - pad * 2);
 
-        std::wstring dnStr = L"↓ " + FormatBytesW(s.downBytes);
-        std::wstring upStr = L"↑ " + FormatBytesW(s.upBytes);
+        bool showDown = (s.downBytes >= 0);
+        bool showUp = (s.upBytes >= 0);
+        std::wstring dnStr = showDown ? (L"↓ " + FormatBytesW(s.downBytes)) : std::wstring{};
+        std::wstring upStr = showUp ? (L"↑ " + FormatBytesW(s.upBytes)) : std::wstring{};
         HGDIOBJ oldF = SelectObject(hdc, res.fontSmallBold);
-        RECT dnCalc{ 0, 0, 0, 0 };
-        DrawTextW(hdc, dnStr.c_str(), -1, &dnCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        int dnW = static_cast<int>(dnCalc.right - dnCalc.left);
+        int dnW = 0;
+        if (showDown) {
+            RECT dnCalc{ 0, 0, 0, 0 };
+            DrawTextW(hdc, dnStr.c_str(), -1, &dnCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            dnW = static_cast<int>(dnCalc.right - dnCalc.left);
+        }
 
-        SelectObject(hdc, res.fontSmall);
-        RECT upCalc{ 0, 0, 0, 0 };
-        DrawTextW(hdc, upStr.c_str(), -1, &upCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        int upW = static_cast<int>(upCalc.right - upCalc.left);
+        int upW = 0;
+        if (showUp) {
+            SelectObject(hdc, res.fontSmall);
+            RECT upCalc{ 0, 0, 0, 0 };
+            DrawTextW(hdc, upStr.c_str(), -1, &upCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            upW = static_cast<int>(upCalc.right - upCalc.left);
+        }
 
-        bool singleLineSub = (dnW + res.S(8) + upW <= innerW);
+        bool singleLineSub = !(showDown && showUp) || (dnW + res.S(8) + upW <= innerW);
 
         SelectObject(hdc, res.fontBadge);
         std::wstring pctTxt = FormatSharePercentW(s.sharePct);
@@ -172,16 +180,30 @@ void KpiScopeStrip::Paint(HDC hdc, Gdiplus::Graphics& g, const UiResources& res,
         if (singleLineSub) {
             int subY1 = s.rect.bottom - res.S(34);
             int subY2 = s.rect.bottom - res.S(12);
-            SelectObject(hdc, res.fontSmallBold);
-            int dnEnd = std::min<int>(s.rect.left + pad + dnW + res.S(2), s.rect.right - pad);
-            RECT dr = { s.rect.left + pad, subY1, dnEnd, subY2 };
-            SetTextColor(hdc, pal.textPrimary);
-            DrawTextW(hdc, dnStr.c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            if (tooltip) tooltip->RegisterIfTruncated(hdc, dnStr, dr);
+            if (showDown && showUp) {
+                SelectObject(hdc, res.fontSmallBold);
+                int dnEnd = std::min<int>(s.rect.left + pad + dnW + res.S(2), s.rect.right - pad);
+                RECT dr = { s.rect.left + pad, subY1, dnEnd, subY2 };
+                SetTextColor(hdc, pal.textPrimary);
+                DrawTextW(hdc, dnStr.c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (tooltip) tooltip->RegisterIfTruncated(hdc, dnStr, dr);
 
-            if (dnEnd + res.S(8) < s.rect.right - pad) {
+                if (dnEnd + res.S(8) < s.rect.right - pad) {
+                    SelectObject(hdc, res.fontSmall);
+                    RECT ur = { dnEnd + res.S(8), subY1, s.rect.right - pad, subY2 };
+                    SetTextColor(hdc, pal.textSecondary);
+                    DrawTextW(hdc, upStr.c_str(), -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    if (tooltip) tooltip->RegisterIfTruncated(hdc, upStr, ur);
+                }
+            } else if (showDown) {
+                SelectObject(hdc, res.fontSmallBold);
+                RECT dr = { s.rect.left + pad, subY1, s.rect.right - pad, subY2 };
+                SetTextColor(hdc, pal.textPrimary);
+                DrawTextW(hdc, dnStr.c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (tooltip) tooltip->RegisterIfTruncated(hdc, dnStr, dr);
+            } else if (showUp) {
                 SelectObject(hdc, res.fontSmall);
-                RECT ur = { dnEnd + res.S(8), subY1, s.rect.right - pad, subY2 };
+                RECT ur = { s.rect.left + pad, subY1, s.rect.right - pad, subY2 };
                 SetTextColor(hdc, pal.textSecondary);
                 DrawTextW(hdc, upStr.c_str(), -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 if (tooltip) tooltip->RegisterIfTruncated(hdc, upStr, ur);

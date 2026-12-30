@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace tl {
@@ -78,16 +79,24 @@ public:
     // 投递普通 FIFO 任务至指定车道
     void Post(TaskLane lane, std::function<void()> task);
 
-    // 投递“仅保留最新”任务（清空该车道待执行队列中旧任务，适用于高频查询去重）
+    // 投递按键去重的“仅保留最新”任务（仅替换同车道中具有相同 key 的排队任务，不影响无键或其他键任务）
+    void PostKeyedLatest(TaskLane lane, std::string key, std::function<void()> fn);
+
+    // 投递默认键“仅保留最新”任务（委托至 PostKeyedLatest(lane, "__default__", ...)）
     void PostLatest(TaskLane lane, std::function<void()> task);
 
-    bool IsRunning() const { return running_.load(); }
+    bool IsRunning() const { return running_.load(std::memory_order_acquire); }
 
 private:
+    struct QueuedTask {
+        std::string key;
+        std::function<void()> fn;
+    };
+
     struct LaneState {
         std::mutex mutex;
         std::condition_variable cv;
-        std::deque<std::function<void()>> queue;
+        std::deque<QueuedTask> queue;
         std::thread worker;
     };
 

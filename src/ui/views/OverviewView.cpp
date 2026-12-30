@@ -22,11 +22,9 @@ std::string FormatLiveEndpoint(const LiveConnectionRow& c) {
 OverviewView::OverviewView(ViewHost& host) : host_(host) {}
 
 OverviewView::~OverviewView() {
-    SaveColumnWidths();
-}
-
-void OverviewView::SaveColumnWidths() const {
-    // 总览表格采用比例自适应铺满布局
+    if (latestRefreshGen_) {
+        latestRefreshGen_->fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void OverviewView::CreateControls() {
@@ -80,7 +78,7 @@ void OverviewView::CreateControls() {
                 }
                 if (c.downloadRateBps > 0) return L"↓ " + FormatRateW(c.downloadRateBps);
                 if (c.uploadRateBps > 0) return L"↑ " + FormatRateW(c.uploadRateBps);
-                return FormatBytesW(c.TotalBytes());
+                return c.TotalBytes() > 0 ? FormatBytesW(c.TotalBytes()) : std::wstring{};
             case 3: return Utf8ToWide(!c.outbound.empty() ? c.outbound : c.trafficType);
             default: return {};
         }
@@ -152,21 +150,21 @@ void OverviewView::FitAllTableColumns() {
         RECT r{};
         GetClientRect(lvTopProc_, &r);
         VirtualListView::FitColumnsToWidth(lvTopProc_, {
-            { 0.28, res.S(134), 0 },
-            { 0.34, res.S(172), 0 },
-            { 0.10, res.S(64),  res.S(86) },
-            { 0.14, res.S(92),  res.S(130) },
-            { 0.14, res.S(88),  res.S(126) }
+            { 0.30, res.S(134), 0 },
+            { 0.38, res.S(168), 0 },
+            { 0.00, res.S(70),  res.S(70) },
+            { 0.16, res.S(92),  res.S(130) },
+            { 0.16, res.S(88),  res.S(126) }
         }, r.right - r.left, res.dpi);
     }
     if (lvLive_) {
         RECT r{};
         GetClientRect(lvLive_, &r);
         VirtualListView::FitColumnsToWidth(lvLive_, {
-            { 0.24, res.S(106), res.S(184) },
-            { 0.33, res.S(126), 0 },
-            { 0.19, res.S(98),  res.S(132) },
-            { 0.24, res.S(112), res.S(200) }
+            { 0.24, res.S(108), res.S(190) },
+            { 0.34, res.S(126), 0 },
+            { 0.18, res.S(96),  res.S(132) },
+            { 0.24, res.S(108), res.S(200) }
         }, r.right - r.left, res.dpi);
     }
 }
@@ -235,25 +233,44 @@ void OverviewView::RequestDbRefresh() {
     std::string scope = host_.state->scope;
     bool hourly = host_.state->PreferHourlyTrend();
 
+    uint64_t reqGen = ++refreshGen_;
+    auto latestGen = latestRefreshGen_;
+    if (latestGen) latestGen->store(reqGen, std::memory_order_relaxed);
+    auto token = host_.lifecycleToken;
+
     struct OverviewPayload {
+        bool valid = false;
         OverviewStats st;
         std::vector<HourlyTrendPoint> trend;
         std::vector<AggregateRow> procs;
         bool hourly = false;
     };
 
-    host_.RunGuarded(
+    host_.RunGuardedKeyed(
         TaskLane::Query,
-        true,
-        [startEp, endEp, scope, hourly](TelemetryCoordinator& coord) -> OverviewPayload {
+        "overview_refresh",
+        [reqGen, latestGen, token, startEp, endEp, scope, hourly](TelemetryCoordinator& coord) -> OverviewPayload {
             OverviewPayload p;
+            auto isStale = [&]() {
+                return !token || !token->IsAlive() || (latestGen && latestGen->load(std::memory_order_relaxed) != reqGen);
+            };
+            if (isStale()) return p;
             p.st = coord.QueryOverviewMerged(startEp, endEp);
+            if (isStale()) return p;
             p.trend = coord.QueryTimeSeriesMerged(startEp, endEp, scope, {}, hourly);
+            if (isStale()) return p;
             p.procs = coord.QueryTopByDimensionMerged("process", startEp, endEp, scope, {}, {}, 100);
+            if (isStale()) return p;
             p.hourly = hourly;
+            p.valid = true;
             return p;
         },
-        [this](OverviewPayload p) {
+        [this, reqGen, startEp, endEp, scope](OverviewPayload p) {
+            if (!p.valid || reqGen != refreshGen_) return;
+            auto curSpec = host_.state->BuildTimeRangeSpec();
+            auto [curStart, curEnd] = ResolveTimeRangeEpochs(curSpec);
+            if (curStart != startEp || curEnd != endEp || host_.state->scope != scope) return;
+
             if (host_.onOverviewStatsUpdated) host_.onOverviewStatsUpdated(p.st);
             trendPoints_ = std::move(p.trend);
             trendHourly_ = p.hourly;
@@ -359,7 +376,7 @@ void OverviewView::PaintTrendCard(HDC hdc, Gdiplus::Graphics& g) {
     }
     SelectObject(hdc, oldF);
 
-    TrendBarChart::Draw(hdc, g, rcTrendPlot_, trendPoints_, res, hoveredTrendIdx_, trendHits_);
+    TrendBarChart::Draw(hdc, g, rcTrendPlot_, trendPoints_, res, hoveredTrendIdx_, trendHits_, trendHourly_);
 }
 
 void OverviewView::PaintBottomHeaders(HDC hdc, Gdiplus::Graphics& g) {
@@ -427,6 +444,7 @@ bool OverviewView::HandleCommand(WORD id, WORD code, HWND) {
         return true;
     }
     if (id == kIdBtnViewAllLive) {
+        host_.state->liveTab = 1;
         host_.onNavigate(NavIndex::Live);
         return true;
     }
@@ -479,7 +497,8 @@ bool OverviewView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
             return true;
         }
         if (hdr->code == NM_RCLICK) {
-            int sel = ListView_GetNextItem(lvTopProc_, -1, LVNI_SELECTED);
+            const auto* act = reinterpret_cast<const NMITEMACTIVATE*>(hdr);
+            int sel = act ? act->iItem : -1;
             if (sel >= 0 && sel < static_cast<int>(topProcs_.size())) {
                 POINT pt{};
                 GetCursorPos(&pt);
@@ -509,7 +528,7 @@ bool OverviewView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
                         } else if (c.uploadRateBps > 0) {
                             dispBuf_ = L"↑ " + FormatRateW(c.uploadRateBps);
                         } else {
-                            dispBuf_ = FormatBytesW(c.TotalBytes());
+                            dispBuf_ = L"-";
                         }
                         break;
                     case 3:
@@ -539,7 +558,8 @@ bool OverviewView::HandleNotify(const NMHDR* hdr, LRESULT& outResult) {
             return true;
         }
         if (hdr->code == NM_RCLICK) {
-            int sel = ListView_GetNextItem(lvLive_, -1, LVNI_SELECTED);
+            const auto* act = reinterpret_cast<const NMITEMACTIVATE*>(hdr);
+            int sel = act ? act->iItem : -1;
             if (sel >= 0 && sel < static_cast<int>(liveConns_.size())) {
                 const auto& c = liveConns_[sel];
                 POINT pt{};
@@ -721,7 +741,7 @@ bool OverviewView::HandleLButtonDown(POINT pt) {
             daySt.wMilliseconds = 0;
             endEp = std::max<int64_t>(startEp, FloorToHourEpoch(LocalSystemTimeToUtcEpoch(daySt)));
         }
-        std::wstring label = Utf8ToWide(trendHourly_ ? LocalHourBucketFromEpoch(p.bucketEpoch) : p.label);
+        std::wstring label = Utf8ToWide(trendHourly_ ? LocalHourRangeFromEpoch(p.bucketEpoch) : p.label);
         host_.onZoomTimeInterval(startEp, endEp, label);
         return true;
     }

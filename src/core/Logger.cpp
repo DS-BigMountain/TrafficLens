@@ -115,7 +115,14 @@ void Logger::Init(const std::wstring& dataDir) {
         wcsncpy_s(g_crashLogPathBuf, crashPath.c_str(), _TRUNCATE);
         g_crashLogPathReady.store(true, std::memory_order_release);
     }
-    g_currentFileSize = fs::exists(g_logPath, ec) ? static_cast<uint64_t>(fs::file_size(g_logPath, ec)) : 0;
+    g_currentFileSize = 0;
+    if (fs::exists(g_logPath, ec) && !ec) {
+        std::error_code sizeEc;
+        auto sz = fs::file_size(g_logPath, sizeEc);
+        if (!sizeEc) {
+            g_currentFileSize = static_cast<uint64_t>(sz);
+        }
+    }
     RotateIfNeededLocked();
     if (!g_logFile.is_open()) {
         g_logFile.open(g_logPath, std::ios::binary | std::ios::app);

@@ -51,7 +51,11 @@ bool TrayService::Init() {
         0, wc.lpszClassName, L"TrafficLensTray", 0,
         0, 0, 0, 0, nullptr, nullptr, hInst_, this);
     if (!msgHwnd_) return false;
-    atomicHwnd_.store(msgHwnd_, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(notifyMutex_);
+        shuttingDown_ = false;
+        notifyHwnd_ = msgHwnd_;
+    }
 
     // 显式放行 UIPI 过滤，确保高权限常驻态可接收普通权限双击图标发送的唤醒消息
     ChangeWindowMessageFilterEx(msgHwnd_, showExistingMsg_, MSGFLT_ALLOW, nullptr);
@@ -77,9 +81,7 @@ void TrayService::AddTrayIcon() {
     nid.uCallbackMessage = WM_TRAYICON;
     nid.hIcon = hIcon_;
     wcsncpy_s(nid.szTip, currentTip_.c_str(), _TRUNCATE);
-    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
-        iconAdded_ = true;
-    }
+    iconAdded_ = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
 }
 
 void TrayService::UpdateTooltip(const std::wstring& tip) {
@@ -109,15 +111,22 @@ void TrayService::ShowNotificationOnUiThread(const std::wstring& title, const st
 }
 
 void TrayService::ShowNotification(const std::wstring& title, const std::wstring& body, bool isWarning) {
-    HWND target = atomicHwnd_.load(std::memory_order_acquire);
-    if (!target || !IsWindow(target)) return;
-    if (GetWindowThreadProcessId(target, nullptr) == GetCurrentThreadId()) {
-        ShowNotificationOnUiThread(title, body, isWarning);
-        return;
+    bool runOnUiThread = false;
+    {
+        std::lock_guard<std::mutex> lock(notifyMutex_);
+        if (shuttingDown_ || !notifyHwnd_ || !IsWindow(notifyHwnd_)) return;
+        if (GetWindowThreadProcessId(notifyHwnd_, nullptr) == GetCurrentThreadId()) {
+            runOnUiThread = true;
+        } else {
+            auto* payload = new NotifyPayload{ title, body, isWarning };
+            if (!PostMessageW(notifyHwnd_, WM_SHOW_NOTIFY, 0, reinterpret_cast<LPARAM>(payload))) {
+                delete payload;
+            }
+            return;
+        }
     }
-    auto* payload = new NotifyPayload{ title, body, isWarning };
-    if (!PostMessageW(target, WM_SHOW_NOTIFY, 0, reinterpret_cast<LPARAM>(payload))) {
-        delete payload;
+    if (runOnUiThread) {
+        ShowNotificationOnUiThread(title, body, isWarning);
     }
 }
 
@@ -130,7 +139,17 @@ void TrayService::PostDeferredMainWindowCleanup() {
 }
 
 void TrayService::Shutdown() {
-    atomicHwnd_.store(nullptr, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(notifyMutex_);
+        shuttingDown_ = true;
+        notifyHwnd_ = nullptr;
+    }
+    if (msgHwnd_) {
+        MSG m{};
+        while (PeekMessageW(&m, msgHwnd_, WM_SHOW_NOTIFY, WM_SHOW_NOTIFY, PM_REMOVE)) {
+            delete reinterpret_cast<NotifyPayload*>(m.lParam);
+        }
+    }
     if (iconAdded_ && msgHwnd_) {
         NOTIFYICONDATAW nid{};
         nid.cbSize = sizeof(nid);
@@ -180,6 +199,11 @@ LRESULT CALLBACK TrayService::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     } else {
         self = reinterpret_cast<TrayService*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (msg == WM_NCDESTROY) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
     if (self) {

@@ -1,13 +1,23 @@
 #include "ProcessIconService.h"
+#include "LanDeviceService.h"
 #include "ProcessPathService.h"
 #include "../common/Types.h"
-#include "../ui/Theme.h"
+#include <objidl.h>
 #include <shellapi.h>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <vector>
+
+#pragma warning(push)
+#pragma warning(disable: 4458)
+namespace Gdiplus {
+using std::min;
+using std::max;
+}
+#include <gdiplus.h>
+#pragma warning(pop)
 
 namespace tl {
 
@@ -220,8 +230,13 @@ void ProcessIconService::SetReadyCallback(std::function<void()> onIconsReady) {
 }
 
 HICON ProcessIconService::LookupOrQueue(const std::string& processName) {
-    std::string key = ToLowerAscii(TrimAscii(processName));
-    if (key.empty() || key[0] == '<' || key == "system" || key.rfind("pid:", 0) == 0) {
+    std::string trimmed = TrimAscii(processName);
+    if (trimmed.empty() || LanDeviceService::IsRemoteProcessTag(trimmed)) {
+        return nullptr;
+    }
+    std::string key = ProcessPathService::NormalizeProcessKey(trimmed);
+    if (key.empty() || key[0] == '<' || key == "system" || key.rfind("pid:", 0) == 0 ||
+        key.rfind("[hotspot] ", 0) == 0 || key.rfind("[lan] ", 0) == 0) {
         return nullptr;
     }
 
@@ -296,7 +311,6 @@ void ProcessIconService::ScheduleBatchLocked() {
 }
 
 void ProcessIconService::RunBatch(std::shared_ptr<LifecycleGuard::Token> token) {
-    GdiplusGuard workerGp;
     while (token->IsAlive()) {
         std::vector<std::string> batch;
         bool shouldStop = false;

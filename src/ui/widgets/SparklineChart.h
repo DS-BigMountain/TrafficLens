@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../services/TelemetryCoordinator.h"
+#include "../../common/TrafficModels.h"
 #include "../Theme.h"
 #include <windows.h>
 #include <vector>

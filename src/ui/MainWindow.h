@@ -5,13 +5,7 @@
 #include "../services/ProcessIconService.h"
 #include "../services/TelemetryCoordinator.h"
 #include "Theme.h"
-#include "views/AnalyticsView.h"
-#include "views/LiveConnectionsView.h"
-#include "views/OverviewView.h"
-#include "views/ProcessProxyView.h"
-#include "views/SettingsView.h"
 #include "views/ViewContext.h"
-#include "views/WatchlistView.h"
 #include "widgets/HoverTooltip.h"
 #include "widgets/KpiScopeStrip.h"
 #include "widgets/SparklineChart.h"
@@ -26,6 +20,13 @@
 #include <vector>
 
 namespace tl {
+
+class OverviewView;
+class LiveConnectionsView;
+class AnalyticsView;
+class WatchlistView;
+class ProcessProxyView;
+class SettingsView;
 
 class MainWindow {
 public:
@@ -43,7 +44,7 @@ public:
         LiveSpeedCallback onLiveSpeed = {});
     ~MainWindow();
 
-    bool CreateAndShow();
+    bool CreateAndShow(bool backgroundSmoke = false);
     void BringToFront(int jumpNav = -1);
     void ForceClose();
     void SaveWindowGeometry(bool includeColumns = true);
@@ -70,7 +71,6 @@ private:
     std::function<void()> onRequestAppExit_;
     LiveSpeedCallback onLiveSpeed_;
 
-    GdiplusGuard gdip_;
     UiResources res_;
     HIMAGELIST rowHeightImgList_ = nullptr;
     bool isAdmin_ = false;
@@ -84,6 +84,11 @@ private:
     bool pendingLiveTick_ = false;
     bool pendingDbRefresh_ = false;
     bool viewLayoutDirty_[6] = { true, true, true, true, true, true };
+    int lastVisibleNav_ = -1;
+    int lastLayoutW_ = -1;
+    int lastLayoutH_ = -1;
+    UINT lastLayoutDpi_ = 0;
+    bool lastLayoutHero_ = false;
     ProbeMode cachedProbeMode_ = ProbeMode::ProxyOnly;
     HDC backDc_ = nullptr;
     HBITMAP backBmp_ = nullptr;
@@ -112,7 +117,7 @@ private:
 
     // 左侧导航轨 + 右侧上下文页头 + 共享顶部双联遥测带几何缓存
     RECT rcSidebar_{};
-    RECT rcNavItems_[6]{}; // 0=总览, 1=流量审计, 2=监控规则, 3=实时流量, 4=进程代理, 5=系统设置
+    RECT rcNavItems_[6]{}; // 0=总览, 1=实时流量, 2=流量审计, 3=监控规则, 4=进程代理, 5=系统设置
     RECT rcLiveFooter_{};
     RECT rcProbeFooter_{};
 
@@ -134,7 +139,6 @@ private:
     int hoveredTool_ = -1; // 0=Refresh, 1=Export
     int hoveredLiveSpark_ = -1;
 
-    static bool IsProcessElevated();
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 

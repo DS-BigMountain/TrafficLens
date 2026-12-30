@@ -92,11 +92,13 @@ private:
 
     struct CachedProc {
         std::string name;
+        std::string normalizedKey;
         std::chrono::steady_clock::time_point expireAt;
     };
 
-    static constexpr size_t kRingCapacity = 65536; // 必须为 2 的幂
+    static constexpr size_t kRingCapacity = 65536;
     static constexpr size_t kRingMask = kRingCapacity - 1;
+    static constexpr size_t kMaxRecentCumulative = 16384;
 
     DualDeduplicator& deduplicator_;
     SnapshotCallback callback_;
@@ -155,13 +157,15 @@ private:
     void StopCurrentDnsSessionLocked();
     void EmitLoop();
     void PushRawEvent(const RawNetEvent& ev) noexcept;
-    std::string ResolveProcessName(uint32_t pid);
+    void ResolveProcessName(uint32_t pid, std::string& outName, std::string& outNormalizedKey);
+    void PruneRecentCumulative(std::chrono::steady_clock::time_point nowSteady, bool forceCap);
     void OnProcStartUpdateCache(uint32_t pid, const std::string& imageFileName, uint64_t createTime);
     uint64_t OnProcExitInvalidateCache(uint32_t pid);
     void QueryKernelLostEvents();
 
     static void WINAPI StaticEventCallback(void* eventRecord);
     static void WINAPI StaticDnsEventCallback(void* eventRecord);
+    static ULONG WINAPI StaticBufferCallback(void* logFile);
 };
 
 } // namespace tl

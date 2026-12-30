@@ -163,16 +163,22 @@ CompiledWatchRule::CompiledWatchRule(const WatchRule& rule) {
     auto cidrToks = SplitComma(rule.ipOrCidr);
     for (const auto& tok : cidrToks) {
         CidrBlock b;
-        if (CidrBlock::TryParse(tok, b)) cidrs_.push_back(b);
+        if (CidrBlock::TryParse(tok, b)) {
+            cidrs_.push_back(b);
+        } else {
+            invalidFilter_ = true;
+        }
     }
-    if (!cidrToks.empty() && cidrs_.empty()) invalidFilter_ = true;
 
     auto portToks = SplitComma(rule.portSpec);
     for (const auto& tok : portToks) {
         int s = 0, e = 0;
-        if (TryParsePortRange(tok, s, e)) ports_.push_back({ s, e });
+        if (TryParsePortRange(tok, s, e)) {
+            ports_.push_back({ s, e });
+        } else {
+            invalidFilter_ = true;
+        }
     }
-    if (!portToks.empty() && ports_.empty()) invalidFilter_ = true;
 }
 
 bool CompiledWatchRule::Matches(
@@ -262,7 +268,8 @@ std::pair<bool, std::string> CompiledWatchRule::Validate(const WatchRule& rule) 
     }
     std::string proto = ToUpperAscii(TrimAscii(rule.protocol));
     if (!proto.empty() && proto != "ALL" && proto != "TCP" && proto != "UDP") {
-        return { false, Localization::F1("Watch.Validate.BadPort", proto) };
+        bool isEn = EqualsIgnoreCase(Localization::CurrentLanguage(), "en-US");
+        return { false, isEn ? ("Invalid protocol: " + proto) : ("无效协议：" + proto) };
     }
     for (const auto& tok : SplitComma(rule.ipOrCidr)) {
         CidrBlock b;

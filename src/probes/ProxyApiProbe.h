@@ -12,6 +12,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -40,7 +41,6 @@ public:
     using RawLogCallback = std::function<void(ProxyLogEntry)>;
     // 进程透明代理归属还原回调：给定协议类型与 TrafficLens 本地出站端口，还原原始业务进程名与路径
     using SourcePortAttributionResolver = std::function<bool(bool isUdp, uint16_t srcPort, std::string& outProcess, std::string& outProcessPath)>;
-    using RuntimeInfoCallback = std::function<void(const ProxyRuntimeInfo&)>;
     using ClashCoreInfoCallback = std::function<void(const ClashCoreInfo&)>;
 
     ProxyApiProbe(
@@ -51,7 +51,6 @@ public:
     ~ProxyApiProbe();
 
     void SetAttributionResolver(SourcePortAttributionResolver resolver);
-    void SetRuntimeInfoCallback(RuntimeInfoCallback cb);
     void SetClashCoreInfoCallback(ClashCoreInfoCallback cb);
     void SetEventBatchCallback(EventBatchCallback cb);
     void SetRawLogCallback(RawLogCallback cb);
@@ -65,12 +64,13 @@ public:
     bool IsRunning() const { return running_.load(); }
     std::string StatusText() const;
     ProbeHealth Health() const;
-    ProxyRuntimeInfo RuntimeInfo() const;
     ClashCoreInfo CoreInfo() const;
 
     static std::pair<bool, std::string> TestConnection(const AppConfig& config);
-    static ProxyRuntimeInfo FetchRuntimeInfo(const AppConfig& config);
-    static ClashCoreInfo FetchClashCoreInfo(const AppConfig& config);
+    static ClashCoreInfo FetchClashCoreInfo(
+        const AppConfig& config,
+        HANDLE stopEvent = nullptr,
+        const std::atomic<bool>* stopFlag = nullptr);
     static std::vector<std::string> DiscoverPipeNames();
     static std::string DiscoverPipeName(const std::string& preferredPipe = {});
 
@@ -94,22 +94,32 @@ private:
     HANDLE stopEvent_ = nullptr;
     std::thread worker_;
     std::thread logWorker_;
+    std::thread runtimeWorker_;
     std::mutex sleepMutex_;
     std::condition_variable sleepCv_;
+    std::mutex logSleepMutex_;
+    std::condition_variable logSleepCv_;
+    std::mutex runtimeSleepMutex_;
+    std::condition_variable runtimeSleepCv_;
+    bool runtimeRefreshRequested_ = false;
+    std::atomic<bool> runtimePollActive_{ false };
+    std::atomic<uint64_t> runtimeEpoch_{ 0 };
 
     mutable std::mutex statusMutex_;
     std::string statusText_;
     ProbeHealth health_;
-    ProxyRuntimeInfo runtimeInfo_;
     ClashCoreInfo coreInfo_;
     bool hasPublishedCoreInfo_ = false;
     std::atomic<bool> logsStreamConnected_{ false };
     std::atomic<uint64_t> parsedLogEvents_{ 0 };
     std::atomic<uint64_t> parsedLogErrors_{ 0 };
 
+    mutable std::mutex groupsMutex_;
+    std::unordered_set<std::string> knownProxyGroups_;
+    std::atomic<uint64_t> proxyGroupsVersion_{ 0 };
+
     mutable std::mutex hookMutex_;
     SourcePortAttributionResolver attributionResolver_;
-    RuntimeInfoCallback runtimeInfoCallback_;
     ClashCoreInfoCallback clashCoreInfoCallback_;
     EventBatchCallback eventBatchCallback_;
     RawLogCallback rawLogCallback_;
@@ -149,22 +159,29 @@ private:
         std::chrono::steady_clock::time_point expireAt;
     };
 
+    static constexpr size_t kMaxDedupMapEntries = 16384;
+    using DedupMap = std::unordered_map<ConnSigKey, std::chrono::steady_clock::time_point, ConnSigKeyHash>;
+    using DedupOrder = std::deque<std::pair<ConnSigKey, std::chrono::steady_clock::time_point>>;
+
     std::mutex dedupLogMutex_;
-    std::unordered_map<ConnSigKey, std::chrono::steady_clock::time_point, ConnSigKeyHash> seenFromConns_;
-    std::unordered_map<ConnSigKey, std::chrono::steady_clock::time_point, ConnSigKeyHash> countedFromLogs_;
+    DedupMap seenFromConns_;
+    DedupOrder seenFromConnsOrder_;
+    DedupMap countedFromLogs_;
+    DedupOrder countedFromLogsOrder_;
     std::deque<PendingInfoLogConn> pendingInfoLogs_;
     std::chrono::steady_clock::time_point lastDedupPrune_{};
+    std::chrono::steady_clock::time_point lastFullDedupScan_{};
 
     std::string activePipeName_;
     std::string kernelVersion_;
-    std::chrono::steady_clock::time_point lastRuntimePoll_{};
     bool bootstrapped_ = false;
     std::unordered_map<std::string, BytePair> prevState_;
     std::chrono::steady_clock::time_point lastPollTime_;
 
     void SetHealth(ProbeHealth h);
     void UpdateCoreInfo(const ClashCoreInfo& info, bool forceNotify = false);
-    void RefreshRuntimeInfoIfStale(const AppConfig& cfg, bool force);
+    void RequestRuntimeInfoRefresh();
+    void RuntimeInfoLoop();
     void PollLoop();
     void LogStreamLoop();
     void ResetState(ProbeHealthState state, const std::string& statusKey, const std::string& detail = {});
@@ -175,16 +192,16 @@ private:
         bool buildLiveRows,
         bool usingWebSocket);
     void WaitInterruptible(int milliseconds);
+    void WaitLogStopOnly(int milliseconds);
 
-    // WebSocket 主通道（命名管道 & TCP）
-    bool RunNamedPipeWebSocket(const std::string& pipeName, const std::string& endpointLabel, const AppConfig& cfg);
-    bool RunTcpWebSocket(const AppConfig& cfg, const std::string& endpointLabel);
+    // WebSocket 主通道（命名管道 & TCP 复用 WsClient）
+    bool RunConnectionsWebSocket(const AppConfig& cfg, const std::string& pipeName, const std::string& endpointLabel);
 
     // 代理内核全量日志事件流（/logs?level=debug，支持 WS 与 HTTP Chunked 回退）
-    bool RunNamedPipeLogsStream(const std::string& pipeName, const AppConfig& cfg);
-    bool RunTcpLogsStream(const AppConfig& cfg);
+    bool RunLogsStream(const AppConfig& cfg, const std::string& pipeName);
     void HandleProxyLogJsonMessage(
         const std::string& jsonText,
+        const std::unordered_set<std::string>* knownGroups,
         std::vector<TrafficDelta>& outDeltas,
         std::vector<ConnectionEventRow>& outEvents,
         std::chrono::steady_clock::time_point& rateWinStart,
@@ -198,12 +215,18 @@ private:
         bool flushAll = false);
     void EmitEventBatch(std::vector<TrafficDelta>& deltas, std::vector<ConnectionEventRow>& events);
     void PruneDedupMapsLocked(std::chrono::steady_clock::time_point now);
+    static void RecordDedupEntryLocked(
+        DedupMap& map,
+        DedupOrder& order,
+        const ConnSigKey& key,
+        std::chrono::steady_clock::time_point now,
+        std::chrono::steady_clock::time_point expireAt);
     static ConnSigKey MakeConnSigKey(const std::string& protocol, const std::string& sourceIp, int srcPort, int destPort, const std::string& host);
 
-    // Overlapped 异步命名管道基础原语（支持可中断超时）
-    static bool PipeWriteAll(HANDLE hPipe, const void* data, size_t len, HANDLE stopEvent, DWORD timeoutMs);
-    static int PipeReadSome(HANDLE hPipe, void* buf, size_t maxLen, HANDLE stopEvent, DWORD timeoutMs);
-    static bool PipeReadExact(HANDLE hPipe, void* buf, size_t len, HANDLE stopEvent, DWORD timeoutMs);
+    static std::vector<std::string> FetchProxyGroupsInternal(
+        const AppConfig& config,
+        HANDLE stopEvent,
+        const std::atomic<bool>* stopFlag);
 
     static bool QueryNamedPipe(
         const std::string& pipeName,
@@ -213,7 +236,8 @@ private:
         std::string& outBody,
         std::string& outErr,
         HANDLE stopEvent = nullptr,
-        uint32_t* outServerPid = nullptr);
+        uint32_t* outServerPid = nullptr,
+        const std::atomic<bool>* stopFlag = nullptr);
 
     static bool QueryTcpHttp(
         const std::string& host,
@@ -222,11 +246,11 @@ private:
         const std::string& method,
         const std::string& path,
         std::string& outBody,
-        std::string& outErr);
+        std::string& outErr,
+        HANDLE stopEvent = nullptr,
+        const std::atomic<bool>* stopFlag = nullptr);
 
-    static std::string DecodeChunked(std::string_view body);
     static std::string ShortPipeName(const std::string& pipeName);
-    static int64_t ParseIsoTimestampSec(const std::string& iso);
 };
 
 } // namespace tl

@@ -1,9 +1,9 @@
 #pragma once
 
 #include <windows.h>
-#include <atomic>
 #include <chrono>
 #include <functional>
+#include <mutex>
 #include <string>
 
 namespace tl {
@@ -46,7 +46,9 @@ private:
 
     HINSTANCE hInst_ = nullptr;
     HWND msgHwnd_ = nullptr;
-    std::atomic<HWND> atomicHwnd_{ nullptr };
+    std::mutex notifyMutex_;
+    HWND notifyHwnd_ = nullptr;
+    bool shuttingDown_ = false;
     HICON hIcon_ = nullptr;
     bool ownsIcon_ = false;
     UINT taskbarCreatedMsg_ = 0;

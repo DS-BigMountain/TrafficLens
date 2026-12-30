@@ -21,7 +21,8 @@ void TrendBarChart::Draw(
     const std::vector<HourlyTrendPoint>& points,
     const UiResources& res,
     int hoveredIndex,
-    std::vector<BarHit>& outHits) {
+    std::vector<BarHit>& outHits,
+    bool hourlyGranularity) {
     outHits.clear();
     const auto& th = ThemeManager::Colors();
     float sf = res.Sf(1.0f);
@@ -41,7 +42,7 @@ void TrendBarChart::Draw(
     }
 
     int leftPad = res.S(82);
-    int rightPad = res.S(12);
+    int rightPad = hourlyGranularity ? res.S(26) : res.S(12);
     int topPad = res.S(10);
     int botPad = res.S(28);
 
@@ -81,14 +82,13 @@ void TrendBarChart::Draw(
     double slotW = static_cast<double>(plotW) / static_cast<double>(n);
     int barW = std::clamp(static_cast<int>(slotW * 0.56), res.S(5), res.S(28));
     int labelStep = std::max(1, static_cast<int>(std::ceil(static_cast<double>(res.S(56)) / std::max(1.0, slotW))));
-    int halfLblW = res.S(22);
+    int halfLblW = res.S(24);
     int minLblGap = res.S(52);
     int lastSlotL = plot.left + static_cast<int>(std::floor((n - 1) * slotW));
     int lastSlotR = plot.left + static_cast<int>(std::floor(n * slotW));
     int lastCenterX = lastSlotL + std::max(0, (lastSlotR - lastSlotL - barW) / 2) + barW / 2;
 
     outHits.reserve(n);
-    std::vector<int> barTops(n, plot.bottom);
     for (size_t i = 0; i < n; ++i) {
         const auto& pt = points[i];
         int slotL = plot.left + static_cast<int>(std::floor(i * slotW));
@@ -125,7 +125,7 @@ void TrendBarChart::Draw(
             int yTop = std::max<int>(plot.top, static_cast<int>(std::round(curY - segH)));
             int yBot = static_cast<int>(std::round(curY));
             if (yBot > yTop) {
-                COLORREF col = hov ? BlendRgb(seg.color, th.isDark ? RGB(255, 255, 255) : RGB(255, 255, 255), th.isDark ? 0.16 : 0.12) : seg.color;
+                COLORREF col = hov ? BlendRgb(seg.color, RGB(255, 255, 255), th.isDark ? 0.16 : 0.12) : seg.color;
                 Gdiplus::SolidBrush sb(ToGpColor(col));
                 int sh = yBot - yTop;
                 if (k == lastNonZero && sh >= res.S(4) && barW >= res.S(6)) {
@@ -143,20 +143,65 @@ void TrendBarChart::Draw(
                 } else {
                     g.FillRectangle(&sb, bx, yTop, barW, sh);
                 }
-                barTops[i] = yTop;
             }
             curY -= segH;
         }
 
-        // X 轴稀疏标签（保证永不重叠且右侧不越界）
-        bool isLast = (i == n - 1);
-        bool drawLbl = isLast || (i % static_cast<size_t>(labelStep) == 0);
-        if (drawLbl && !isLast && (lastCenterX - (bx + barW / 2)) < minLblGap) {
-            drawLbl = false;
+        // 按日视图：日期标签居中对齐在对应柱体正下方
+        if (!hourlyGranularity) {
+            bool isLast = (i == n - 1);
+            bool drawLbl = isLast || (i % static_cast<size_t>(labelStep) == 0);
+            if (drawLbl && !isLast && (lastCenterX - (bx + barW / 2)) < minLblGap) {
+                drawLbl = false;
+            }
+            if (drawLbl) {
+                int lblL = bx - halfLblW;
+                int lblR = bx + barW + halfLblW;
+                int maxR = static_cast<int>(rc.right) - res.S(2);
+                if (lblR > maxR) {
+                    int shift = lblR - maxR;
+                    lblL -= shift;
+                    lblR -= shift;
+                }
+                if (lblL < static_cast<int>(rc.left) + res.S(2)) {
+                    lblL = static_cast<int>(rc.left) + res.S(2);
+                }
+                RECT xRc{ lblL, plot.bottom + res.S(4), lblR, rc.bottom };
+                std::wstring xl = Utf8ToWide(pt.label);
+                SetTextColor(hdc, hov ? th.textPrimary : th.textMuted);
+                DrawTextW(hdc, xl.c_str(), -1, &xRc, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            }
         }
-        if (drawLbl) {
-            int lblL = bx - halfLblW;
-            int lblR = bx + barW + halfLblW;
+    }
+
+    // 按小时视图：整点刻度画在相邻柱体的分界线上，使每根柱子直观落在「H:00」与「H+1:00」之间
+    if (hourlyGranularity) {
+        Gdiplus::Pen tickPen(ToGpColor(th.borderStrong), 1.0f);
+        int tickH = res.S(4);
+        int endTickX = plot.left + static_cast<int>(std::round(static_cast<double>(n) * slotW));
+        for (size_t k = 0; k <= n; ++k) {
+            int tx = plot.left + static_cast<int>(std::round(static_cast<double>(k) * slotW));
+            g.DrawLine(&tickPen, static_cast<float>(tx), static_cast<float>(plot.bottom), static_cast<float>(tx), static_cast<float>(plot.bottom + tickH));
+
+            bool isLast = (k == n);
+            bool drawLbl = (k == 0) || isLast || (k % static_cast<size_t>(labelStep) == 0);
+            if (drawLbl && !isLast && (endTickX - tx) < minLblGap) {
+                drawLbl = false;
+            }
+            if (!drawLbl) continue;
+
+            std::wstring xl;
+            if (k < n) {
+                xl = Utf8ToWide(points[k].label);
+            } else {
+                SYSTEMTIME st = UtcEpochToLocalSystemTime(points[n - 1].bucketEpoch);
+                wchar_t buf[16];
+                std::swprintf(buf, 16, L"%02d:00", static_cast<int>(st.wHour) + 1);
+                xl = buf;
+            }
+
+            int lblL = tx - halfLblW;
+            int lblR = tx + halfLblW;
             int maxR = static_cast<int>(rc.right) - res.S(2);
             if (lblR > maxR) {
                 int shift = lblR - maxR;
@@ -164,11 +209,13 @@ void TrendBarChart::Draw(
                 lblR -= shift;
             }
             if (lblL < static_cast<int>(rc.left) + res.S(2)) {
-                lblL = static_cast<int>(rc.left) + res.S(2);
+                int shift = (static_cast<int>(rc.left) + res.S(2)) - lblL;
+                lblL += shift;
+                lblR += shift;
             }
-            RECT xRc{ lblL, plot.bottom + res.S(4), lblR, rc.bottom };
-            std::wstring xl = Utf8ToWide(pt.label);
-            SetTextColor(hdc, hov ? th.textPrimary : th.textMuted);
+            bool boundHov = (hoveredIndex >= 0 && (static_cast<int>(k) == hoveredIndex || static_cast<int>(k) == hoveredIndex + 1));
+            RECT xRc{ lblL, plot.bottom + tickH + res.S(2), lblR, rc.bottom };
+            SetTextColor(hdc, boundHov ? th.textPrimary : th.textMuted);
             DrawTextW(hdc, xl.c_str(), -1, &xRc, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
         }
     }
@@ -176,7 +223,8 @@ void TrendBarChart::Draw(
     // 悬浮详情浮窗（按实际绘制字体逐行精确度量，彻底杜绝文本溢出气泡）
     if (hoveredIndex >= 0 && hoveredIndex < static_cast<int>(n)) {
         const auto& pt = points[static_cast<size_t>(hoveredIndex)];
-        std::wstring line1 = Utf8ToWide(pt.label) + L"  ·  " + FormatBytesW(pt.TotalBytes());
+        std::wstring timeLbl = hourlyGranularity ? Utf8ToWide(ShortHourRangeFromEpoch(pt.bucketEpoch)) : Utf8ToWide(pt.label);
+        std::wstring line1 = timeLbl + L"  ·  " + FormatBytesW(pt.TotalBytes());
         std::wstring line2 = L"↓ " + FormatBytesW(pt.downloadBytes) + L"   ↑ " + FormatBytesW(pt.uploadBytes);
 
         SIZE s1{}, s2{};

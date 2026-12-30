@@ -3,6 +3,7 @@
 #include "../../services/AutostartService.h"
 #include "../../services/Localization.h"
 #include "../ThemeManager.h"
+#include "../UiHelpers.h"
 #include "../VectorGraphics.h"
 #include "../widgets/CalendarPopup.h"
 #include "../widgets/HoverTooltip.h"
@@ -10,65 +11,11 @@
 #include <shellapi.h>
 #include <uxtheme.h>
 #include <algorithm>
+#include <cmath>
 
 namespace tl {
 
 namespace {
-
-bool PtIn(const RECT& r, POINT p) {
-    return PtInRect(&r, p) != FALSE;
-}
-
-std::vector<std::wstring> WrapTextLines(HDC hdc, const std::wstring& text, int maxW, int maxLines, bool& outTruncated) {
-    outTruncated = false;
-    std::vector<std::wstring> lines;
-    if (text.empty() || maxW <= 0 || maxLines <= 0) return lines;
-    SIZE fullSz{};
-    if (GetTextExtentPoint32W(hdc, text.c_str(), static_cast<int>(text.size()), &fullSz) && fullSz.cx <= maxW) {
-        lines.push_back(text);
-        return lines;
-    }
-    size_t pos = 0;
-    const size_t len = text.size();
-    for (int lineIdx = 0; lineIdx < maxLines && pos < len; ++lineIdx) {
-        while (pos < len && text[pos] == L' ') ++pos;
-        if (pos >= len) break;
-        if (lineIdx == maxLines - 1) {
-            std::wstring rem = text.substr(pos);
-            SIZE remSz{};
-            if (GetTextExtentPoint32W(hdc, rem.c_str(), static_cast<int>(rem.size()), &remSz) && remSz.cx > maxW) {
-                outTruncated = true;
-            }
-            lines.push_back(std::move(rem));
-            break;
-        }
-        int fit = 0;
-        SIZE sz{};
-        int remLen = static_cast<int>(len - pos);
-        if (!GetTextExtentExPointW(hdc, text.c_str() + pos, remLen, maxW, &fit, nullptr, &sz) || fit <= 0) {
-            fit = 1;
-        }
-        if (pos + static_cast<size_t>(fit) >= len) {
-            lines.push_back(text.substr(pos));
-            pos = len;
-            break;
-        }
-        size_t cut = pos + static_cast<size_t>(fit);
-        size_t minNice = pos + static_cast<size_t>(fit / 2);
-        for (size_t k = cut; k > minNice; --k) {
-            wchar_t ch = text[k - 1];
-            if (ch == L'\\' || ch == L'/' || ch == L' ' || ch == L'|' || ch == L'·') {
-                cut = k;
-                break;
-            }
-        }
-        std::wstring seg = text.substr(pos, cut - pos);
-        while (!seg.empty() && seg.back() == L' ') seg.pop_back();
-        lines.push_back(std::move(seg));
-        pos = cut;
-    }
-    return lines;
-}
 
 const char* kCatKeys[4] = {
     "Settings.Cat.General",
@@ -162,7 +109,10 @@ void SettingsView::SyncTooltips() {
     };
 
     auto rowRect = [&](const RECT& tglRc) -> RECT {
-        return RECT{ tglRc.left, tglRc.top - res.S(4), std::max<LONG>(tglRc.right, rightEdge), tglRc.bottom + res.S(4) };
+        RECT rr{ tglRc.left, tglRc.top - res.S(4), std::max<LONG>(tglRc.right, rightEdge), tglRc.bottom + res.S(4) };
+        RECT clipped{};
+        if (!IntersectRect(&clipped, &rr, &rcPanel_)) return {};
+        return clipped;
     };
 
     constexpr UINT_PTR kTipElevAuto  = 201;
@@ -242,10 +192,7 @@ void SettingsView::CreateControls() {
 
 void SettingsView::LoadFromConfig() {
     draft_ = host_.coordinator->GetConfig();
-    draft_.autostartEnabled = AutostartService::IsEnabled();
-    draft_.elevatedAutostart = AutostartService::IsElevatedTaskEnabled();
     probeDirty_ = false;
-    discoveredPipe_ = ProxyApiProbe::DiscoverPipeName(draft_.preferredPipeName);
 
     suppressEditChange_ = true;
     if (editHost_) SetWindowTextW(editHost_, Utf8ToWide(draft_.manualHost).c_str());
@@ -253,6 +200,41 @@ void SettingsView::LoadFromConfig() {
     if (editSecret_) SetWindowTextW(editSecret_, Utf8ToWide(draft_.manualSecret).c_str());
     suppressEditChange_ = false;
     UpdateManualEditEnableState();
+
+    // 将 COM 任务计划查询与命名管道枚举移至后台线程，避免切换系统设置页时阻塞 UI 主线程
+    uint64_t reqGen = ++autostartGen_;
+    std::string prefPipe = draft_.preferredPipeName;
+    struct AsyncSettingsProbe {
+        bool autostartEnabled = false;
+        bool elevatedAutostart = false;
+        std::string discoveredPipe;
+    };
+    host_.RunGuarded(
+        TaskLane::Maintenance,
+        false,
+        [prefPipe](TelemetryCoordinator&) -> AsyncSettingsProbe {
+            AsyncSettingsProbe out;
+            AutostartService::QueryState(out.autostartEnabled, out.elevatedAutostart);
+            out.discoveredPipe = ProxyApiProbe::DiscoverPipeName(prefPipe);
+            return out;
+        },
+        [this, reqGen](AsyncSettingsProbe p) {
+            bool changed = false;
+            if (reqGen == autostartGen_) {
+                if (draft_.autostartEnabled != p.autostartEnabled || draft_.elevatedAutostart != p.elevatedAutostart) {
+                    draft_.autostartEnabled = p.autostartEnabled;
+                    draft_.elevatedAutostart = p.elevatedAutostart;
+                    changed = true;
+                }
+            }
+            if (discoveredPipe_ != p.discoveredPipe) {
+                discoveredPipe_ = std::move(p.discoveredPipe);
+                changed = true;
+            }
+            if (changed && visible_ && host_.hwnd && IsWindow(host_.hwnd)) {
+                InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+            }
+        });
 }
 
 void SettingsView::UpdateManualEditEnableState() {
@@ -264,17 +246,31 @@ void SettingsView::UpdateManualEditEnableState() {
 
 void SettingsView::SetVisible(bool visible) {
     visible_ = visible;
-    if (visible) {
+    if (!visible) {
+        if (draggingThumb_) {
+            draggingThumb_ = false;
+            if (GetCapture() == host_.hwnd) ReleaseCapture();
+        }
+        hoveredScroll_ = false;
+    } else {
         LoadFromConfig();
-        RefreshStatsAndLogs();
     }
     UpdateCategoryControlVisibility();
+    if (visible && bounds_.right > bounds_.left && bounds_.bottom > bounds_.top) {
+        Layout(bounds_);
+    }
     if (tooltip_ && !visible) SendMessageW(tooltip_, TTM_POP, 0, 0);
     SyncTooltips();
 }
 
 void SettingsView::SelectCategory(int category) {
     if (tooltip_) SendMessageW(tooltip_, TTM_POP, 0, 0);
+    if (draggingThumb_) {
+        draggingThumb_ = false;
+        if (GetCapture() == host_.hwnd) ReleaseCapture();
+    }
+    hoveredScroll_ = false;
+    scrollY_ = 0;
     host_.state->settingsCategory = std::clamp(category, 0, 3);
     UpdateCategoryControlVisibility();
     if (visible_) {
@@ -284,6 +280,65 @@ void SettingsView::SelectCategory(int category) {
     } else {
         SyncTooltips();
     }
+}
+
+void SettingsView::ClampScroll() {
+    int panelH = std::max(0, static_cast<int>(rcPanel_.bottom - rcPanel_.top));
+    int maxScroll = std::max(0, contentH_ - panelH);
+    scrollY_ = std::clamp(scrollY_, 0, maxScroll);
+    if (maxScroll <= 0 || panelH <= host_.res->S(24)) {
+        rcScrollTrack_ = {};
+        rcScrollThumb_ = {};
+        hoveredScroll_ = false;
+        if (draggingThumb_) {
+            draggingThumb_ = false;
+            if (GetCapture() == host_.hwnd) ReleaseCapture();
+        }
+    }
+}
+
+void SettingsView::UpdateScrollChildVisibility(HWND ctl, int x, int y, int w, int h, bool catVisible) {
+    if (!ctl) return;
+    VirtualListView::SetChildRect(ctl, x, y, w, h);
+    bool inBounds = catVisible &&
+        (y >= rcPanel_.top + host_.res->S(2)) &&
+        (y + h <= rcPanel_.bottom - host_.res->S(2));
+    ShowWindow(ctl, inBounds ? SW_SHOW : SW_HIDE);
+}
+
+void SettingsView::PaintScrollbar(Gdiplus::Graphics& g) {
+    int panelH = std::max(0, static_cast<int>(rcPanel_.bottom - rcPanel_.top));
+    if (contentH_ <= panelH || panelH <= host_.res->S(24)) return;
+    auto& res = *host_.res;
+    const auto& pal = ThemeManager::Colors();
+    const auto& acc = ThemeManager::Accent();
+
+    int sbTop = rcPanel_.top + res.S(6);
+    int sbH = panelH - res.S(12);
+    int minThumbH = std::min(res.S(26), std::max(res.S(10), sbH / 2));
+    int maxThumbH = std::max(minThumbH, sbH - res.S(2));
+    int thumbH = std::clamp(
+        static_cast<int>(std::round(static_cast<double>(sbH) * panelH / static_cast<double>(contentH_))),
+        minThumbH, maxThumbH);
+    int maxScroll = std::max(1, contentH_ - panelH);
+    int thumbY = sbTop + static_cast<int>(std::round(static_cast<double>(sbH - thumbH) * scrollY_ / static_cast<double>(maxScroll)));
+
+    int hitLeft = rcPanel_.right - res.S(14);
+    int hitRight = rcPanel_.right;
+    rcScrollTrack_ = { hitLeft, sbTop, hitRight, sbTop + sbH };
+    rcScrollThumb_ = { hitLeft, thumbY, hitRight, thumbY + thumbH };
+
+    bool active = hoveredScroll_ || draggingThumb_;
+    int visW = active ? res.S(6) : res.S(4);
+    int visRight = rcPanel_.right - res.S(3);
+    int visLeft = visRight - visW;
+    if (active) {
+        RECT trackVis{ visLeft, sbTop, visRight, sbTop + sbH };
+        DrawRoundRectAA(g, trackVis, static_cast<float>(visW) * 0.5f, ToGpColor(pal.bgDockTrack), Gdiplus::Color(0, 0, 0, 0), 0.0f);
+    }
+    RECT thumbVis{ visLeft, thumbY, visRight, thumbY + thumbH };
+    COLORREF col = draggingThumb_ ? acc.base : (hoveredScroll_ ? pal.textMuted : pal.borderStrong);
+    DrawRoundRectAA(g, thumbVis, static_cast<float>(visW) * 0.5f, ToGpColor(col), Gdiplus::Color(0, 0, 0, 0), 0.0f);
 }
 
 void SettingsView::UpdateCategoryControlVisibility() {
@@ -354,24 +409,9 @@ void SettingsView::ApplyThemeAndLanguage() {
     }
 }
 
-void SettingsView::RefreshStatsAndLogs() {
+void SettingsView::RefreshLive() {
     diagSummary_ = host_.coordinator->GetLiveSummary("ALL");
     int cat = host_.state->settingsCategory;
-
-    if (cat == 2) {
-        host_.RunGuarded(
-            TaskLane::Query,
-            true,
-            [](TelemetryCoordinator& coord) {
-                return coord.Database().GetDbStats();
-            },
-            [this](DbStats st) {
-                dbStats_ = std::move(st);
-                if (visible_ && host_.state->settingsCategory == 2) {
-                    InvalidateRect(host_.hwnd, &rcDbStatsBox_, FALSE);
-                }
-            });
-    }
 
     if (cat == 3) {
         uint64_t ver = Logger::Version();
@@ -385,6 +425,29 @@ void SettingsView::RefreshStatsAndLogs() {
             }
         }
         if (visible_) InvalidateRect(host_.hwnd, &rcDiagSummaryBox_, FALSE);
+    }
+}
+
+void SettingsView::RefreshStatsAndLogs() {
+    RefreshLive();
+    int cat = host_.state->settingsCategory;
+
+    if (cat == 2) {
+        host_.RunGuardedKeyed(
+            TaskLane::Query,
+            "settings_db_stats",
+            [](TelemetryCoordinator& coord) {
+                return coord.Database().GetDbStats();
+            },
+            [this](DbStats st) {
+                dbStats_ = std::move(st);
+                if (visible_ && host_.state->settingsCategory == 2) {
+                    RECT inv{};
+                    if (IntersectRect(&inv, &rcDbStatsBox_, &rcPanel_)) {
+                        InvalidateRect(host_.hwnd, &inv, FALSE);
+                    }
+                }
+            });
     }
 }
 
@@ -413,19 +476,64 @@ void SettingsView::Layout(const RECT& rc) {
     }
 
     rcPanel_ = { rc.left, rcTabBar_.bottom + res.S(12), rc.right, rc.bottom };
+    int activeCat = std::clamp(host_.state->settingsCategory, 0, 3);
+    int panelH = std::max(0, static_cast<int>(rcPanel_.bottom - rcPanel_.top));
 
     int pad = res.S(20);
+    int sbMargin = res.S(8);
     int px = rcPanel_.left + pad;
-    int pr = rcPanel_.right - pad;
+    int pr = rcPanel_.right - pad - sbMargin;
     int labelW = res.S(195);
     int ctlX = px + labelW;
     int gap = res.S(12);
 
-    // ===== Cat 0: 3 张分组规格卡片（无大片空白） =====
+    // 预计算当前激活分类的自然内容高度并夹紧 scrollY_
+    int cat0H = res.S(152) + gap + res.S(220) + gap + res.S(98);
+    int cat1H = res.S(54) + res.S(50) + res.S(50) + res.S(46) + res.S(48) + res.S(38) + res.S(38) + res.S(42) + res.S(52) + res.S(36) + res.S(20);
+
+    // 预计算 Cat 2 自然高度（含自动换行药丸与 6 枚操作按钮）
+    int cat2PillW[6]{};
+    int cat2Y = res.S(54) + res.S(84) + res.S(20);
     {
-        int y = rcPanel_.top;
+        int pH = res.S(34);
+        int pX = ctlX;
+        int pY = cat2Y;
+        for (int i = 0; i < 6; ++i) {
+            cat2PillW[i] = std::max<int>(res.S(76), measureMedW(Localization::TW(kAutoPruneKeys[i]), res.S(64), res.S(24)));
+            if (pX > ctlX && pX + cat2PillW[i] > pr) {
+                pX = ctlX;
+                pY += pH + res.S(8);
+            }
+            pX += cat2PillW[i] + res.S(6);
+        }
+        cat2Y = pY + pH + res.S(20) + res.S(58);
+        int bx = px;
+        int bH = res.S(36);
+        int bWidths[6] = { res.S(136), res.S(136), res.S(134), res.S(134), res.S(152), res.S(136) };
+        for (int bw : bWidths) {
+            if (bx > px && bx + bw > pr) { bx = px; cat2Y += bH + res.S(10); }
+            bx += bw + res.S(10);
+        }
+        cat2Y += bH + res.S(20);
+    }
+    int cat2H = cat2Y;
+
+    if (activeCat == 0) contentH_ = cat0H;
+    else if (activeCat == 1) contentH_ = cat1H;
+    else if (activeCat == 2) contentH_ = cat2H;
+    else contentH_ = 0;
+    ClampScroll();
+
+    int cat0Off = (activeCat == 0) ? -scrollY_ : 0;
+    int cat1Off = (activeCat == 1) ? -scrollY_ : 0;
+    int cat2Off = (activeCat == 2) ? -scrollY_ : 0;
+    int cardRightCat0 = (activeCat == 0 && contentH_ > panelH) ? (rcPanel_.right - res.S(14)) : rcPanel_.right;
+
+    // ===== Cat 0: 3 张分组规格卡片（支持垂直滚动，无大片空白与裁切） =====
+    {
+        int y = rcPanel_.top + cat0Off;
         int c1H = res.S(152);
-        rcCardDisplay_ = { rcPanel_.left, y, rcPanel_.right, y + c1H };
+        rcCardDisplay_ = { rcPanel_.left, y, cardRightCat0, y + c1H };
         int pillH = res.S(34);
         int pillW = std::max<int>(res.S(106), std::max(measureMedW(L"简体中文", res.S(80), res.S(28)), measureMedW(L"English", res.S(80), res.S(28))));
         int ry = y + res.S(50);
@@ -443,7 +551,7 @@ void SettingsView::Layout(const RECT& rc) {
 
         y = rcCardDisplay_.bottom + gap;
         int c2H = res.S(220);
-        rcCardBehavior_ = { rcPanel_.left, y, rcPanel_.right, y + c2H };
+        rcCardBehavior_ = { rcPanel_.left, y, cardRightCat0, y + c2H };
         int ty = y + res.S(50);
         int tglW = res.S(40);
         int tglH = res.S(22);
@@ -454,17 +562,17 @@ void SettingsView::Layout(const RECT& rc) {
 
         y = rcCardBehavior_.bottom + gap;
         int c3H = res.S(98);
-        rcCardPrivilege_ = { rcPanel_.left, y, rcPanel_.right, y + c3H };
+        rcCardPrivilege_ = { rcPanel_.left, y, cardRightCat0, y + c3H };
         rcBtnElevate_ = { ctlX + res.S(156), y + res.S(48), ctlX + res.S(156) + res.S(152), y + res.S(48) + res.S(34) };
-        if (btnElevate_) {
-            VirtualListView::SetChildRect(btnElevate_, rcBtnElevate_.left, rcBtnElevate_.top,
-                rcBtnElevate_.right - rcBtnElevate_.left, rcBtnElevate_.bottom - rcBtnElevate_.top);
-        }
+        UpdateScrollChildVisibility(btnElevate_, rcBtnElevate_.left, rcBtnElevate_.top,
+            rcBtnElevate_.right - rcBtnElevate_.left, rcBtnElevate_.bottom - rcBtnElevate_.top,
+            visible_ && activeCat == 0 && !host_.isAdmin);
     }
 
     // ===== Cat 1: Probes & Dedup =====
     {
-        int y = rcPanel_.top + res.S(54);
+        bool cat1Vis = visible_ && (activeCat == 1);
+        int y = rcPanel_.top + res.S(54) + cat1Off;
         int pillH = res.S(34);
         int pW = std::max<int>(res.S(104), std::max({
             measureMedW(Localization::TW("Settings.Probe.ProxyShort"), res.S(80), res.S(28)),
@@ -493,16 +601,14 @@ void SettingsView::Layout(const RECT& rc) {
 
         int editH = res.S(24);
         int editOff = (pillH - editH) / 2;
-        if (editHost_) VirtualListView::SetChildRect(editHost_, rcHostBox_.left + res.S(10), y + editOff, hostW - res.S(20), editH);
-        if (editPort_) VirtualListView::SetChildRect(editPort_, rcPortBox_.left + res.S(10), y + editOff, portW - res.S(20), editH);
-        if (editSecret_) VirtualListView::SetChildRect(editSecret_, rcSecretBox_.left + res.S(10), y + editOff, std::max<int>(40, secW - res.S(42)), editH);
+        UpdateScrollChildVisibility(editHost_, rcHostBox_.left + res.S(10), y + editOff, hostW - res.S(20), editH, cat1Vis);
+        UpdateScrollChildVisibility(editPort_, rcPortBox_.left + res.S(10), y + editOff, portW - res.S(20), editH, cat1Vis);
+        UpdateScrollChildVisibility(editSecret_, rcSecretBox_.left + res.S(10), y + editOff, std::max<int>(40, secW - res.S(42)), editH, cat1Vis);
 
         y += res.S(46);
         rcBtnTestConn_ = { ctlX, y, ctlX + res.S(134), y + res.S(34) };
-        if (btnTestConn_) {
-            VirtualListView::SetChildRect(btnTestConn_, rcBtnTestConn_.left, rcBtnTestConn_.top,
-                rcBtnTestConn_.right - rcBtnTestConn_.left, rcBtnTestConn_.bottom - rcBtnTestConn_.top);
-        }
+        UpdateScrollChildVisibility(btnTestConn_, rcBtnTestConn_.left, rcBtnTestConn_.top,
+            rcBtnTestConn_.right - rcBtnTestConn_.left, rcBtnTestConn_.bottom - rcBtnTestConn_.top, cat1Vis);
 
         y += res.S(48);
         int tglW = res.S(40);
@@ -520,27 +626,29 @@ void SettingsView::Layout(const RECT& rc) {
         y += res.S(52);
         rcBtnSaveProbes_ = { ctlX, y, ctlX + res.S(134), y + res.S(36) };
         rcBtnReconnect_  = { rcBtnSaveProbes_.right + res.S(10), y, rcBtnSaveProbes_.right + res.S(10) + res.S(150), y + res.S(36) };
-        if (btnSaveProbes_) {
-            VirtualListView::SetChildRect(btnSaveProbes_, rcBtnSaveProbes_.left, rcBtnSaveProbes_.top,
-                rcBtnSaveProbes_.right - rcBtnSaveProbes_.left, rcBtnSaveProbes_.bottom - rcBtnSaveProbes_.top);
-        }
-        if (btnReconnect_) {
-            VirtualListView::SetChildRect(btnReconnect_, rcBtnReconnect_.left, rcBtnReconnect_.top,
-                rcBtnReconnect_.right - rcBtnReconnect_.left, rcBtnReconnect_.bottom - rcBtnReconnect_.top);
-        }
+        UpdateScrollChildVisibility(btnSaveProbes_, rcBtnSaveProbes_.left, rcBtnSaveProbes_.top,
+            rcBtnSaveProbes_.right - rcBtnSaveProbes_.left, rcBtnSaveProbes_.bottom - rcBtnSaveProbes_.top, cat1Vis);
+        UpdateScrollChildVisibility(btnReconnect_, rcBtnReconnect_.left, rcBtnReconnect_.top,
+            rcBtnReconnect_.right - rcBtnReconnect_.left, rcBtnReconnect_.bottom - rcBtnReconnect_.top, cat1Vis);
     }
 
     // ===== Cat 2: Storage & Data =====
     {
-        int y = rcPanel_.top + res.S(54);
+        bool cat2Vis = visible_ && (activeCat == 2);
+        int y = rcPanel_.top + res.S(54) + cat2Off;
         rcDbStatsBox_ = { px, y, pr, y + res.S(84) };
         y = rcDbStatsBox_.bottom + res.S(20);
 
         int pH = res.S(34);
         int pX = ctlX;
+        int pY = y;
         for (int i = 0; i < 6; ++i) {
-            int pW = std::max<int>(res.S(76), measureMedW(Localization::TW(kAutoPruneKeys[i]), res.S(64), res.S(24)));
-            rcPrunePills_[i] = { pX, y, pX + pW, y + pH };
+            int pW = cat2PillW[i];
+            if (pX > ctlX && pX + pW > pr) {
+                pX = ctlX;
+                pY += pH + res.S(8);
+            }
+            rcPrunePills_[i] = { pX, pY, std::min<int>(pr, pX + pW), pY + pH };
             pX += pW + res.S(6);
         }
         if (hdc) {
@@ -548,16 +656,16 @@ void SettingsView::Layout(const RECT& rc) {
             ReleaseDC(host_.hwnd, hdc);
         }
 
-        y += res.S(54);
+        y = pY + pH + res.S(20);
         rcPruneDateBox_ = { ctlX, y, ctlX + res.S(162), y + pH };
-        if (btnPruneNow_) VirtualListView::SetChildRect(btnPruneNow_, rcPruneDateBox_.right + res.S(10), y, res.S(126), pH);
+        UpdateScrollChildVisibility(btnPruneNow_, rcPruneDateBox_.right + res.S(10), y, res.S(126), pH, cat2Vis);
 
         y += res.S(58);
         int bx = px;
         int bH = res.S(36);
         auto place = [&](HWND b, int w) {
-            if (bx + w > pr) { bx = px; y += bH + res.S(10); }
-            if (b) VirtualListView::SetChildRect(b, bx, y, w, bH);
+            if (bx > px && bx + w > pr) { bx = px; y += bH + res.S(10); }
+            UpdateScrollChildVisibility(b, bx, y, w, bH, cat2Vis);
             bx += w + res.S(10);
         };
         place(btnBackupDb_, res.S(136));
@@ -571,7 +679,7 @@ void SettingsView::Layout(const RECT& rc) {
     // ===== Cat 3: Diagnostics & Logs =====
     {
         int y = rcPanel_.top + res.S(54);
-        rcDiagSummaryBox_ = { px, y, pr, y + res.S(136) };
+        rcDiagSummaryBox_ = { px, y, rcPanel_.right - pad, y + res.S(136) };
         int btnY = rcDiagSummaryBox_.bottom + res.S(12);
         if (btnDiagReconnect_) VirtualListView::SetChildRect(btnDiagReconnect_, px, btnY, res.S(150), res.S(36));
         if (btnExportDiag_) VirtualListView::SetChildRect(btnExportDiag_, px + res.S(160), btnY, res.S(158), res.S(36));
@@ -585,9 +693,9 @@ void SettingsView::Layout(const RECT& rc) {
                 lvW,
                 std::max<int>(10, static_cast<int>(rcPanel_.bottom - lvTop - res.S(2))));
             VirtualListView::FitColumnsToWidth(lvLogs_, {
-                { 0.00, res.S(148), res.S(156) },
-                { 0.00, res.S(66),  res.S(72) },
-                { 0.00, res.S(112), res.S(124) },
+                { 0.00, res.S(152), res.S(152) },
+                { 0.00, res.S(70),  res.S(70) },
+                { 0.00, res.S(116), res.S(116) },
                 { 1.00, res.S(320), 0 }
             }, lvW, res.dpi);
         }
@@ -595,27 +703,68 @@ void SettingsView::Layout(const RECT& rc) {
     SyncTooltips();
 }
 
-void SettingsView::SaveGeneralInstant(bool langChanged, bool themeChanged) {
+void SettingsView::SaveGeneralInstant(bool langChanged, bool themeChanged, bool autostartChanged) {
     AppConfig cur = host_.coordinator->GetConfig();
+    bool prevAuto = cur.autostartEnabled;
+    bool prevElev = cur.elevatedAutostart;
+
     cur.language = draft_.language;
     cur.themeMode = draft_.themeMode;
     cur.minimizeToTrayOnClose = draft_.minimizeToTrayOnClose;
     cur.rememberWindowPlacement = draft_.rememberWindowPlacement;
-    cur.autostartEnabled = draft_.autostartEnabled;
-    cur.elevatedAutostart = draft_.elevatedAutostart;
-
-    bool autoOk = AutostartService::SetEnabled(cur.autostartEnabled, cur.elevatedAutostart);
-    if (!autoOk && cur.autostartEnabled && cur.elevatedAutostart && !host_.isAdmin) {
-        cur.elevatedAutostart = false;
-        draft_.elevatedAutostart = false;
-        AutostartService::SetEnabled(true, false);
-        host_.onShowToast(Localization::TW("Probe.Etw.NeedAdmin"), true);
-    }
 
     host_.coordinator->UpdateConfig(cur);
     if (langChanged || themeChanged) host_.onAppearanceChanged(langChanged, themeChanged);
     host_.onConfigUpdated();
     if (visible_) InvalidateRect(host_.hwnd, &bounds_, FALSE);
+
+    if (autostartChanged) {
+        uint64_t reqGen = ++autostartGen_;
+        bool wantAuto = draft_.autostartEnabled;
+        bool wantElev = draft_.elevatedAutostart;
+        bool isAdmin = host_.isAdmin;
+        struct AutostartApplyOut {
+            bool ok = false;
+            bool finalAuto = false;
+            bool finalElev = false;
+            bool needAdminToast = false;
+        };
+        host_.RunGuarded(
+            TaskLane::Maintenance,
+            false,
+            [wantAuto, wantElev, prevAuto, prevElev, isAdmin](TelemetryCoordinator&) -> AutostartApplyOut {
+                bool ok = AutostartService::SetEnabled(wantAuto, wantElev);
+                if (ok) {
+                    return { true, wantAuto, wantElev, false };
+                }
+                if (wantAuto && wantElev && !isAdmin) {
+                    if (AutostartService::SetEnabled(true, false)) {
+                        return { true, true, false, true };
+                    }
+                    return { false, prevAuto, prevElev, true };
+                }
+                return { false, prevAuto, prevElev, wantElev && !isAdmin };
+            },
+            [this, reqGen](AutostartApplyOut out) {
+                if (reqGen != autostartGen_) return;
+                draft_.autostartEnabled = out.finalAuto;
+                draft_.elevatedAutostart = out.finalElev;
+                if (out.ok) {
+                    AppConfig cur2 = host_.coordinator->GetConfig();
+                    cur2.autostartEnabled = out.finalAuto;
+                    cur2.elevatedAutostart = out.finalElev;
+                    host_.coordinator->UpdateConfig(cur2);
+                    if (out.needAdminToast && host_.onShowToast) {
+                        host_.onShowToast(Localization::TW("Probe.Etw.NeedAdmin"), true);
+                    }
+                } else if (host_.onShowToast) {
+                    host_.onShowToast(Localization::TW(out.needAdminToast ? "Probe.Etw.NeedAdmin" : "Export.Failed"), true);
+                }
+                if (visible_ && host_.hwnd && IsWindow(host_.hwnd)) {
+                    InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+                }
+            });
+    }
 }
 
 void SettingsView::SaveProbeSettings() {
@@ -624,9 +773,21 @@ void SettingsView::SaveProbeSettings() {
     if (editPort_) GetWindowTextW(editPort_, pBuf, 64);
     if (editSecret_) GetWindowTextW(editSecret_, sBuf, 256);
 
-    int port = 9097;
-    try { port = std::stoi(WideToUtf8(pBuf)); } catch (...) { port = 0; }
-    if (draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp && (port < 1 || port > 65535)) {
+    int port = 0;
+    bool portValid = false;
+    try {
+        std::string ps = TrimAscii(WideToUtf8(pBuf));
+        if (!ps.empty()) {
+            size_t pos = 0;
+            int parsed = std::stoi(ps, &pos);
+            if (pos == ps.size() && parsed >= 1 && parsed <= 65535) {
+                port = parsed;
+                portValid = true;
+            }
+        }
+    } catch (...) {}
+
+    if (draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp && !portValid) {
         host_.onShowToast(Localization::TW("Settings.InvalidPort"), true);
         return;
     }
@@ -634,11 +795,22 @@ void SettingsView::SaveProbeSettings() {
     AppConfig cur = host_.coordinator->GetConfig();
     cur.probeMode = draft_.probeMode;
     cur.proxyEndpointMode = draft_.proxyEndpointMode;
-    cur.manualHost = TrimAscii(WideToUtf8(hBuf));
-    if (cur.manualHost.empty()) cur.manualHost = "127.0.0.1";
-    cur.manualPort = std::clamp(port, 1, 65535);
-    cur.manualSecret = WideToUtf8(sBuf);
-    cur.manualSecretEncPreserved.clear();
+    if (draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp) {
+        cur.manualHost = TrimAscii(WideToUtf8(hBuf));
+        if (cur.manualHost.empty()) cur.manualHost = "127.0.0.1";
+        cur.manualPort = port;
+        cur.manualSecret = WideToUtf8(sBuf);
+        cur.manualSecretEncPreserved.clear();
+    } else {
+        std::string hStr = TrimAscii(WideToUtf8(hBuf));
+        if (!hStr.empty()) cur.manualHost = hStr;
+        if (portValid) cur.manualPort = port;
+        std::string sStr = WideToUtf8(sBuf);
+        if (sStr != cur.manualSecret) {
+            cur.manualSecret = std::move(sStr);
+            cur.manualSecretEncPreserved.clear();
+        }
+    }
     cur.useWebSocketProxy = draft_.useWebSocketProxy;
     cur.dualDeduplicate = draft_.dualDeduplicate;
     cur.ignoreLanTrafficInEtw = draft_.ignoreLanTrafficInEtw;
@@ -662,7 +834,9 @@ void SettingsView::RunTestConnectionAsync() {
 
     AppConfig testCfg = draft_;
     testCfg.manualHost = TrimAscii(WideToUtf8(hBuf));
-    try { testCfg.manualPort = std::stoi(WideToUtf8(pBuf)); } catch (...) { testCfg.manualPort = 9097; }
+    int testPort = 9097;
+    try { testPort = std::stoi(TrimAscii(WideToUtf8(pBuf))); } catch (...) { testPort = 9097; }
+    testCfg.manualPort = std::clamp(testPort, 1, 65535);
     testCfg.manualSecret = WideToUtf8(sBuf);
 
     testingConn_ = true;
@@ -724,7 +898,7 @@ void SettingsView::RunBackupDbAsync() {
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"db";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return;
 
     std::wstring dest = fileBuf;
@@ -749,7 +923,7 @@ void SettingsView::RunRestoreDbAsync() {
     ofn.lpstrFilter = L"SQLite Database (*.db)\0*.db\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return;
 
     if (MessageBoxW(host_.hwnd, Localization::TW("Settings.RestoreConfirm").c_str(),
@@ -782,7 +956,7 @@ void SettingsView::RunExportConfig() {
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"json";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return;
 
     bool ok = host_.coordinator->Store().ExportConfigToFile(host_.coordinator->GetConfig(), fileBuf, false);
@@ -798,7 +972,7 @@ void SettingsView::RunImportConfig() {
     ofn.lpstrFilter = L"JSON Config (*.json)\0*.json\0All Files (*.*)\0*.*\0";
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return;
 
     AppConfig imported;
@@ -847,7 +1021,7 @@ void SettingsView::RunExportDiagnostics() {
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"txt";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return;
 
     std::string summary = host_.coordinator->BuildDiagnosticsSummary();
@@ -864,12 +1038,32 @@ void SettingsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
 
     int cat = std::clamp(host_.state->settingsCategory, 0, 3);
     if (cat == 0) {
+        int savedDc = SaveDC(hdc);
+        IntersectClipRect(hdc, rcPanel_.left, rcPanel_.top, rcPanel_.right, rcPanel_.bottom);
+        Gdiplus::GraphicsState gState = g.Save();
+        g.SetClip(Gdiplus::Rect(rcPanel_.left, rcPanel_.top,
+            std::max(0, static_cast<int>(rcPanel_.right - rcPanel_.left)),
+            std::max(0, static_cast<int>(rcPanel_.bottom - rcPanel_.top))));
         PaintGeneralPanel(hdc, g);
+        g.Restore(gState);
+        RestoreDC(hdc, savedDc);
+        PaintScrollbar(g);
+    } else if (cat == 1 || cat == 2) {
+        DrawElevatedCard(g, rcPanel_, host_.res->Sf(6.0f));
+        int savedDc = SaveDC(hdc);
+        IntersectClipRect(hdc, rcPanel_.left + 1, rcPanel_.top + 1, rcPanel_.right - 1, rcPanel_.bottom - 1);
+        Gdiplus::GraphicsState gState = g.Save();
+        g.SetClip(Gdiplus::Rect(rcPanel_.left + 1, rcPanel_.top + 1,
+            std::max(0, static_cast<int>(rcPanel_.right - rcPanel_.left - 2)),
+            std::max(0, static_cast<int>(rcPanel_.bottom - rcPanel_.top - 2))));
+        if (cat == 1) PaintProbesPanel(hdc, g);
+        else PaintStoragePanel(hdc, g);
+        g.Restore(gState);
+        RestoreDC(hdc, savedDc);
+        PaintScrollbar(g);
     } else {
         DrawElevatedCard(g, rcPanel_, host_.res->Sf(6.0f));
-        if (cat == 1) PaintProbesPanel(hdc, g);
-        else if (cat == 2) PaintStoragePanel(hdc, g);
-        else PaintDiagnosticsPanel(hdc, g);
+        PaintDiagnosticsPanel(hdc, g);
     }
 }
 
@@ -1005,7 +1199,7 @@ void SettingsView::PaintProbesPanel(HDC hdc, Gdiplus::Graphics& g) {
 
     HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
     SetTextColor(hdc, pal.textPrimary);
-    RECT hdr = { px, rcPanel_.top + res.S(14), rcPanel_.right - pad, rcPanel_.top + res.S(42) };
+    RECT hdr = { px, rcProbeBtns_[0].top - res.S(40), rcPanel_.right - pad, rcProbeBtns_[0].top - res.S(12) };
     DrawTextW(hdc, Localization::TW("Settings.ProbeSection").c_str(), -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     auto drawLabel = [&](int y, const char* key) {
@@ -1107,7 +1301,7 @@ void SettingsView::PaintStoragePanel(HDC hdc, Gdiplus::Graphics& g) {
 
     HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
     SetTextColor(hdc, pal.textPrimary);
-    RECT hdr = { px, rcPanel_.top + res.S(14), rcPanel_.right - pad, rcPanel_.top + res.S(42) };
+    RECT hdr = { px, rcDbStatsBox_.top - res.S(40), rcPanel_.right - pad, rcDbStatsBox_.top - res.S(12) };
     DrawTextW(hdc, Localization::TW("Settings.DataSection").c_str(), -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     DrawRoundRectAA(g, rcDbStatsBox_, res.Sf(4.0f), ToGpColor(pal.bgSurfaceAlt), ToGpColor(pal.borderSubtle), 1.0f);
@@ -1355,34 +1549,63 @@ LRESULT SettingsView::OnLogsCustomDraw(NMLVCUSTOMDRAW* cd) {
 
 bool SettingsView::HandleMouseMove(POINT pt) {
     if (!visible_) return false;
+    int cat = std::clamp(host_.state->settingsCategory, 0, 3);
+
+    if (draggingThumb_) {
+        if (cat == 3 || rcScrollTrack_.bottom <= rcScrollTrack_.top) {
+            draggingThumb_ = false;
+            hoveredScroll_ = false;
+            if (GetCapture() == host_.hwnd) ReleaseCapture();
+        } else {
+            int panelH = std::max(1, static_cast<int>(rcPanel_.bottom - rcPanel_.top));
+            int trackTop = rcScrollTrack_.top;
+            int trackH = std::max(1, static_cast<int>(rcScrollTrack_.bottom - rcScrollTrack_.top));
+            int thumbH = std::max(1, static_cast<int>(rcScrollThumb_.bottom - rcScrollThumb_.top));
+            int avail = std::max(1, trackH - thumbH);
+            int relY = std::clamp<int>(static_cast<int>(pt.y) - dragThumbOffsetY_ - trackTop, 0, avail);
+            int maxScroll = std::max(0, contentH_ - panelH);
+            int nextY = static_cast<int>(std::round(static_cast<double>(relY) * maxScroll / static_cast<double>(avail)));
+            if (nextY != scrollY_) {
+                scrollY_ = nextY;
+                Layout(bounds_);
+                InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+            }
+            return true;
+        }
+    }
+
     bool changed = false;
 
     int nc = -1;
     for (int i = 0; i < 4; ++i) if (PtIn(rcCatBtns_[i], pt)) { nc = i; break; }
     if (nc != hoveredCat_) { hoveredCat_ = nc; changed = true; }
 
+    bool nScr = (cat != 3 && rcScrollTrack_.right > rcScrollTrack_.left && PtIn(rcScrollTrack_, pt));
+    if (nScr != hoveredScroll_) { hoveredScroll_ = nScr; changed = true; }
+
     int nt = -1, np = -1;
     bool ne = false, nd = false;
-    int cat = std::clamp(host_.state->settingsCategory, 0, 3);
-    if (cat == 0) {
-        if (PtIn(rcLangBtns_[0], pt)) np = 0;
-        else if (PtIn(rcLangBtns_[1], pt)) np = 1;
-        for (int i = 0; i < 3; ++i) if (PtIn(rcThemeBtns_[i], pt)) np = 2 + i;
-        if (PtIn(rcTglMinTray_, pt)) nt = 0;
-        else if (PtIn(rcTglRemWin_, pt)) nt = 1;
-        else if (PtIn(rcTglAuto_, pt)) nt = 2;
-        else if (PtIn(rcTglElevAuto_, pt)) nt = 3;
-    } else if (cat == 1) {
-        for (int i = 0; i < 3; ++i) if (PtIn(rcProbeBtns_[i], pt)) np = 10 + i;
-        for (int i = 0; i < 2; ++i) if (PtIn(rcEndpointBtns_[i], pt)) np = 13 + i;
-        for (int i = 0; i < 3; ++i) if (PtIn(rcPollBtns_[i], pt)) np = 20 + i;
-        if (PtIn(rcTglWs_, pt)) nt = 10;
-        else if (PtIn(rcTglDedup_, pt)) nt = 11;
-        else if (PtIn(rcTglIgnoreLan_, pt)) nt = 12;
-        ne = (draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp) && PtIn(rcSecretEye_, pt);
-    } else if (cat == 2) {
-        for (int i = 0; i < 6; ++i) if (PtIn(rcPrunePills_[i], pt)) np = 30 + i;
-        nd = PtIn(rcPruneDateBox_, pt);
+    if (PtIn(rcPanel_, pt)) {
+        if (cat == 0) {
+            if (PtIn(rcLangBtns_[0], pt)) np = 0;
+            else if (PtIn(rcLangBtns_[1], pt)) np = 1;
+            for (int i = 0; i < 3; ++i) if (PtIn(rcThemeBtns_[i], pt)) np = 2 + i;
+            if (PtIn(rcTglMinTray_, pt)) nt = 0;
+            else if (PtIn(rcTglRemWin_, pt)) nt = 1;
+            else if (PtIn(rcTglAuto_, pt)) nt = 2;
+            else if (PtIn(rcTglElevAuto_, pt)) nt = 3;
+        } else if (cat == 1) {
+            for (int i = 0; i < 3; ++i) if (PtIn(rcProbeBtns_[i], pt)) np = 10 + i;
+            for (int i = 0; i < 2; ++i) if (PtIn(rcEndpointBtns_[i], pt)) np = 13 + i;
+            for (int i = 0; i < 3; ++i) if (PtIn(rcPollBtns_[i], pt)) np = 20 + i;
+            if (PtIn(rcTglWs_, pt)) nt = 10;
+            else if (PtIn(rcTglDedup_, pt)) nt = 11;
+            else if (PtIn(rcTglIgnoreLan_, pt)) nt = 12;
+            ne = (draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp) && PtIn(rcSecretEye_, pt);
+        } else if (cat == 2) {
+            for (int i = 0; i < 6; ++i) if (PtIn(rcPrunePills_[i], pt)) np = 30 + i;
+            nd = PtIn(rcPruneDateBox_, pt);
+        }
     }
 
     if (nt != hoveredToggle_ || np != hoveredPill_ || ne != hoveredSecretEye_ || nd != hoveredPruneDate_) {
@@ -1397,13 +1620,58 @@ bool SettingsView::HandleMouseMove(POINT pt) {
 }
 
 void SettingsView::HandleMouseLeave() {
-    bool dirty = (hoveredCat_ != -1 || hoveredToggle_ != -1 || hoveredPill_ != -1 || hoveredSecretEye_ || hoveredPruneDate_);
+    bool scrDirty = (!draggingThumb_ && hoveredScroll_);
+    if (!draggingThumb_) hoveredScroll_ = false;
+    bool dirty = scrDirty || (hoveredCat_ != -1 || hoveredToggle_ != -1 || hoveredPill_ != -1 || hoveredSecretEye_ || hoveredPruneDate_);
     hoveredCat_ = -1;
     hoveredToggle_ = -1;
     hoveredPill_ = -1;
     hoveredSecretEye_ = false;
     hoveredPruneDate_ = false;
     if (dirty && visible_) InvalidateRect(host_.hwnd, &bounds_, FALSE);
+}
+
+bool SettingsView::HandleMouseWheel(POINT clientPt, int wheelDelta) {
+    if (!visible_) return false;
+    int cat = std::clamp(host_.state->settingsCategory, 0, 3);
+    if (cat == 3 || !PtIn(rcPanel_, clientPt)) return false;
+    int panelH = std::max(0, static_cast<int>(rcPanel_.bottom - rcPanel_.top));
+    int maxScroll = std::max(0, contentH_ - panelH);
+    if (maxScroll <= 0) return true;
+    int step = host_.res->S(48);
+    int lines = -wheelDelta / WHEEL_DELTA;
+    if (lines == 0) lines = (wheelDelta > 0) ? -1 : 1;
+    int nextY = std::clamp(scrollY_ + lines * step, 0, maxScroll);
+    if (nextY != scrollY_) {
+        scrollY_ = nextY;
+        Layout(bounds_);
+        InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+    }
+    return true;
+}
+
+bool SettingsView::HandleLButtonUp() {
+    if (draggingThumb_) {
+        draggingThumb_ = false;
+        if (GetCapture() == host_.hwnd) ReleaseCapture();
+        POINT curPt{};
+        if (GetCursorPos(&curPt) && ScreenToClient(host_.hwnd, &curPt)) {
+            hoveredScroll_ = (rcScrollTrack_.right > rcScrollTrack_.left && PtIn(rcScrollTrack_, curPt));
+        } else {
+            hoveredScroll_ = false;
+        }
+        if (visible_) InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+        return true;
+    }
+    return false;
+}
+
+void SettingsView::HandleCaptureLost() {
+    if (draggingThumb_) {
+        draggingThumb_ = false;
+        hoveredScroll_ = false;
+        if (visible_) InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+    }
 }
 
 bool SettingsView::HandleLButtonDown(POINT pt) {
@@ -1414,18 +1682,55 @@ bool SettingsView::HandleLButtonDown(POINT pt) {
     }
 
     int cat = std::clamp(host_.state->settingsCategory, 0, 3);
+    if (cat != 3 && rcScrollTrack_.right > rcScrollTrack_.left) {
+        if (rcScrollThumb_.right > rcScrollThumb_.left && PtIn(rcScrollThumb_, pt)) {
+            draggingThumb_ = true;
+            hoveredScroll_ = true;
+            dragThumbOffsetY_ = pt.y - rcScrollThumb_.top;
+            SetCapture(host_.hwnd);
+            InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+            return true;
+        }
+        if (PtIn(rcScrollTrack_, pt)) {
+            int panelH = std::max(1, static_cast<int>(rcPanel_.bottom - rcPanel_.top));
+            int trackTop = rcScrollTrack_.top;
+            int trackH = std::max(1, static_cast<int>(rcScrollTrack_.bottom - rcScrollTrack_.top));
+            int thumbH = std::max(1, static_cast<int>(rcScrollThumb_.bottom - rcScrollThumb_.top));
+            int avail = std::max(1, trackH - thumbH);
+            int targetTop = std::clamp<int>(static_cast<int>(pt.y) - thumbH / 2, trackTop, trackTop + avail);
+            int maxScroll = std::max(0, contentH_ - panelH);
+            scrollY_ = static_cast<int>(std::round(static_cast<double>(targetTop - trackTop) * maxScroll / static_cast<double>(avail)));
+            Layout(bounds_);
+            if (contentH_ > panelH && rcScrollTrack_.right > rcScrollTrack_.left) {
+                int nextThumbY = trackTop + (maxScroll > 0
+                    ? static_cast<int>(std::round(static_cast<double>(avail) * scrollY_ / static_cast<double>(maxScroll)))
+                    : 0);
+                rcScrollThumb_.top = nextThumbY;
+                rcScrollThumb_.bottom = nextThumbY + thumbH;
+                draggingThumb_ = true;
+                hoveredScroll_ = true;
+                dragThumbOffsetY_ = std::clamp<int>(static_cast<int>(pt.y) - rcScrollThumb_.top, 0, thumbH);
+                SetCapture(host_.hwnd);
+            }
+            InvalidateRect(host_.hwnd, &rcPanel_, FALSE);
+            return true;
+        }
+    }
+
+    if (!PtIn(rcPanel_, pt)) return false;
+
     if (cat == 0) {
-        if (PtIn(rcLangBtns_[0], pt) && draft_.language != "zh-CN") { draft_.language = "zh-CN"; SaveGeneralInstant(true, false); return true; }
-        if (PtIn(rcLangBtns_[1], pt) && draft_.language != "en-US") { draft_.language = "en-US"; SaveGeneralInstant(true, false); return true; }
+        if (PtIn(rcLangBtns_[0], pt) && draft_.language != "zh-CN") { draft_.language = "zh-CN"; SaveGeneralInstant(true, false, false); return true; }
+        if (PtIn(rcLangBtns_[1], pt) && draft_.language != "en-US") { draft_.language = "en-US"; SaveGeneralInstant(true, false, false); return true; }
         for (int i = 0; i < 3; ++i) {
             if (PtIn(rcThemeBtns_[i], pt)) {
                 ThemeMode next = static_cast<ThemeMode>(i);
-                if (draft_.themeMode != next) { draft_.themeMode = next; SaveGeneralInstant(false, true); }
+                if (draft_.themeMode != next) { draft_.themeMode = next; SaveGeneralInstant(false, true, false); }
                 return true;
             }
         }
-        if (PtIn(rcTglMinTray_, pt)) { draft_.minimizeToTrayOnClose = !draft_.minimizeToTrayOnClose; SaveGeneralInstant(false, false); return true; }
-        if (PtIn(rcTglRemWin_, pt))  { draft_.rememberWindowPlacement = !draft_.rememberWindowPlacement; SaveGeneralInstant(false, false); return true; }
+        if (PtIn(rcTglMinTray_, pt)) { draft_.minimizeToTrayOnClose = !draft_.minimizeToTrayOnClose; SaveGeneralInstant(false, false, false); return true; }
+        if (PtIn(rcTglRemWin_, pt))  { draft_.rememberWindowPlacement = !draft_.rememberWindowPlacement; SaveGeneralInstant(false, false, false); return true; }
         if (PtIn(rcTglAuto_, pt))    {
             draft_.autostartEnabled = !draft_.autostartEnabled;
             if (!draft_.autostartEnabled) {
@@ -1434,13 +1739,13 @@ bool SettingsView::HandleLButtonDown(POINT pt) {
                 // 当前为管理员权限时，开启自启默认绑定最高权限任务计划（登录静默提权，免每次 UAC 弹窗）
                 draft_.elevatedAutostart = true;
             }
-            SaveGeneralInstant(false, false);
+            SaveGeneralInstant(false, false, true);
             return true;
         }
         if (PtIn(rcTglElevAuto_, pt)) {
             draft_.elevatedAutostart = !draft_.elevatedAutostart;
             if (draft_.elevatedAutostart) draft_.autostartEnabled = true;
-            SaveGeneralInstant(false, false);
+            SaveGeneralInstant(false, false, true);
             return true;
         }
     } else if (cat == 1) {
@@ -1473,9 +1778,9 @@ bool SettingsView::HandleLButtonDown(POINT pt) {
             return true;
         }
         if (draft_.proxyEndpointMode == ProxyEndpointMode::ManualTcp) {
-            if (editHost_ && PtIn(rcHostBox_, pt)) { SetFocus(editHost_); return true; }
-            if (editPort_ && PtIn(rcPortBox_, pt)) { SetFocus(editPort_); return true; }
-            if (editSecret_ && PtIn(rcSecretBox_, pt)) { SetFocus(editSecret_); return true; }
+            if (editHost_ && IsWindowVisible(editHost_) && PtIn(rcHostBox_, pt)) { SetFocus(editHost_); return true; }
+            if (editPort_ && IsWindowVisible(editPort_) && PtIn(rcPortBox_, pt)) { SetFocus(editPort_); return true; }
+            if (editSecret_ && IsWindowVisible(editSecret_) && PtIn(rcSecretBox_, pt)) { SetFocus(editSecret_); return true; }
         }
         if (PtIn(rcTglWs_, pt))        { draft_.useWebSocketProxy = !draft_.useWebSocketProxy; probeDirty_ = true; InvalidateRect(host_.hwnd, &rcPanel_, FALSE); return true; }
         if (PtIn(rcTglDedup_, pt))     { draft_.dualDeduplicate = !draft_.dualDeduplicate; probeDirty_ = true; InvalidateRect(host_.hwnd, &rcPanel_, FALSE); return true; }
@@ -1517,8 +1822,14 @@ bool SettingsView::HandleLButtonDown(POINT pt) {
 
 bool SettingsView::HandleSetCursor(POINT clientPt) {
     if (!visible_) return false;
+    if (draggingThumb_) { SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return true; }
     for (int i = 0; i < 4; ++i) if (PtIn(rcCatBtns_[i], clientPt)) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return true; }
     int cat = std::clamp(host_.state->settingsCategory, 0, 3);
+    if (cat != 3 && rcScrollTrack_.right > rcScrollTrack_.left && PtIn(rcScrollTrack_, clientPt)) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return true;
+    }
+    if (!PtIn(rcPanel_, clientPt)) return false;
     if (cat == 0) {
         if (PtIn(rcLangBtns_[0], clientPt) || PtIn(rcLangBtns_[1], clientPt)
             || PtIn(rcThemeBtns_[0], clientPt) || PtIn(rcThemeBtns_[1], clientPt) || PtIn(rcThemeBtns_[2], clientPt)

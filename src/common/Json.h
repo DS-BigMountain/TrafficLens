@@ -1,11 +1,14 @@
 #pragma once
 
 #include "Types.h"
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -47,11 +50,16 @@ public:
     bool AsBool(bool def = false) const { return kind_ == Kind::Bool ? boolVal_ : def; }
     int64_t AsInt64(int64_t def = 0) const {
         if (kind_ == Kind::Int) return intVal_;
-        if (kind_ == Kind::Double) return static_cast<int64_t>(doubleVal_);
+        if (kind_ == Kind::Double) {
+            if (!std::isfinite(doubleVal_)) return def;
+            if (doubleVal_ < -9223372036854775808.0 || doubleVal_ >= 9223372036854775808.0) return def;
+            return static_cast<int64_t>(doubleVal_);
+        }
         if (kind_ == Kind::String && !strVal_.empty()) {
+            errno = 0;
             char* end = nullptr;
             long long v = std::strtoll(strVal_.c_str(), &end, 10);
-            if (end && *end == '\0') return v;
+            if (errno == 0 && end && *end == '\0') return v;
         }
         return def;
     }
@@ -98,9 +106,15 @@ public:
         return nullptr;
     }
 
+    static void AppendEscapedString(std::string& out, std::string_view s) {
+        EscapeString(out, s);
+    }
+
     std::string Dump(int indent = 2) const {
         std::string out;
-        out.reserve(512);
+        if (kind_ == Kind::String) out.reserve(strVal_.size() + 4);
+        else if (kind_ == Kind::Array || kind_ == Kind::Object) out.reserve(512);
+        else out.reserve(32);
         DumpImpl(out, indent, 0);
         return out;
     }
@@ -319,20 +333,30 @@ private:
                             uint32_t cp = 0;
                             if (!ParseHex4(cp)) return false;
                             if (cp >= 0xD800 && cp <= 0xDBFF) {
+                                size_t savedPos = pos_;
+                                bool paired = false;
                                 if (pos_ + 6 <= src_.size() && src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
                                     pos_ += 2;
                                     uint32_t lo = 0;
-                                    if (!ParseHex4(lo)) return false;
-                                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                    if (ParseHex4(lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
                                         cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                                        paired = true;
                                     }
                                 }
+                                if (!paired) {
+                                    pos_ = savedPos;
+                                    cp = 0xFFFD;
+                                }
+                            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                                cp = 0xFFFD;
                             }
                             AppendUtf8CodePoint(out, cp);
                             break;
                         }
                         default: return false;
                     }
+                } else if (static_cast<unsigned char>(c) < 0x20) {
+                    return false;
                 } else {
                     out.push_back(c);
                 }
@@ -367,16 +391,18 @@ private:
             }
             std::string numStr(src_.substr(start, pos_ - start));
             if (!isFloat) {
+                errno = 0;
                 char* end = nullptr;
                 long long v = std::strtoll(numStr.c_str(), &end, 10);
-                if (end && *end == '\0') {
+                if (errno == 0 && end && *end == '\0') {
                     out = JsonValue(static_cast<int64_t>(v));
                     return true;
                 }
             }
+            errno = 0;
             char* end = nullptr;
             double d = std::strtod(numStr.c_str(), &end);
-            if (!end || *end != '\0') return false;
+            if (errno == ERANGE || !end || *end != '\0' || !std::isfinite(d)) return false;
             out = JsonValue(d);
             return true;
         }
@@ -416,6 +442,7 @@ private:
                 ++pos_;
                 return true;
             }
+            std::unordered_map<std::string, size_t> keyIndex;
             while (pos_ < src_.size()) {
                 SkipWs();
                 std::string key;
@@ -425,7 +452,14 @@ private:
                 ++pos_;
                 JsonValue val;
                 if (!ParseValue(val, depth)) return false;
-                out.Set(std::move(key), std::move(val));
+                auto it = keyIndex.find(key);
+                if (it != keyIndex.end()) {
+                    out.objVal_[it->second].second = std::move(val);
+                } else {
+                    size_t idx = out.objVal_.size();
+                    keyIndex.emplace(key, idx);
+                    out.objVal_.emplace_back(std::move(key), std::move(val));
+                }
                 SkipWs();
                 if (pos_ >= src_.size()) return false;
                 if (src_[pos_] == ',') {

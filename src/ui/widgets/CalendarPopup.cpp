@@ -221,7 +221,7 @@ struct UnifiedCalState {
                 "Calendar.DaysAgo7", "Calendar.DaysAgo30", "Calendar.Today"
             };
 
-            COLORREF accentFg = th.isDark ? RGB(18, 18, 18) : RGB(255, 255, 255);
+            COLORREF accentFg = RGB(255, 255, 255);
             for (size_t i = 0; i < hits.size(); ++i) {
                 const auto& h = hits[i];
                 bool hover = (static_cast<int>(i) == hoveredIdx);
@@ -438,6 +438,13 @@ LRESULT CALLBACK UnifiedCalProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_CLOSE:
             st->done = true;
             return 0;
+        case WM_DESTROY:
+            st->done = true;
+            return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            st->hwnd = nullptr;
+            break;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }

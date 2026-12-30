@@ -36,6 +36,7 @@ public:
     void Layout(const RECT& rc);
     void ApplyThemeAndLanguage();
     void LoadFromConfig();
+    void RefreshLive();
     void RefreshStatsAndLogs();
     void SelectCategory(int category);
 
@@ -47,6 +48,9 @@ public:
     bool HandleMouseMove(POINT pt);
     void HandleMouseLeave();
     bool HandleLButtonDown(POINT pt);
+    bool HandleLButtonUp();
+    void HandleCaptureLost();
+    bool HandleMouseWheel(POINT clientPt, int wheelDelta);
     bool HandleSetCursor(POINT clientPt);
 
 private:
@@ -118,6 +122,7 @@ private:
 
     // 草稿与运行状态
     AppConfig draft_{};
+    uint64_t autostartGen_ = 0;
     bool probeDirty_ = false;
     bool secretVisible_ = false;
     bool suppressEditChange_ = false;
@@ -125,6 +130,15 @@ private:
     std::wstring testResultText_;
     bool testResultOk_ = false;
     std::string discoveredPipe_;
+
+    // 垂直滚动状态（小窗口 980x640 / 高 DPI 下保护 Cat 0/1/2 不裁切）
+    int scrollY_ = 0;
+    int contentH_ = 0;
+    RECT rcScrollTrack_{};
+    RECT rcScrollThumb_{};
+    bool hoveredScroll_ = false;
+    bool draggingThumb_ = false;
+    int dragThumbOffsetY_ = 0;
 
     SYSTEMTIME pruneDate_{};
     DbStats dbStats_{};
@@ -139,11 +153,14 @@ private:
     bool hoveredSecretEye_ = false;
     bool hoveredPruneDate_ = false;
 
+    void ClampScroll();
+    void UpdateScrollChildVisibility(HWND ctl, int x, int y, int w, int h, bool catVisible);
+    void PaintScrollbar(Gdiplus::Graphics& g);
     void UpdateCategoryControlVisibility();
     void InitTooltip();
     void SyncTooltips();
     void UpdateManualEditEnableState();
-    void SaveGeneralInstant(bool langChanged, bool themeChanged);
+    void SaveGeneralInstant(bool langChanged, bool themeChanged, bool autostartChanged = false);
     void SaveProbeSettings();
     void RunTestConnectionAsync();
     void RunManualPruneAsync();

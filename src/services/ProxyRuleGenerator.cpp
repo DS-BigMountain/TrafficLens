@@ -46,6 +46,61 @@ bool IsCommonSecondLevelTld(const std::string& tail2) {
     return kMultiTlds.count(tail2) > 0;
 }
 
+std::string StripIpBracketsAndZone(std::string_view raw) {
+    std::string s = TrimAscii(raw);
+    if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
+        s = TrimAscii(std::string_view(s).substr(1, s.size() - 2));
+    }
+    size_t pct = s.find('%');
+    if (pct != std::string::npos) {
+        s.resize(pct);
+        s = TrimAscii(s);
+    }
+    if (s.size() > 7 && EqualsIgnoreCase(std::string_view(s).substr(0, 7), "::ffff:")) {
+        std::string mapped = s.substr(7);
+        bool mappedV6 = false;
+        if (CompiledWatchRule::IsValidIpAddress(mapped, &mappedV6) && !mappedV6) {
+            return mapped;
+        }
+    }
+    return s;
+}
+
+bool IsUsableSourceIp(const std::string& rawIp) {
+    if (!ProxyRuleGenerator::IsUsableValue(rawIp)) return false;
+    std::string ip = StripIpBracketsAndZone(rawIp);
+    ParsedIp parsed = ParsedIp::Parse(ip);
+    if (!parsed.valid) return false;
+    if (!parsed.isIpv6) {
+        bool allZero = (parsed.bytes[0] == 0 && parsed.bytes[1] == 0 &&
+                        parsed.bytes[2] == 0 && parsed.bytes[3] == 0);
+        if (allZero || parsed.bytes[0] == 127) return false;
+    } else {
+        bool first15Zero = true;
+        for (int i = 0; i < 15; ++i) {
+            if (parsed.bytes[i] != 0) {
+                first15Zero = false;
+                break;
+            }
+        }
+        if (first15Zero && (parsed.bytes[15] == 0 || parsed.bytes[15] == 1)) return false;
+    }
+    return CompiledWatchRule::IsValidIpAddress(ip);
+}
+
+bool TryParseSinglePort(std::string_view sv, int& outPort) {
+    std::string t = TrimAscii(sv);
+    if (t.empty()) return false;
+    for (unsigned char c : t) {
+        if (!std::isdigit(c)) return false;
+    }
+    char* ep = nullptr;
+    long p = std::strtol(t.c_str(), &ep, 10);
+    if (!ep || *ep != '\0' || p < 1 || p > 65535) return false;
+    outPort = static_cast<int>(p);
+    return true;
+}
+
 } // namespace
 
 std::vector<std::string> ProxyRuleGenerator::GetPresetTargets(ProxyKernelType kernel) {
@@ -90,7 +145,13 @@ std::string ProxyRuleGenerator::ExtractRootDomain(const std::string& host) {
 
 std::string ProxyRuleGenerator::GeneralizeIpToSubnet(const std::string& ip) {
     std::string v = TrimAscii(ip);
-    if (v.find('/') != std::string::npos) return v;
+    size_t slash = v.find('/');
+    if (slash != std::string::npos) {
+        std::string ipPart = StripIpBracketsAndZone(std::string_view(v).substr(0, slash));
+        std::string prefixPart = TrimAscii(std::string_view(v).substr(slash + 1));
+        return ipPart.empty() ? v : (ipPart + "/" + prefixPart);
+    }
+    v = StripIpBracketsAndZone(v);
     bool isV6 = false;
     if (!CompiledWatchRule::IsValidIpAddress(v, &isV6)) return v;
     if (!isV6) {
@@ -108,15 +169,22 @@ std::string ProxyRuleGenerator::NormalizeValue(RuleMatchKind kind, const std::st
     if (v.empty()) return {};
 
     if (kind == RuleMatchKind::IpCidr || kind == RuleMatchKind::SrcIpCidr) {
-        if (v.find('/') != std::string::npos) return v;
-        bool isV6 = false;
-        if (CompiledWatchRule::IsValidIpAddress(v, &isV6)) {
-            return isV6 ? (v + "/128") : (v + "/32");
+        size_t slash = v.find('/');
+        if (slash != std::string::npos) {
+            std::string ipPart = StripIpBracketsAndZone(std::string_view(v).substr(0, slash));
+            std::string prefixPart = TrimAscii(std::string_view(v).substr(slash + 1));
+            return ipPart.empty() ? v : (ipPart + "/" + prefixPart);
         }
+        std::string cleanIp = StripIpBracketsAndZone(v);
+        bool isV6 = false;
+        if (CompiledWatchRule::IsValidIpAddress(cleanIp, &isV6)) {
+            return isV6 ? (cleanIp + "/128") : (cleanIp + "/32");
+        }
+        return cleanIp;
     } else if (kind == RuleMatchKind::DestPort || kind == RuleMatchKind::InboundPort) {
         size_t slash = v.find_last_of('/');
         if (slash != std::string::npos && slash + 1 < v.size()) {
-            v = v.substr(slash + 1);
+            v = TrimAscii(std::string_view(v).substr(slash + 1));
         }
     }
     return v;
@@ -125,14 +193,12 @@ std::string ProxyRuleGenerator::NormalizeValue(RuleMatchKind kind, const std::st
 std::pair<RuleMatchKind, std::string> ProxyRuleGenerator::InferDefaultRule(
     const RuleCandidateContext& ctx,
     const std::string& preferredDimension) {
-    // 出站节点与命中规则名属于路由结果或审计标签，不作为代理分流规则的匹配条件
     if (preferredDimension == "outbound" || preferredDimension == "rule") {
         return { RuleMatchKind::DomainSuffix, {} };
     }
 
     if (preferredDimension == "client") {
-        if (IsUsableValue(ctx.sourceIp) && ctx.sourceIp != "127.0.0.1" && ctx.sourceIp != "::1" &&
-            CompiledWatchRule::IsValidIpAddress(ctx.sourceIp)) {
+        if (IsUsableSourceIp(ctx.sourceIp)) {
             return { RuleMatchKind::SrcIpCidr, NormalizeValue(RuleMatchKind::SrcIpCidr, ctx.sourceIp) };
         }
         return { RuleMatchKind::SrcIpCidr, {} };
@@ -142,7 +208,7 @@ std::pair<RuleMatchKind, std::string> ProxyRuleGenerator::InferDefaultRule(
         if (!IsUsableValue(ctx.process)) return { RuleMatchKind::ProcessName, {} };
         if (ctx.process.rfind("[Hotspot] ", 0) == 0 || ctx.process.rfind("[LAN] ", 0) == 0) {
             std::string ip = ctx.process.rfind("[Hotspot] ", 0) == 0 ? ctx.process.substr(10) : ctx.process.substr(6);
-            if (CompiledWatchRule::IsValidIpAddress(ip))
+            if (IsUsableSourceIp(ip))
                 return { RuleMatchKind::SrcIpCidr, NormalizeValue(RuleMatchKind::SrcIpCidr, ip) };
             return { RuleMatchKind::SrcIpCidr, {} };
         }
@@ -184,13 +250,13 @@ std::pair<RuleMatchKind, std::string> ProxyRuleGenerator::InferDefaultRule(
     if (IsUsableValue(ctx.destIp))
         return { RuleMatchKind::IpCidr, NormalizeValue(RuleMatchKind::IpCidr, ctx.destIp) };
 
-    if (IsUsableValue(ctx.sourceIp) && ctx.sourceIp != "127.0.0.1" && ctx.sourceIp != "::1")
+    if (IsUsableSourceIp(ctx.sourceIp))
         return { RuleMatchKind::SrcIpCidr, NormalizeValue(RuleMatchKind::SrcIpCidr, ctx.sourceIp) };
 
     if (IsUsableValue(ctx.process)) {
         if (ctx.process.rfind("[Hotspot] ", 0) == 0 || ctx.process.rfind("[LAN] ", 0) == 0) {
             std::string ip = ctx.process.rfind("[Hotspot] ", 0) == 0 ? ctx.process.substr(10) : ctx.process.substr(6);
-            if (CompiledWatchRule::IsValidIpAddress(ip))
+            if (IsUsableSourceIp(ip))
                 return { RuleMatchKind::SrcIpCidr, NormalizeValue(RuleMatchKind::SrcIpCidr, ip) };
         } else {
             return { RuleMatchKind::ProcessName, TrimAscii(ctx.process) };
@@ -212,19 +278,12 @@ bool ProxyRuleGenerator::CanBuildRule(
     return !InferDefaultRule(ctx, preferredDimension).second.empty();
 }
 
-std::string ProxyRuleGenerator::BuildProcessProxyCaveat(
-    ProxyKernelType /*kernel*/,
-    RuleMatchKind /*kind*/,
-    bool /*processProxyActive*/) {
-    return {};
-}
-
 std::string ProxyRuleGenerator::Generate(
     ProxyKernelType kernel,
     RuleMatchKind kind,
     const std::string& rawValue,
     const std::string& target,
-    bool processProxyActive) {
+    bool /*processProxyActive*/) {
     std::string value = NormalizeValue(kind, rawValue);
     if (value.empty()) return {};
 
@@ -272,15 +331,54 @@ std::string ProxyRuleGenerator::Generate(
                 case RuleMatchKind::ProcessPath: ruleBody = "{\"process_path\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}"; break;
                 case RuleMatchKind::IpCidr: ruleBody = "{\"ip_cidr\": [\"" + ev + "\"], \"outbound\": \"" + eo + "\"}"; break;
                 case RuleMatchKind::DestPort: {
-                    char* ep = nullptr;
-                    long p = std::strtol(value.c_str(), &ep, 10);
-                    if (ep && *ep == '\0' && p >= 1 && p <= 65535) {
-                        ruleBody = "{\"port\": [" + std::to_string(p) + "], \"outbound\": \"" + eo + "\"}";
-                    } else {
-                        std::string rng = value;
-                        size_t dash = rng.find('-');
-                        if (dash != std::string::npos) rng[dash] = ':';
-                        ruleBody = "{\"port_range\": [\"" + EscapeJsonStr(rng) + "\"], \"outbound\": \"" + eo + "\"}";
+                    std::vector<int> singlePorts;
+                    std::vector<std::string> portRanges;
+                    size_t pos = 0;
+                    while (pos <= value.size()) {
+                        size_t comma = value.find(',', pos);
+                        std::string tok = TrimAscii(comma == std::string::npos
+                            ? std::string_view(value).substr(pos)
+                            : std::string_view(value).substr(pos, comma - pos));
+                        if (!tok.empty()) {
+                            int single = 0;
+                            if (TryParseSinglePort(tok, single)) {
+                                singlePorts.push_back(single);
+                            } else {
+                                size_t sep = tok.find_first_of("-:");
+                                if (sep != std::string::npos) {
+                                    std::string lhs = TrimAscii(std::string_view(tok).substr(0, sep));
+                                    std::string rhs = TrimAscii(std::string_view(tok).substr(sep + 1));
+                                    portRanges.push_back(lhs + ":" + rhs);
+                                } else {
+                                    portRanges.push_back(tok);
+                                }
+                            }
+                        }
+                        if (comma == std::string::npos) break;
+                        pos = comma + 1;
+                    }
+                    if (!singlePorts.empty() || !portRanges.empty()) {
+                        ruleBody = "{";
+                        bool needComma = false;
+                        if (!singlePorts.empty()) {
+                            ruleBody += "\"port\": [";
+                            for (size_t i = 0; i < singlePorts.size(); ++i) {
+                                if (i > 0) ruleBody += ", ";
+                                ruleBody += std::to_string(singlePorts[i]);
+                            }
+                            ruleBody += "]";
+                            needComma = true;
+                        }
+                        if (!portRanges.empty()) {
+                            if (needComma) ruleBody += ", ";
+                            ruleBody += "\"port_range\": [";
+                            for (size_t i = 0; i < portRanges.size(); ++i) {
+                                if (i > 0) ruleBody += ", ";
+                                ruleBody += "\"" + EscapeJsonStr(portRanges[i]) + "\"";
+                            }
+                            ruleBody += "]";
+                        }
+                        ruleBody += ", \"outbound\": \"" + eo + "\"}";
                     }
                     break;
                 }
@@ -310,15 +408,6 @@ std::string ProxyRuleGenerator::Generate(
         }
     }
 
-    if (ruleBody.empty()) return {};
-    std::string caveat = BuildProcessProxyCaveat(kernel, kind, processProxyActive);
-    if (!caveat.empty()) {
-        if (kernel == ProxyKernelType::V2RayXray &&
-            (kind == RuleMatchKind::ProcessName || kind == RuleMatchKind::ProcessPath)) {
-            return caveat;
-        }
-        return caveat + "\n" + ruleBody;
-    }
     return ruleBody;
 }
 

@@ -1,12 +1,20 @@
 #include "MainWindow.h"
 #include "../core/Logger.h"
+#include "../core/WinPlatform.h"
 #include "../services/Localization.h"
 #include "../services/ProcessPathService.h"
 #include "../services/ProxyRuleGenerator.h"
 #include "../storage/DataExporter.h"
 #include "ThemeManager.h"
+#include "UiHelpers.h"
 #include "VectorGraphics.h"
 #include "dialogs/AppDialogs.h"
+#include "views/AnalyticsView.h"
+#include "views/LiveConnectionsView.h"
+#include "views/OverviewView.h"
+#include "views/ProcessProxyView.h"
+#include "views/SettingsView.h"
+#include "views/WatchlistView.h"
 #include "widgets/CalendarPopup.h"
 #include <commdlg.h>
 #include <shellapi.h>
@@ -36,10 +44,6 @@ UINT QueryMonitorDpi(HMONITOR hMon, UINT fallbackDpi) {
     return fallbackDpi ? fallbackDpi : 96;
 }
 
-bool PtIn(const RECT& r, POINT p) {
-    return PtInRect(&r, p) != FALSE;
-}
-
 bool RectsIntersect(const RECT& a, const RECT& b) {
     RECT dummy{};
     return IntersectRect(&dummy, &a, &b) != FALSE;
@@ -64,9 +68,9 @@ bool IsEditControlFocused() {
 
 const char* kNavKeys[6] = {
     "Nav.Overview",
+    "Nav.Live",
     "Nav.Audit",
     "Nav.Watchlist",
-    "Nav.Live",
     "Nav.ProcessProxy",
     "Nav.Settings"
 };
@@ -93,16 +97,6 @@ const char* kRangeKeys[5] = {
 };
 
 } // namespace
-
-bool MainWindow::IsProcessElevated() {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-    TOKEN_ELEVATION elev{};
-    DWORD sz = sizeof(elev);
-    bool ok = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &sz) && elev.TokenIsElevated != 0;
-    CloseHandle(token);
-    return ok;
-}
 
 MainWindow::MainWindow(
     HINSTANCE hInst,
@@ -198,7 +192,7 @@ void MainWindow::RebuildRowHeightImageList() {
     rowHeightImgList_ = ImageList_Create(1, res_.S(42), ILC_COLOR32, 1, 1);
 }
 
-bool MainWindow::CreateAndShow() {
+bool MainWindow::CreateAndShow(bool backgroundSmoke) {
     static bool registered = false;
     if (!registered) {
         WNDCLASSEXW wc{};
@@ -260,7 +254,7 @@ bool MainWindow::CreateAndShow() {
         return { rx, ry, rx + rw, ry + rh };
     };
 
-    RECT defRc = computeDefaultRect(res_.dpi);
+    RECT defRc = computeDefaultRect(res_.rawDpi);
     int x = defRc.left;
     int y = defRc.top;
     int w = defRc.right - defRc.left;
@@ -282,8 +276,8 @@ bool MainWindow::CreateAndShow() {
             hMon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTOPRIMARY);
         }
 
-        UINT targetDpi = QueryMonitorDpi(hMon, res_.dpi);
-        if (targetDpi != res_.dpi) {
+        UINT targetDpi = QueryMonitorDpi(hMon, res_.rawDpi);
+        if (targetDpi != res_.rawDpi) {
             res_.Init(targetDpi, pal.bgCanvas, pal.bgSurface, pal.bgSurfaceAlt, pal.bgMuted);
             RebuildRowHeightImageList();
             iconService_.SetIconSizePx(res_.S(16));
@@ -299,9 +293,9 @@ bool MainWindow::CreateAndShow() {
         }
         int workW = std::max<int>(1, static_cast<int>(wa.right - wa.left));
         int workH = std::max<int>(1, static_cast<int>(wa.bottom - wa.top));
-        int minW = std::min(res_.S(980), workW);
-        int minH = std::min(res_.S(640), workH);
-        int framePad = res_.S(16);
+        int minW = std::min(res_.SRaw(980), workW);
+        int minH = std::min(res_.SRaw(640), workH);
+        int framePad = res_.SRaw(16);
 
         w = (cfg.windowPlacement.width > workW + framePad) ? workW : std::max(minW, cfg.windowPlacement.width);
         h = (cfg.windowPlacement.height > workH + framePad) ? workH : std::max(minH, cfg.windowPlacement.height);
@@ -309,11 +303,11 @@ bool MainWindow::CreateAndShow() {
         if (onExistingMonitor) {
             x = cfg.windowPlacement.x;
             y = cfg.windowPlacement.y;
-            int minVisibleX = std::min(res_.S(160), w);
+            int minVisibleX = std::min(res_.SRaw(160), w);
             if (x + minVisibleX > wa.right) x = wa.right - w;
             if (x + w - minVisibleX < wa.left) x = wa.left;
             if (y < wa.top) y = wa.top;
-            if (y + res_.S(48) > wa.bottom) y = std::max<int>(wa.top, wa.bottom - h);
+            if (y + res_.SRaw(48) > wa.bottom) y = std::max<int>(wa.top, wa.bottom - h);
         } else {
             x = wa.left + std::max(0, (workW - w) / 2);
             y = wa.top  + std::max(0, (workH - h) / 2);
@@ -326,7 +320,7 @@ bool MainWindow::CreateAndShow() {
     hasLastNormalRect_ = false;
 
     hwnd_ = CreateWindowExW(
-        WS_EX_APPWINDOW,
+        backgroundSmoke ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW,
         kMainWndClass,
         L"TrafficLens",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -338,7 +332,7 @@ bool MainWindow::CreateAndShow() {
     ThemeManager::ApplyWindowFrame(hwnd_, false);
 
     UINT actualDpi = GetDpiForWindow(hwnd_);
-    if (actualDpi && actualDpi != res_.dpi) {
+    if (actualDpi && actualDpi != res_.rawDpi) {
         res_.Init(actualDpi, pal.bgCanvas, pal.bgSurface, pal.bgSurfaceAlt, pal.bgMuted);
         RebuildRowHeightImageList();
         iconService_.SetIconSizePx(res_.S(16));
@@ -384,8 +378,18 @@ bool MainWindow::CreateAndShow() {
     RequestActiveViewDbRefresh();
     FetchProxyGroupsAsync();
 
-    ShowWindow(hwnd_, showCmd);
-    UpdateWindow(hwnd_);
+    if (backgroundSmoke) {
+        HDC paintDc = GetDC(hwnd_);
+        if (paintDc) {
+            RECT cli{};
+            GetClientRect(hwnd_, &cli);
+            PaintAll(paintDc, cli);
+            ReleaseDC(hwnd_, paintDc);
+        }
+    } else {
+        ShowWindow(hwnd_, showCmd);
+        UpdateWindow(hwnd_);
+    }
     windowReady_ = true;
     CaptureNormalRect();
     return true;
@@ -419,8 +423,7 @@ void MainWindow::InitViews() {
     };
     host_.onDrillIntoAnalytics = [this](int dim, const DrillFilter& drill) {
         if (dim >= 0) {
-            state_.analyticsDim = std::clamp(dim, 0, 7);
-            if (dim != 0) state_.analyticsTreeMode = false;
+            state_.analyticsDim = std::clamp(dim, 0, 6);
         }
         state_.drill = drill;
         state_.analyticsSearch.clear();
@@ -460,6 +463,7 @@ void MainWindow::InitViews() {
         }
         kpiStrip_.SetStats(state_.cachedOverviewStats, cachedProbeMode_);
         if (overviewView_) overviewView_->OnConfigUpdated();
+        if (liveView_) liveView_->OnConfigUpdated();
         if (analyticsView_) analyticsView_->OnConfigUpdated();
         if (watchlistView_) watchlistView_->OnConfigUpdated();
         if (cfg.rememberWindowPlacement && windowReady_) SaveWindowGeometry(false);
@@ -490,6 +494,14 @@ void MainWindow::BringToFront(int jumpNav) {
     if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
     ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
+    if (pendingLiveTick_) {
+        pendingLiveTick_ = false;
+        RefreshLiveTick();
+    }
+    if (pendingDbRefresh_) {
+        pendingDbRefresh_ = false;
+        RequestActiveViewDbRefresh(true);
+    }
 }
 
 void MainWindow::ForceClose() {
@@ -535,11 +547,12 @@ bool MainWindow::HandleAcceleratorMessage(const MSG& msg) {
             liveView_->TogglePause();
             return true;
         }
-        if (msg.wParam == VK_RETURN && state_.activeNav == NavIndex::Audit && analyticsView_) {
-            if (analyticsView_->HandleReturnKey()) return true;
+        if (msg.wParam == VK_RETURN) {
+            if (state_.activeNav == NavIndex::Audit && analyticsView_ && analyticsView_->HandleReturnKey()) return true;
+            if (state_.activeNav == NavIndex::Live && liveView_ && liveView_->HandleReturnKey()) return true;
         }
-        if (ctrl && (msg.wParam == 'C' || msg.wParam == 'c') && !IsEditControlFocused() && state_.activeNav == NavIndex::Audit && analyticsView_) {
-            if (analyticsView_->HandleCopyKey()) return true;
+        if (ctrl && (msg.wParam == 'C' || msg.wParam == 'c') && !IsEditControlFocused() && state_.activeNav == NavIndex::Live && liveView_) {
+            if (liveView_->HandleCopyKey()) return true;
         }
         if (msg.wParam == VK_ESCAPE) {
             if (state_.activeNav == NavIndex::Audit && analyticsView_ && analyticsView_->HandleEscape()) return true;
@@ -558,6 +571,7 @@ bool MainWindow::HandleAcceleratorMessage(const MSG& msg) {
 
 bool MainWindow::ShowHeroBand() const {
     return state_.activeNav == NavIndex::Overview
+        || state_.activeNav == NavIndex::Live
         || state_.activeNav == NavIndex::Audit
         || state_.activeNav == NavIndex::Watchlist;
 }
@@ -598,9 +612,9 @@ void MainWindow::LayoutAll() {
     int toolY = (hdrH - toolSz) / 2;
     int rx = W - padX;
 
-    bool showExport = (state_.activeNav == NavIndex::Overview || state_.activeNav == NavIndex::Audit || state_.activeNav == NavIndex::Watchlist);
+    bool showExport = (state_.activeNav == NavIndex::Overview || state_.activeNav == NavIndex::Live || state_.activeNav == NavIndex::Audit || state_.activeNav == NavIndex::Watchlist);
     bool showRefresh = (state_.activeNav != NavIndex::Settings);
-    bool showRange = (state_.activeNav == NavIndex::Overview || state_.activeNav == NavIndex::Audit || state_.activeNav == NavIndex::Watchlist);
+    bool showRange = (state_.activeNav == NavIndex::Overview || state_.activeNav == NavIndex::Live || state_.activeNav == NavIndex::Audit || state_.activeNav == NavIndex::Watchlist);
 
     if (showExport) {
         rcBtnExport_ = { rx - toolSz, toolY, rx, toolY + toolSz };
@@ -705,16 +719,13 @@ void MainWindow::LayoutAll() {
         int bandW = std::max<int>(0, contentRight - contentLeft);
         rcHeroBand_ = { contentLeft, contentTop, contentRight, contentTop + heroH };
 
-        int minLiveW = std::min<int>(res_.S(310), std::max<int>(res_.S(220), (bandW - heroGap) * 37 / 100));
-        int kpiW = (bandW - heroGap) * 63 / 100;
-        if (bandW - heroGap - kpiW < minLiveW) kpiW = std::max<int>(res_.S(320), bandW - heroGap - minLiveW);
-
-        RECT rcKpi = { rcHeroBand_.left, rcHeroBand_.top, rcHeroBand_.left + kpiW, rcHeroBand_.bottom };
+        int liveW = ComputeSplitRightWidth(bandW, heroGap, res_);
+        RECT rcKpi = { rcHeroBand_.left, rcHeroBand_.top, rcHeroBand_.right - liveW - heroGap, rcHeroBand_.bottom };
         kpiStrip_.Layout(rcKpi);
         rcLiveHero_ = { rcKpi.right + heroGap, rcHeroBand_.top, rcHeroBand_.right, rcHeroBand_.bottom };
 
-        int liveW = rcLiveHero_.right - rcLiveHero_.left;
-        int rateColW = std::clamp<int>(liveW * 42 / 100, res_.S(116), res_.S(204));
+        int actualLiveW = rcLiveHero_.right - rcLiveHero_.left;
+        int rateColW = std::clamp<int>(actualLiveW * 42 / 100, res_.S(116), res_.S(204));
         rcLiveSpark_ = {
             rcLiveHero_.left + rateColW + res_.S(12),
             rcLiveHero_.top + res_.S(38),
@@ -730,7 +741,14 @@ void MainWindow::LayoutAll() {
         rcContent_ = { contentLeft, contentTop, contentRight, contentBottom };
     }
 
-    for (bool& d : viewLayoutDirty_) d = true;
+    bool geomChanged = (W != lastLayoutW_) || (H != lastLayoutH_) || (res_.dpi != lastLayoutDpi_) || (ShowHeroBand() != lastLayoutHero_);
+    if (geomChanged) {
+        lastLayoutW_ = W;
+        lastLayoutH_ = H;
+        lastLayoutDpi_ = res_.dpi;
+        lastLayoutHero_ = ShowHeroBand();
+        for (bool& d : viewLayoutDirty_) d = true;
+    }
     hoverTooltip_.ClearAll();
     LayoutActiveViewOnly();
 }
@@ -751,22 +769,56 @@ void MainWindow::LayoutActiveViewOnly() {
 }
 
 void MainWindow::SwitchNav(int nav) {
-    state_.activeNav = std::clamp(nav, NavIndex::Overview, NavIndex::Settings);
+    int target = std::clamp(nav, NavIndex::Overview, NavIndex::Settings);
+    int prevNav = lastVisibleNav_;
+    state_.activeNav = target;
+    lastVisibleNav_ = target;
+
     hoverTooltip_.ClearAll();
     kpiStrip_.HandleMouseLeave();
     hoveredLiveSpark_ = -1;
     kpiStrip_.SetStats(state_.cachedOverviewStats, cachedProbeMode_);
-    if (overviewView_) overviewView_->SetVisible(state_.activeNav == NavIndex::Overview);
-    if (analyticsView_) analyticsView_->SetVisible(state_.activeNav == NavIndex::Audit);
-    if (watchlistView_) watchlistView_->SetVisible(state_.activeNav == NavIndex::Watchlist);
-    if (liveView_) liveView_->SetVisible(state_.activeNav == NavIndex::Live);
-    if (processProxyView_) processProxyView_->SetVisible(state_.activeNav == NavIndex::ProcessProxy);
-    if (settingsView_) settingsView_->SetVisible(state_.activeNav == NavIndex::Settings);
 
+    auto setViewVisible = [this](int idx, bool v) {
+        switch (idx) {
+            case NavIndex::Overview: if (overviewView_) overviewView_->SetVisible(v); break;
+            case NavIndex::Live: if (liveView_) liveView_->SetVisible(v); break;
+            case NavIndex::Audit: if (analyticsView_) analyticsView_->SetVisible(v); break;
+            case NavIndex::Watchlist: if (watchlistView_) watchlistView_->SetVisible(v); break;
+            case NavIndex::ProcessProxy: if (processProxyView_) processProxyView_->SetVisible(v); break;
+            case NavIndex::Settings: if (settingsView_) settingsView_->SetVisible(v); break;
+            default: break;
+        }
+    };
+
+    // 1. 仅隐藏上一个活跃视图，避免每次切换遍历隐藏 5 个早已不可见的视图
+    if (prevNav < 0) {
+        for (int i = 0; i < 6; ++i) {
+            if (i != target) setViewVisible(i, false);
+        }
+    } else if (prevNav != target) {
+        setViewVisible(prevNav, false);
+    }
+
+    // 2. 先更新页头/内容区几何并布局目标视图（子控件仍在隐藏态，避免先露旧位置再跳动）
     LayoutAll();
-    RequestActiveViewDbRefresh();
-    RefreshLiveTick();
-    InvalidateRect(hwnd_, nullptr, FALSE);
+
+    // 3. 显示目标视图并立即同步绘制首帧，保证点击侧边栏毫秒级视觉响应
+    setViewVisible(target, true);
+    if (hwnd_ && IsWindowVisible(hwnd_)) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        UpdateWindow(hwnd_);
+    }
+
+    // 4. 派发异步数据刷新（ProcessProxy 已在 SetVisible 内完成内存态加载，避免重复刷新）
+    if (target != NavIndex::ProcessProxy) {
+        RequestActiveViewDbRefresh();
+    }
+    if (target == NavIndex::Overview && overviewView_) {
+        overviewView_->RefreshLive();
+    } else if (target == NavIndex::Watchlist && watchlistView_) {
+        watchlistView_->RefreshLive();
+    }
 }
 
 void MainWindow::SetGlobalScope(const std::string& scope) {
@@ -782,6 +834,7 @@ void MainWindow::SetGlobalScope(const std::string& scope) {
 void MainWindow::RequestActiveViewDbRefresh(bool isPeriodicPoll) {
     switch (state_.activeNav) {
         case NavIndex::Overview: if (overviewView_) overviewView_->RequestDbRefresh(); break;
+        case NavIndex::Live: if (liveView_) liveView_->RequestDbRefresh(isPeriodicPoll); break;
         case NavIndex::Audit: if (analyticsView_) analyticsView_->RequestDbRefresh(isPeriodicPoll); break;
         case NavIndex::Watchlist: if (watchlistView_) watchlistView_->RequestDbRefresh(); break;
         case NavIndex::ProcessProxy: if (processProxyView_) processProxyView_->RefreshLive(); break;
@@ -792,34 +845,73 @@ void MainWindow::RequestActiveViewDbRefresh(bool isPeriodicPoll) {
 
 void MainWindow::RefreshLiveTick() {
     iconService_.DrainRetiredIcons();
-    liveSummary_ = coordinator_.GetLiveSummary("ALL");
-    rateHistory_ = coordinator_.GetRateHistory("ALL");
-    processProxyStats_ = coordinator_.GetProcessProxyStats();
-    if (liveSummary_.proxyConnected && !proxyGroupsLoaded_) {
+    LiveSummary nextSummary = coordinator_.GetLiveSummary("ALL");
+    if (nextSummary.proxyConnected && !proxyGroupsLoaded_) {
         proxyGroupsLoaded_ = true;
         FetchProxyGroupsAsync();
-    } else if (!liveSummary_.proxyConnected) {
+    } else if (!nextSummary.proxyConnected) {
         proxyGroupsLoaded_ = false;
     }
 
     if (onLiveSpeed_) {
-        bool anyConn = liveSummary_.proxyConnected || liveSummary_.etwConnected;
-        onLiveSpeed_(liveSummary_.liveDownloadBps, liveSummary_.liveUploadBps, anyConn);
+        bool anyConn = nextSummary.proxyConnected || nextSummary.etwConnected;
+        onLiveSpeed_(nextSummary.liveDownloadBps, nextSummary.liveUploadBps, anyConn);
     }
+
+    bool uiVisible = hwnd_ && IsWindow(hwnd_) && IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
+    if (!uiVisible) {
+        liveSummary_ = std::move(nextSummary);
+        pendingLiveTick_ = true;
+        return;
+    }
+
+    std::vector<RateSample> nextHistory = coordinator_.GetRateHistory("ALL");
+    ProcessProxyStats nextProxyStats = coordinator_.GetProcessProxyStats();
+
+    bool sidebarDirty =
+        liveSummary_.activeConnections != nextSummary.activeConnections ||
+        liveSummary_.liveDownloadBps != nextSummary.liveDownloadBps ||
+        liveSummary_.liveUploadBps != nextSummary.liveUploadBps ||
+        liveSummary_.proxyEnabled != nextSummary.proxyEnabled ||
+        liveSummary_.proxyConnected != nextSummary.proxyConnected ||
+        liveSummary_.etwEnabled != nextSummary.etwEnabled ||
+        liveSummary_.etwConnected != nextSummary.etwConnected ||
+        liveSummary_.proxyHealth.state != nextSummary.proxyHealth.state ||
+        liveSummary_.proxyHealth.usingWebSocket != nextSummary.proxyHealth.usingWebSocket ||
+        processProxyStats_.state != nextProxyStats.state ||
+        processProxyStats_.failOpenActive != nextProxyStats.failOpenActive ||
+        processProxyStats_.activeTcpFlows != nextProxyStats.activeTcpFlows ||
+        processProxyStats_.activeUdpSessions != nextProxyStats.activeUdpSessions;
+
+    bool heroDirty =
+        liveSummary_.activeConnections != nextSummary.activeConnections ||
+        liveSummary_.liveDownloadBps != nextSummary.liveDownloadBps ||
+        liveSummary_.liveUploadBps != nextSummary.liveUploadBps ||
+        rateHistory_.size() != nextHistory.size();
+    if (!heroDirty) {
+        for (size_t i = 0; i < rateHistory_.size(); ++i) {
+            if (rateHistory_[i].downBps != nextHistory[i].downBps ||
+                rateHistory_[i].upBps != nextHistory[i].upBps) {
+                heroDirty = true;
+                break;
+            }
+        }
+    }
+
+    liveSummary_ = std::move(nextSummary);
+    rateHistory_ = std::move(nextHistory);
+    processProxyStats_ = std::move(nextProxyStats);
 
     switch (state_.activeNav) {
         case NavIndex::Overview: if (overviewView_) overviewView_->RefreshLive(); break;
-        case NavIndex::Audit: if (analyticsView_) analyticsView_->RefreshLive(); break;
-        case NavIndex::Watchlist: if (watchlistView_) watchlistView_->RefreshLive(); break;
         case NavIndex::Live: if (liveView_) liveView_->RefreshLive(false); break;
+        case NavIndex::Watchlist: if (watchlistView_) watchlistView_->RefreshLive(); break;
         case NavIndex::ProcessProxy: if (processProxyView_) processProxyView_->RefreshLive(); break;
-        case NavIndex::Settings: if (settingsView_) settingsView_->RefreshStatsAndLogs(); break;
+        case NavIndex::Settings: if (settingsView_) settingsView_->RefreshLive(); break;
         default: break;
     }
-    if (hwnd_ && IsWindow(hwnd_)) {
-        InvalidateRect(hwnd_, &rcSidebar_, FALSE);
-        if (ShowHeroBand()) InvalidateRect(hwnd_, &rcLiveHero_, FALSE);
-    }
+    if (sidebarDirty) InvalidateRect(hwnd_, &rcSidebar_, FALSE);
+    if (heroDirty && ShowHeroBand()) InvalidateRect(hwnd_, &rcLiveHero_, FALSE);
 }
 
 void MainWindow::FetchProxyGroupsAsync() {
@@ -855,6 +947,7 @@ void MainWindow::RefreshAppearance(bool langChanged, bool themeChanged) {
     if (settingsView_) settingsView_->ApplyThemeAndLanguage();
     kpiStrip_.SetStats(state_.cachedOverviewStats, cachedProbeMode_);
 
+    for (bool& d : viewLayoutDirty_) d = true;
     LayoutAll();
     InvalidateRect(hwnd_, nullptr, TRUE);
 }
@@ -1233,7 +1326,7 @@ void MainWindow::OpenExportFlow() {
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = isJson ? L"jsonl" : L"csv";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return;
 
     ExportRequest req;
@@ -1271,17 +1364,39 @@ void MainWindow::OpenRuleBuilderForTarget(const RowActionTarget& target) {
     rctx.sourceIp = target.sourceIp;
     rctx.inboundPort = target.inboundPort;
     if (!ProxyRuleGenerator::CanBuildRule(rctx, target.preferredDimension)) return;
+
+    auto openDialog = [this](RuleCandidateContext ctx, std::string prefDim) {
+        auto cfg = coordinator_.GetConfig();
+        int kernel = cfg.preferredRuleKernel;
+        ShowRuleBuilderDialog(hInst_, hwnd_, ctx, prefDim, cachedProxyGroups_, kernel, coordinator_.IsProcessProxyActive());
+        if (kernel != cfg.preferredRuleKernel) {
+            cfg.preferredRuleKernel = kernel;
+            coordinator_.UpdateConfig(cfg);
+        }
+    };
+
     if (!target.process.empty()) {
-        std::wstring p = ProcessPathService::ResolveProcessPath(target.process);
-        if (!p.empty()) rctx.processPath = WideToUtf8(p);
+        std::wstring cached = ProcessPathService::LookupCachedPathOnly(target.process);
+        if (!cached.empty()) {
+            rctx.processPath = WideToUtf8(cached);
+            openDialog(std::move(rctx), target.preferredDimension);
+        } else {
+            std::string proc = target.process;
+            std::string prefDim = target.preferredDimension;
+            host_.RunGuarded(
+                TaskLane::Maintenance,
+                false,
+                [proc](TelemetryCoordinator&) {
+                    return ProcessPathService::ResolveProcessPath(proc);
+                },
+                [openDialog, rctx = std::move(rctx), prefDim = std::move(prefDim)](std::wstring p) mutable {
+                    if (!p.empty()) rctx.processPath = WideToUtf8(p);
+                    openDialog(std::move(rctx), std::move(prefDim));
+                });
+        }
+        return;
     }
-    auto cfg = coordinator_.GetConfig();
-    int kernel = cfg.preferredRuleKernel;
-    ShowRuleBuilderDialog(hInst_, hwnd_, rctx, target.preferredDimension, cachedProxyGroups_, kernel, coordinator_.IsProcessProxyActive());
-    if (kernel != cfg.preferredRuleKernel) {
-        cfg.preferredRuleKernel = kernel;
-        coordinator_.UpdateConfig(cfg);
-    }
+    openDialog(std::move(rctx), target.preferredDimension);
 }
 
 void MainWindow::OpenAddWatchForTarget(const RowActionTarget& target) {
@@ -1470,7 +1585,20 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
             if (state_.activeNav == NavIndex::Audit && analyticsView_) {
                 // 在流量审计页内执行「按此项筛选流量」时，叠加至当前筛选条并停留在当前维度页，不强制跳转
                 DrillFilter df = state_.drill;
-                if (target.preferredDimension == "client" && !target.sourceIp.empty()) df.sourceIp = target.sourceIp;
+                if (target.drillOverride.has_value()) {
+                    const auto& ov = *target.drillOverride;
+                    if (ov.process && !ov.process->empty()) df.process = ov.process;
+                    if (ov.host && !ov.host->empty()) df.host = ov.host;
+                    if (ov.destIp && !ov.destIp->empty()) df.destIp = ov.destIp;
+                    if (ov.destPort) df.destPort = ov.destPort;
+                    if (ov.protocol && !ov.protocol->empty()) df.protocol = ov.protocol;
+                    if (ov.rule && !ov.rule->empty()) df.rule = ov.rule;
+                    if (ov.outbound && !ov.outbound->empty()) df.outbound = ov.outbound;
+                    if (ov.sourceIp && !ov.sourceIp->empty()) df.sourceIp = ov.sourceIp;
+                    if (ov.inboundPort) df.inboundPort = ov.inboundPort;
+                    if (ov.inboundType && !ov.inboundType->empty()) df.inboundType = ov.inboundType;
+                    for (const auto& kw : ov.keywords) df.AddKeyword(kw);
+                } else if (target.preferredDimension == "client" && !target.sourceIp.empty()) df.sourceIp = target.sourceIp;
                 else if (target.preferredDimension == "process" && !target.process.empty()) df.process = target.process;
                 else if (target.preferredDimension == "host" && !target.host.empty()) df.host = target.host;
                 else if (target.preferredDimension == "dest_ip" && !target.destIp.empty()) df.destIp = target.destIp;
@@ -1483,6 +1611,9 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
                 else if (!target.host.empty()) df.host = target.host;
                 else if (!target.destIp.empty()) df.destIp = target.destIp;
                 else if (!target.outbound.empty()) df.outbound = target.outbound;
+                if (df.process && !df.process->empty() && state_.analyticsDim == 0 && state_.analyticsTreeMode) {
+                    state_.expandedProcesses.insert(ToLowerAscii(*df.process));
+                }
                 state_.drill = df;
                 LayoutAll();
                 analyticsView_->RequestDbRefresh();
@@ -1552,15 +1683,25 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
             if (ShowProcessProxyGroupDialog(hInst_, hwnd_, initG, outG, sugPort, occPorts, cachedProxyGroups_, {}, coreInfo.listeners)) {
                 std::string newId = coordinator_.CreateProcessProxyGroup(outG.name, outG.note, outG.enabled, outG.socksPort);
                 if (!newId.empty()) {
-                    std::string fullPathUtf8 = !resolvedProcPathUtf8.empty()
-                        ? resolvedProcPathUtf8
-                        : WideToUtf8(ProcessPathService::ResolveProcessPath(target.process));
-                    coordinator_.AddProcessToProxyWhitelist(target.process, fullPathUtf8, newId);
-                    if (processProxyView_) {
-                        processProxyView_->LoadFromConfig();
-                        processProxyView_->SelectGroup(newId);
-                    }
-                    ShowToast(Localization::F2W("Redirect.AddedToGroupToast", Utf8ToWide(target.process), Utf8ToWide(outG.name)), false);
+                    std::string proc = target.process;
+                    std::string cachedPath = resolvedProcPathUtf8;
+                    std::wstring grpNameW = Utf8ToWide(outG.name);
+                    host_.RunGuarded(
+                        TaskLane::Maintenance,
+                        false,
+                        [proc, cachedPath, newId](TelemetryCoordinator& coord) {
+                            std::string fullPathUtf8 = !cachedPath.empty()
+                                ? cachedPath
+                                : WideToUtf8(ProcessPathService::ResolveProcessPath(proc));
+                            return coord.AddProcessToProxyWhitelist(proc, fullPathUtf8, newId);
+                        },
+                        [this, proc, newId, grpNameW](bool) {
+                            if (processProxyView_) {
+                                processProxyView_->LoadFromConfig();
+                                processProxyView_->SelectGroup(newId);
+                            }
+                            ShowToast(Localization::F2W("Redirect.AddedToGroupToast", Utf8ToWide(proc), grpNameW), false);
+                        });
                 }
             }
             break;
@@ -1598,16 +1739,28 @@ void MainWindow::ShowRowContextMenu(const RowActionTarget& target, POINT screenP
                     if (processProxyView_) processProxyView_->SelectGroup(chosen.id);
                     SwitchNav(NavIndex::ProcessProxy);
                 } else {
-                    std::string fullPathUtf8 = !resolvedProcPathUtf8.empty()
-                        ? resolvedProcPathUtf8
-                        : WideToUtf8(ProcessPathService::ResolveProcessPath(target.process));
-                    if (coordinator_.AddProcessToProxyWhitelist(target.process, fullPathUtf8, chosen.id)) {
-                        if (processProxyView_) {
-                            processProxyView_->LoadFromConfig();
-                            processProxyView_->SelectGroup(chosen.id);
-                        }
-                        ShowToast(Localization::F2W("Redirect.AddedToGroupToast", Utf8ToWide(target.process), groupDisplayNameW(chosen)), false);
-                    }
+                    std::string proc = target.process;
+                    std::string cachedPath = resolvedProcPathUtf8;
+                    std::string chosenId = chosen.id;
+                    std::wstring chosenNameW = groupDisplayNameW(chosen);
+                    host_.RunGuarded(
+                        TaskLane::Maintenance,
+                        false,
+                        [proc, cachedPath, chosenId](TelemetryCoordinator& coord) {
+                            std::string fullPathUtf8 = !cachedPath.empty()
+                                ? cachedPath
+                                : WideToUtf8(ProcessPathService::ResolveProcessPath(proc));
+                            return coord.AddProcessToProxyWhitelist(proc, fullPathUtf8, chosenId);
+                        },
+                        [this, proc, chosenId, chosenNameW](bool added) {
+                            if (added) {
+                                if (processProxyView_) {
+                                    processProxyView_->LoadFromConfig();
+                                    processProxyView_->SelectGroup(chosenId);
+                                }
+                                ShowToast(Localization::F2W("Redirect.AddedToGroupToast", Utf8ToWide(proc), chosenNameW), false);
+                            }
+                        });
                 }
             }
             break;
@@ -1664,7 +1817,6 @@ void MainWindow::SaveWindowGeometry(bool includeColumns) {
     std::unordered_map<std::string, std::vector<int>> colWidths;
     if (includeColumns) {
         batchColSave_ = &colWidths;
-        if (overviewView_) overviewView_->SaveColumnWidths();
         if (liveView_) liveView_->SaveColumnWidths();
         if (analyticsView_) analyticsView_->SaveColumnWidths();
         if (watchlistView_) watchlistView_->SaveColumnWidths();
@@ -1846,7 +1998,10 @@ void MainWindow::OnMouseLeave() {
 void MainWindow::OnLButtonDown(POINT pt) {
     hoverTooltip_.Hide();
     for (int i = 0; i < 6; ++i) {
-        if (PtIn(rcNavItems_[i], pt)) { SwitchNav(i); return; }
+        if (PtIn(rcNavItems_[i], pt)) {
+            if (i != state_.activeNav) SwitchNav(i);
+            return;
+        }
     }
     if (PtIn(rcProbeFooter_, pt)) { OpenProbeHealthPopup(); return; }
     for (int i = 0; i < 5; ++i) {
@@ -1927,8 +2082,11 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         if (self) self->hwnd_ = hwnd;
     }
-    if (self) return self->HandleMessage(msg, wParam, lParam);
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
+    LRESULT res = self ? self->HandleMessage(msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+    if (msg == WM_NCDESTROY) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    }
+    return res;
 }
 
 LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1939,8 +2097,8 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = res_.S(980);
-            mmi->ptMinTrackSize.y = res_.S(640);
+            mmi->ptMinTrackSize.x = res_.SRaw(980);
+            mmi->ptMinTrackSize.y = res_.SRaw(640);
             return 0;
         }
 
@@ -1971,6 +2129,12 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
 
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE) {
+                hoverTooltip_.Hide();
+            }
+            break;
+
         case WM_SIZE:
             if (wParam == SIZE_MINIMIZED) {
                 toast_.Hide();
@@ -1982,6 +2146,16 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (windowReady_ && !inSizeMove_) {
                     CaptureNormalRect();
                     ScheduleGeometrySave();
+                    if (IsWindowVisible(hwnd_)) {
+                        if (pendingLiveTick_) {
+                            pendingLiveTick_ = false;
+                            RefreshLiveTick();
+                        }
+                        if (pendingDbRefresh_) {
+                            pendingDbRefresh_ = false;
+                            RequestActiveViewDbRefresh(true);
+                        }
+                    }
                 }
             }
             return 0;
@@ -2004,7 +2178,10 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (wParam == kTimerDbId) {
-                if (inSizeMove_) { pendingDbRefresh_ = true; return 0; }
+                if (inSizeMove_ || !hwnd_ || !IsWindow(hwnd_) || !IsWindowVisible(hwnd_) || IsIconic(hwnd_)) {
+                    pendingDbRefresh_ = true;
+                    return 0;
+                }
                 RequestActiveViewDbRefresh(true);
                 return 0;
             }
@@ -2019,6 +2196,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 SaveWindowGeometry(false);
                 return 0;
             }
+            if (liveView_ && liveView_->HandleTimer(wParam)) return 0;
             if (analyticsView_ && analyticsView_->HandleTimer(wParam)) return 0;
             if (processProxyView_ && processProxyView_->HandleTimer(wParam)) return 0;
             return 0;
@@ -2037,15 +2215,20 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_LBUTTONUP:
+            if (state_.activeNav == NavIndex::Live && liveView_ && liveView_->HandleLButtonUp()) return 0;
             if (state_.activeNav == NavIndex::Audit && analyticsView_ && analyticsView_->HandleLButtonUp()) return 0;
+            if (state_.activeNav == NavIndex::Settings && settingsView_ && settingsView_->HandleLButtonUp()) return 0;
             return 0;
 
         case WM_CAPTURECHANGED:
+            if (liveView_) liveView_->HandleCaptureLost();
             if (analyticsView_) analyticsView_->HandleCaptureLost();
+            if (settingsView_) settingsView_->HandleCaptureLost();
             return 0;
 
         case WM_LBUTTONDBLCLK: {
             POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            if (state_.activeNav == NavIndex::Live && liveView_ && liveView_->HandleLButtonDblClk(pt)) return 0;
             if (state_.activeNav == NavIndex::Audit && analyticsView_ && analyticsView_->HandleLButtonDblClk(pt)) return 0;
             return 0;
         }
@@ -2053,7 +2236,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_RBUTTONDOWN: {
             hoverTooltip_.Hide();
             POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-            if (state_.activeNav == NavIndex::Audit && analyticsView_ && analyticsView_->HandleRButtonDown(pt)) return 0;
+            if (state_.activeNav == NavIndex::Live && liveView_ && liveView_->HandleRButtonDown(pt)) return 0;
             return 0;
         }
 
@@ -2062,7 +2245,9 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             ScreenToClient(hwnd_, &pt);
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (state_.activeNav == NavIndex::Live && liveView_ && liveView_->HandleMouseWheel(pt, delta)) return 0;
             if (state_.activeNav == NavIndex::Audit && analyticsView_ && analyticsView_->HandleMouseWheel(pt, delta)) return 0;
+            if (state_.activeNav == NavIndex::Settings && settingsView_ && settingsView_->HandleMouseWheel(pt, delta)) return 0;
             break;
         }
 
@@ -2120,10 +2305,17 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DPICHANGED: {
             UINT newDpi = HIWORD(wParam);
             const auto& pal = ThemeManager::Colors();
-            res_.Init(newDpi, pal.bgCanvas, pal.bgSurface, pal.bgSurfaceAlt, pal.bgMuted);
-            RebuildRowHeightImageList();
+            UiResources nextRes;
+            nextRes.Init(newDpi, pal.bgCanvas, pal.bgSurface, pal.bgSurfaceAlt, pal.bgMuted);
+            res_.Swap(nextRes);
+
+            HIMAGELIST oldImgList = rowHeightImgList_;
+            rowHeightImgList_ = ImageList_Create(1, res_.S(42), ILC_COLOR32, 1, 1);
             host_.rowHeightImgList = rowHeightImgList_;
             iconService_.SetIconSizePx(res_.S(16));
+
+            RefreshAppearance(false, false);
+
             auto* suggested = reinterpret_cast<const RECT*>(lParam);
             if (suggested) {
                 SetWindowPos(hwnd_, nullptr,
@@ -2131,7 +2323,9 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     suggested->right - suggested->left, suggested->bottom - suggested->top,
                     SWP_NOZORDER | SWP_NOACTIVATE);
             }
-            RefreshAppearance(false, false);
+            if (oldImgList) {
+                ImageList_Destroy(oldImgList);
+            }
             if (windowReady_ && !inSizeMove_) {
                 CaptureNormalRect();
                 ScheduleGeometrySave();
@@ -2158,6 +2352,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DESTROY: {
             windowReady_ = false;
+            iconService_.SetReadyCallback({});
             SetAppDialogsCoordinator(nullptr);
             KillTimer(hwnd_, kTimerLiveId);
             KillTimer(hwnd_, kTimerDbId);

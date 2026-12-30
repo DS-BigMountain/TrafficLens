@@ -1,5 +1,6 @@
 #include "EtwNetworkProbe.h"
 #include "../core/Logger.h"
+#include "../core/WinPlatform.h"
 #include "../services/LanDeviceService.h"
 #include "../services/Localization.h"
 #include "../services/ProcessPathService.h"
@@ -230,15 +231,7 @@ struct DynamicTdhApi {
         }
     }
 
-    ~DynamicTdhApi() {
-        if (mod) {
-            FreeLibrary(mod);
-            mod = nullptr;
-        }
-        getEventInfo = nullptr;
-        getPropSize = nullptr;
-        getProp = nullptr;
-    }
+    ~DynamicTdhApi() = default;
 
     DynamicTdhApi(const DynamicTdhApi&) = delete;
     DynamicTdhApi& operator=(const DynamicTdhApi&) = delete;
@@ -328,20 +321,7 @@ EtwNetworkProbe::~EtwNetworkProbe() {
 }
 
 bool EtwNetworkProbe::IsAdministrator() {
-    SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
-    PSID adminGroup = nullptr;
-    if (!AllocateAndInitializeSid(
-            &ntAuthority, 2,
-            SECURITY_BUILTIN_DOMAIN_RID,
-            DOMAIN_ALIAS_RID_ADMINS,
-            0, 0, 0, 0, 0, 0,
-            &adminGroup)) {
-        return false;
-    }
-    BOOL isMember = FALSE;
-    CheckTokenMembership(nullptr, adminGroup, &isMember);
-    FreeSid(adminGroup);
-    return isMember == TRUE;
+    return IsProcessElevated();
 }
 
 std::string EtwNetworkProbe::StatusText() const {
@@ -419,12 +399,7 @@ void EtwNetworkProbe::Start() {
 }
 
 void EtwNetworkProbe::StopCurrentSessionLocked() {
-    uint64_t th = traceHandle_.exchange(0);
-    if (th != 0 && th != INVALID_PROCESSTRACE_HANDLE) {
-        CloseTrace(static_cast<TRACEHANDLE>(th));
-    }
-
-    uint64_t sh = sessionHandle_.exchange(0);
+    uint64_t sh = sessionHandle_.exchange(0, std::memory_order_acq_rel);
     if (sh != 0) {
         size_t propSize = sizeof(EVENT_TRACE_PROPERTIES) + (wcslen(kPrivateSessionName) + 1) * sizeof(wchar_t);
         std::vector<uint8_t> buf(propSize, 0);
@@ -434,16 +409,11 @@ void EtwNetworkProbe::StopCurrentSessionLocked() {
         props->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
         ControlTraceW(static_cast<TRACEHANDLE>(sh), kPrivateSessionName, props, EVENT_TRACE_CONTROL_STOP);
     }
-    sessionActive_.store(false);
+    sessionActive_.store(false, std::memory_order_release);
 }
 
 void EtwNetworkProbe::StopCurrentDnsSessionLocked() {
-    uint64_t th = dnsTraceHandle_.exchange(0);
-    if (th != 0 && th != INVALID_PROCESSTRACE_HANDLE) {
-        CloseTrace(static_cast<TRACEHANDLE>(th));
-    }
-
-    uint64_t sh = dnsSessionHandle_.exchange(0);
+    uint64_t sh = dnsSessionHandle_.exchange(0, std::memory_order_acq_rel);
     if (sh != 0) {
         EnableTraceEx2(static_cast<TRACEHANDLE>(sh), &kDnsClientProviderGuid, EVENT_CONTROL_CODE_DISABLE_PROVIDER, 0, 0, 0, 0, nullptr);
         size_t propSize = sizeof(EVENT_TRACE_PROPERTIES) + (wcslen(kDnsSessionName) + 1) * sizeof(wchar_t);
@@ -496,11 +466,18 @@ void EtwNetworkProbe::PushRawEvent(const RawNetEvent& ev) noexcept {
     ringWrite_.store(w + 1, std::memory_order_release);
 }
 
+ULONG WINAPI EtwNetworkProbe::StaticBufferCallback(void* rawLogFile) {
+    auto* lf = static_cast<EVENT_TRACE_LOGFILEW*>(rawLogFile);
+    if (!lf || !lf->Context) return TRUE;
+    auto* self = static_cast<EtwNetworkProbe*>(lf->Context);
+    return self->stopRequested_.load(std::memory_order_acquire) ? FALSE : TRUE;
+}
+
 void WINAPI EtwNetworkProbe::StaticEventCallback(void* rawRec) {
     auto* rec = static_cast<EVENT_RECORD*>(rawRec);
     if (!rec || !rec->UserContext || !rec->UserData) return;
     auto* self = static_cast<EtwNetworkProbe*>(rec->UserContext);
-    if (self->stopRequested_.load(std::memory_order_relaxed)) return;
+    if (self->stopRequested_.load(std::memory_order_acquire)) return;
 
     const GUID& prov = rec->EventHeader.ProviderId;
     uint8_t op = rec->EventHeader.EventDescriptor.Opcode;
@@ -601,7 +578,7 @@ void WINAPI EtwNetworkProbe::StaticDnsEventCallback(void* rawRec) {
     auto* rec = static_cast<EVENT_RECORD*>(rawRec);
     if (!rec || !rec->UserContext || !rec->UserData) return;
     auto* self = static_cast<EtwNetworkProbe*>(rec->UserContext);
-    if (self->stopRequested_.load(std::memory_order_relaxed)) return;
+    if (self->stopRequested_.load(std::memory_order_acquire)) return;
     if (!IsEqualGUID(rec->EventHeader.ProviderId, kDnsClientProviderGuid)) return;
 
     uint16_t evId = rec->EventHeader.EventDescriptor.Id;
@@ -731,6 +708,7 @@ void WINAPI EtwNetworkProbe::StaticDnsEventCallback(void* rawRec) {
 
 void EtwNetworkProbe::OnProcStartUpdateCache(uint32_t pid, const std::string& imageFileName, uint64_t createTime) {
     if (pid <= 4) return;
+    std::string normKey = imageFileName.empty() ? std::string{} : ProcessPathService::NormalizeProcessKey(imageFileName);
     std::lock_guard<std::mutex> lk(procCacheMutex_);
     if (createTime > 0) {
         if (procCreateTimes_.size() > 4096) procCreateTimes_.clear();
@@ -738,7 +716,7 @@ void EtwNetworkProbe::OnProcStartUpdateCache(uint32_t pid, const std::string& im
     }
     if (!imageFileName.empty()) {
         if (procCache_.size() > 2048) procCache_.clear();
-        procCache_[pid] = { imageFileName, std::chrono::steady_clock::now() + std::chrono::seconds(60) };
+        procCache_[pid] = { imageFileName, std::move(normKey), std::chrono::steady_clock::now() + std::chrono::seconds(60) };
     } else {
         procCache_.erase(pid);
     }
@@ -757,29 +735,64 @@ uint64_t EtwNetworkProbe::OnProcExitInvalidateCache(uint32_t pid) {
     return ct;
 }
 
-std::string EtwNetworkProbe::ResolveProcessName(uint32_t pid) {
-    if (pid == 0 || pid == 4 || pid == 0xFFFFFFFFu) return "System";
+void EtwNetworkProbe::ResolveProcessName(uint32_t pid, std::string& outName, std::string& outNormalizedKey) {
+    if (pid == 0 || pid == 4 || pid == 0xFFFFFFFFu) {
+        outName.assign("System");
+        outNormalizedKey.assign("system");
+        return;
+    }
 
     auto now = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(procCacheMutex_);
         auto it = procCache_.find(pid);
         if (it != procCache_.end() && it->second.expireAt > now) {
-            return it->second.name;
+            outName.assign(it->second.name);
+            outNormalizedKey.assign(it->second.normalizedKey);
+            return;
         }
     }
 
     std::string resolved = ProcessPathService::QueryPidProcessName(pid);
+    std::string normKey = ProcessPathService::NormalizeProcessKey(resolved);
     if (resolved.rfind("pid:", 0) != 0) {
         std::lock_guard<std::mutex> lk(procCacheMutex_);
         if (procCache_.size() > 2048) procCache_.clear();
-        procCache_[pid] = { resolved, now + std::chrono::seconds(60) };
+        procCache_[pid] = { resolved, normKey, now + std::chrono::seconds(60) };
     }
-    return resolved;
+    outName.assign(resolved);
+    outNormalizedKey.assign(normKey);
+}
+
+void EtwNetworkProbe::PruneRecentCumulative(std::chrono::steady_clock::time_point nowSteady, bool forceCap) {
+    auto cutoff = nowSteady - std::chrono::seconds(30);
+    for (auto it = recentCumulative_.begin(); it != recentCumulative_.end();) {
+        if (it->second.lastSeen < cutoff) it = recentCumulative_.erase(it);
+        else ++it;
+    }
+    if (forceCap && recentCumulative_.size() > kMaxRecentCumulative) {
+        size_t targetSize = kMaxRecentCumulative * 3 / 4;
+        size_t toRemove = recentCumulative_.size() - targetSize;
+        std::vector<std::pair<std::chrono::steady_clock::time_point, BinaryFlowKey>> entries;
+        entries.reserve(recentCumulative_.size());
+        for (const auto& [key, entry] : recentCumulative_) {
+            entries.emplace_back(entry.lastSeen, key);
+        }
+        std::nth_element(
+            entries.begin(),
+            entries.begin() + static_cast<std::ptrdiff_t>(toRemove),
+            entries.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (size_t i = 0; i < toRemove && i < entries.size(); ++i) {
+            recentCumulative_.erase(entries[i].second);
+        }
+    }
 }
 
 void EtwNetworkProbe::QueryKernelLostEvents() {
-    uint64_t sh = sessionHandle_.load(std::memory_order_relaxed);
+    std::unique_lock<std::mutex> lock(lifecycleMutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    uint64_t sh = sessionHandle_.load(std::memory_order_acquire);
     if (sh == 0) return;
     size_t propSize = sizeof(EVENT_TRACE_PROPERTIES) + (wcslen(kPrivateSessionName) + 1) * sizeof(wchar_t);
     std::vector<uint8_t> buf(propSize, 0);
@@ -821,7 +834,7 @@ bool EtwNetworkProbe::RunSingleSessionOnce() {
     TRACEHANDLE hTrace = INVALID_PROCESSTRACE_HANDLE;
     {
         std::lock_guard<std::mutex> lock(lifecycleMutex_);
-        if (stopRequested_.load()) return false;
+        if (stopRequested_.load(std::memory_order_acquire)) return false;
 
         auto* props = initProps();
         ULONG status = StartTraceW(&hSession, kPrivateSessionName, props);
@@ -835,12 +848,13 @@ bool EtwNetworkProbe::RunSingleSessionOnce() {
             Logger::Error("EtwNetworkProbe", "StartTraceW failed with error " + std::to_string(status));
             return false;
         }
-        sessionHandle_.store(static_cast<uint64_t>(hSession));
+        sessionHandle_.store(static_cast<uint64_t>(hSession), std::memory_order_release);
 
         EVENT_TRACE_LOGFILEW logFile{};
         logFile.LoggerName = const_cast<LPWSTR>(kPrivateSessionName);
         logFile.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
         logFile.EventRecordCallback = reinterpret_cast<PEVENT_RECORD_CALLBACK>(&EtwNetworkProbe::StaticEventCallback);
+        logFile.BufferCallback = reinterpret_cast<PEVENT_TRACE_BUFFER_CALLBACKW>(&EtwNetworkProbe::StaticBufferCallback);
         logFile.Context = this;
 
         hTrace = OpenTraceW(&logFile);
@@ -856,34 +870,31 @@ bool EtwNetworkProbe::RunSingleSessionOnce() {
             Logger::Error("EtwNetworkProbe", "OpenTraceW failed with error " + std::to_string(err));
             return false;
         }
-        traceHandle_.store(static_cast<uint64_t>(hTrace));
-        sessionActive_.store(true);
+        traceHandle_.store(static_cast<uint64_t>(hTrace), std::memory_order_release);
+        sessionActive_.store(true, std::memory_order_release);
     }
 
-    if (stopRequested_.load(std::memory_order_acquire) || traceHandle_.load(std::memory_order_acquire) == 0) {
-        std::lock_guard<std::mutex> lock(lifecycleMutex_);
-        StopCurrentSessionLocked();
-        return false;
-    }
+    if (!stopRequested_.load(std::memory_order_acquire)) {
+        ProbeHealth h;
+        h.state = ProbeHealthState::Connected;
+        h.endpointLabel = "Private ETW";
+        h.statusKey = "Probe.Etw.Running";
+        h.lastSuccessEpochMs = CurrentUtcEpochMillis();
+        SetHealth(std::move(h));
 
-    ProbeHealth h;
-    h.state = ProbeHealthState::Connected;
-    h.endpointLabel = "Private ETW";
-    h.statusKey = "Probe.Etw.Running";
-    h.lastSuccessEpochMs = CurrentUtcEpochMillis();
-    SetHealth(std::move(h));
-
-    // ProcessTrace 期间持续持有本地 hTrace；仅当仍未请求停止时进入，Stop() 关闭会话会令 ProcessTrace 立即返回
-    TRACEHANDLE activeTrace = static_cast<TRACEHANDLE>(traceHandle_.load(std::memory_order_acquire));
-    if (activeTrace != 0 && activeTrace != INVALID_PROCESSTRACE_HANDLE && !stopRequested_.load(std::memory_order_acquire)) {
-        ProcessTrace(&activeTrace, 1, nullptr, nullptr);
+        ProcessTrace(&hTrace, 1, nullptr, nullptr);
     }
 
     {
         std::lock_guard<std::mutex> lock(lifecycleMutex_);
         StopCurrentSessionLocked();
     }
-    return true;
+    if (hTrace != 0 && hTrace != INVALID_PROCESSTRACE_HANDLE) {
+        CloseTrace(hTrace);
+        hTrace = INVALID_PROCESSTRACE_HANDLE;
+    }
+    traceHandle_.store(0, std::memory_order_release);
+    return !stopRequested_.load(std::memory_order_acquire);
 }
 
 void EtwNetworkProbe::RunSessionWatchdog() {
@@ -977,13 +988,14 @@ void EtwNetworkProbe::RunDnsSessionLoop() {
                     logFile.LoggerName = const_cast<LPWSTR>(kDnsSessionName);
                     logFile.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
                     logFile.EventRecordCallback = reinterpret_cast<PEVENT_RECORD_CALLBACK>(&EtwNetworkProbe::StaticDnsEventCallback);
+                    logFile.BufferCallback = reinterpret_cast<PEVENT_TRACE_BUFFER_CALLBACKW>(&EtwNetworkProbe::StaticBufferCallback);
                     logFile.Context = this;
                     hTrace = OpenTraceW(&logFile);
                     if (hTrace == INVALID_PROCESSTRACE_HANDLE) {
                         Logger::Warn("EtwNetworkProbe", "DNS-Client ETW OpenTraceW failed (" + std::to_string(GetLastError()) + "); stopping isolated DNS session.");
                         StopCurrentDnsSessionLocked();
                     } else {
-                        dnsTraceHandle_.store(static_cast<uint64_t>(hTrace));
+                        dnsTraceHandle_.store(static_cast<uint64_t>(hTrace), std::memory_order_release);
                         opened = true;
                     }
                 }
@@ -991,15 +1003,19 @@ void EtwNetworkProbe::RunDnsSessionLoop() {
         }
 
         if (opened) {
-            TRACEHANDLE activeDnsTrace = static_cast<TRACEHANDLE>(dnsTraceHandle_.load(std::memory_order_acquire));
-            if (activeDnsTrace != 0 && activeDnsTrace != INVALID_PROCESSTRACE_HANDLE && !stopRequested_.load(std::memory_order_acquire)) {
+            if (!stopRequested_.load(std::memory_order_acquire)) {
                 Logger::Info("EtwNetworkProbe", "DNS-Client ETW session active (Event 3008/3020).");
-                ProcessTrace(&activeDnsTrace, 1, nullptr, nullptr);
+                ProcessTrace(&hTrace, 1, nullptr, nullptr);
             }
             {
                 std::lock_guard<std::mutex> lock(dnsLifecycleMutex_);
                 StopCurrentDnsSessionLocked();
             }
+            if (hTrace != 0 && hTrace != INVALID_PROCESSTRACE_HANDLE) {
+                CloseTrace(hTrace);
+                hTrace = INVALID_PROCESSTRACE_HANDLE;
+            }
+            dnsTraceHandle_.store(0, std::memory_order_release);
         }
 
         if (stopRequested_.load()) break;
@@ -1082,14 +1098,19 @@ void EtwNetworkProbe::EmitLoop() {
         int64_t totalDown = 0, totalUp = 0;
         int64_t rawDown = 0, rawUp = 0;
         int64_t excludedBytes = 0;
+        std::string procName;
+        std::string procNormKey;
+        procName.reserve(64);
+        procNormKey.reserve(64);
+        bool capPrunedThisTick = false;
 
         for (const auto& [k, val] : window) {
             if (val.up <= 0 && val.down <= 0) continue;
             rawUp += val.up;
             rawDown += val.down;
 
-            std::string procName = ResolveProcessName(k.pid);
-            if (deduplicator_.ShouldExcludeEtwFlow(k.pid, procName, k.destIp, k.isIpv6 != 0, k.destPort)) {
+            ResolveProcessName(k.pid, procName, procNormKey);
+            if (deduplicator_.ShouldExcludeEtwFlowNormalized(k.pid, procNormKey, k.destIp, k.isIpv6 != 0, k.destPort)) {
                 excludedBytes += val.up + val.down;
                 continue;
             }
@@ -1108,12 +1129,29 @@ void EtwNetworkProbe::EmitLoop() {
             int inPort = isRemoteClientInbound ? static_cast<int>(k.localPort) : 0;
             int cKindInt = isRemoteClientInbound ? static_cast<int>(peerKind) : 0;
 
-            auto& cum = recentCumulative_[k];
-            bool isNewFlow = (cum.startedEpochSec == 0);
-            if (isNewFlow) cum.startedEpochSec = nowEpochSec;
-            cum.up += val.up;
-            cum.down += val.down;
-            cum.lastSeen = nowSteady;
+            CumulativeEntry localCum{};
+            CumulativeEntry* cumPtr = &localCum;
+            bool isNewFlow = false;
+            auto cumIt = recentCumulative_.find(k);
+            if (cumIt != recentCumulative_.end()) {
+                cumPtr = &cumIt->second;
+            } else {
+                if (recentCumulative_.size() >= kMaxRecentCumulative && !capPrunedThisTick) {
+                    PruneRecentCumulative(nowSteady, true);
+                    capPrunedThisTick = true;
+                }
+                if (recentCumulative_.size() < kMaxRecentCumulative) {
+                    cumPtr = &recentCumulative_[k];
+                }
+                isNewFlow = true;
+            }
+            if (cumPtr->startedEpochSec == 0) {
+                cumPtr->startedEpochSec = nowEpochSec;
+                isNewFlow = true;
+            }
+            cumPtr->up += val.up;
+            cumPtr->down += val.down;
+            cumPtr->lastSeen = nowSteady;
 
             const char* protoStr = k.isUdp ? "UDP" : "TCP";
             TrafficDelta td;
@@ -1158,7 +1196,7 @@ void EtwNetworkProbe::EmitLoop() {
             LiveConnectionRow lr;
             lr.source = "etw";
             lr.trafficType = "SYSTEM";
-            lr.process = std::move(procName);
+            lr.process = procName;
             lr.host = ipText;
             lr.destIp = std::move(ipText);
             lr.destPort = static_cast<int>(k.destPort);
@@ -1170,21 +1208,18 @@ void EtwNetworkProbe::EmitLoop() {
             lr.rule = "ETW-Kernel";
             lr.outbound = "SYSTEM";
             lr.chainSummary = "SYSTEM";
-            lr.startedEpochSec = cum.startedEpochSec;
-            lr.uploadBytes = cum.up;
-            lr.downloadBytes = cum.down;
+            lr.startedEpochSec = cumPtr->startedEpochSec;
+            lr.uploadBytes = cumPtr->up;
+            lr.downloadBytes = cumPtr->down;
             lr.uploadRateBps = static_cast<int64_t>(static_cast<double>(val.up) / elapsedSec);
             lr.downloadRateBps = static_cast<int64_t>(static_cast<double>(val.down) / elapsedSec);
             snap.liveConnections.push_back(std::move(lr));
         }
         window.clear();
 
-        if (recentCumulative_.size() > 600 || (tickCounter % 10 == 0 && !recentCumulative_.empty())) {
-            auto cutoff = nowSteady - std::chrono::seconds(30);
-            for (auto it = recentCumulative_.begin(); it != recentCumulative_.end();) {
-                if (it->second.lastSeen < cutoff) it = recentCumulative_.erase(it);
-                else ++it;
-            }
+        if (recentCumulative_.size() > kMaxRecentCumulative ||
+            (tickCounter % 10 == 0 && !recentCumulative_.empty())) {
+            PruneRecentCumulative(nowSteady, recentCumulative_.size() > kMaxRecentCumulative);
         }
 
         ProbeHealth h;

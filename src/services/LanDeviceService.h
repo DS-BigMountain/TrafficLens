@@ -41,12 +41,6 @@ public:
     // 查询设备档案（若尚未解析主机名则自动加入异步解析队列）
     static LanDeviceInfo LookupDevice(std::string_view rawIp);
 
-    // 返回当前通过系统邻居表发现的全部活跃热点与局域网设备（含未经过代理的热点在线终端）
-    static std::vector<LanDeviceInfo> ListActiveRemoteDevices();
-
-    // 返回当前已通过邻居表发现的热点在线设备数量
-    static int CountActiveHotspotDevices();
-
     // 供 UI 展示的来源客户端摘要（例如 "热点 · 192.168.137.42 (iPhone)" 或 "本机"）
     static std::string FormatClientDisplay(std::string_view rawIp, bool includeMac = false);
 

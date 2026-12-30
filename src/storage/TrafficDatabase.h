@@ -4,11 +4,13 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 struct sqlite3;
+struct sqlite3_stmt;
 
 namespace tl {
 
@@ -20,14 +22,17 @@ public:
     TrafficDatabase(const TrafficDatabase&) = delete;
     TrafficDatabase& operator=(const TrafficDatabase&) = delete;
 
-    const std::wstring& DbPath() const { return dbPath_; }
     bool IsHealthy() const;
     bool RecoveredFromCorruption() const { return recoveredFromCorruption_; }
 
     bool FlushBatch(
         const std::unordered_map<TrafficBucketKey, TrafficMetrics, TrafficBucketKeyHash>& batch,
         const std::vector<ConnectionEventRow>& events,
-        const std::string& nowText);
+        const std::string& nowText,
+        std::function<void()> onCommitted = {});
+
+    std::shared_lock<std::shared_mutex> AcquireReadSnapshotGuard() const;
+    void InterruptQueries() const;
 
     std::vector<ConnectionEventRow> QueryConnectionEventsEpoch(
         std::optional<int64_t> startEpoch,
@@ -99,33 +104,7 @@ public:
         const DrillFilter& drill = {},
         int limit = 16) const;
 
-    // 兼容旧字符串桶接口（供平滑过渡）
-    OverviewStats GetOverview(
-        const std::optional<std::string>& startBucket,
-        const std::optional<std::string>& endBucket = std::nullopt) const;
-
-    std::vector<AggregateRow> QueryTopByDimension(
-        const std::string& dimension,
-        const std::optional<std::string>& startBucket,
-        const std::string& scope,
-        const std::string& searchKeyword,
-        int limit = 50,
-        const std::optional<std::string>& endBucket = std::nullopt) const;
-
-    std::vector<ProcessTreeNode> QueryProcessTree(
-        const std::optional<std::string>& startBucket,
-        const std::string& scope,
-        const std::string& searchKeyword = {},
-        int limit = 20,
-        const std::optional<std::string>& endBucket = std::nullopt) const;
-
-    std::vector<DetailedFlowRow> QueryDetailedFlows(
-        const std::optional<std::string>& startBucket,
-        const std::string& scope,
-        const std::optional<std::string>& endBucket = std::nullopt) const;
-
     int DeleteBeforeEpoch(int64_t cutoffEpoch, bool incrementalVacuum = true);
-    int DeleteBefore(const std::string& cutoffBucket, bool vacuum = false);
     void ClearAllData();
 
     DbStats GetDbStats() const;
@@ -135,14 +114,6 @@ public:
     std::unordered_map<std::string, std::string> LoadProcessPaths() const;
     void SaveProcessPaths(const std::unordered_map<std::string, std::string>& paths);
 
-    bool ExportCsv(
-        const std::wstring& filePath,
-        const std::optional<std::string>& startBucket,
-        const std::optional<std::string>& endBucket,
-        const std::string& scope,
-        const std::vector<WatchRule>& watchRules = {},
-        const std::unordered_map<std::string, std::string>& extraProcessPaths = {}) const;
-
     static void FormatOutboundDistribution(
         std::vector<std::pair<std::string, int64_t>>& items,
         int64_t rowTotal,
@@ -150,11 +121,29 @@ public:
         std::string& outTooltip);
 
 private:
+    enum class DimTable : size_t {
+        Process = 0,
+        Host = 1,
+        Rule = 2,
+        Outbound = 3,
+        SourceIp = 4,
+        InboundType = 5,
+        Count = 6
+    };
+    static constexpr size_t kDimTableCount = static_cast<size_t>(DimTable::Count);
+
     std::wstring dbPath_;
     std::string dbPathUtf8_;
     mutable std::mutex dbMutex_;
+    mutable std::shared_mutex commitBarrier_;
+    mutable std::mutex queryMutex_;
+    mutable std::mutex queryHandleMutex_;
     sqlite3* db_ = nullptr;
+    sqlite3* queryDb_ = nullptr;
     bool recoveredFromCorruption_ = false;
+
+    sqlite3_stmt* dimInsertStmts_[kDimTableCount] = {};
+    sqlite3_stmt* dimSelectStmts_[kDimTableCount] = {};
 
     mutable std::unordered_map<std::string, int64_t> dimProcCache_;
     mutable std::unordered_map<std::string, int64_t> dimHostCache_;
@@ -164,16 +153,25 @@ private:
     mutable std::unordered_map<std::string, int64_t> dimInTypeCache_;
 
     void OpenAndInitializeLocked();
+    bool ApplyPragmasLocked();
+    int GetSchemaVersionLocked();
+    int GetAutoVacuumModeLocked();
+    bool InitializeSchemaAndCachesLocked(bool ensureAutoVacuumIfV5 = false);
+    void OpenQueryDbUnderLocks();
+    void CloseQueryDbUnderLocks();
+    void PrepareDimStmtsLocked();
+    void FinalizeDimStmtsLocked();
     int CheckIntegrityLocked(); // 1=ok, 0=corrupt, -1=transient error/busy
     void QuarantineCorruptDbLocked();
     void PruneOrphanDimensionsLocked();
-    void CreateV3TablesLocked();
-    void MigrateFromV1IfNeededLocked();
-    void MigrateFromV2IfNeededLocked();
-    void MigrateToV4IfNeededLocked();
+    bool CreateV3TablesLocked();
+    bool MigrateFromV1IfNeededLocked();
+    bool MigrateFromV2IfNeededLocked();
+    bool MigrateToV4IfNeededLocked();
+    bool MigrateToV5IfNeededLocked();
     void LoadDimCachesLocked();
     int64_t GetOrCreateDimIdLocked(
-        const char* table,
+        DimTable dim,
         std::unordered_map<std::string, int64_t>& cache,
         const std::string& value);
 

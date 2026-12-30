@@ -20,6 +20,7 @@ namespace tl {
 class DualDeduplicator {
 public:
     using RedirectedPortPredicate = std::function<bool(bool isUdp, bool isIpv6, uint16_t localPort)>;
+    using RawRedirectedPortFn = bool(*)(void* ctx, bool isUdp, bool isIpv6, uint16_t localPort) noexcept;
 
     DualDeduplicator();
 
@@ -29,6 +30,7 @@ public:
     void SetProxyConnected(bool connected);
     void SetOptions(bool enableDedup, bool ignoreLan);
     void SetRedirectedPortPredicate(RedirectedPortPredicate predicate);
+    void SetRedirectedPortCallback(RawRedirectedPortFn fn, void* ctx);
 
     uint32_t ActiveProxyPid() const { return activeProxyPid_.load(std::memory_order_relaxed); }
     bool IsProxyConnected() const { return proxyConnected_.load(std::memory_order_relaxed); }
@@ -42,6 +44,13 @@ public:
     bool ShouldExcludeEtwFlow(
         uint32_t pid,
         const std::string& processName,
+        const std::array<uint8_t, 16>& destIpBytes,
+        bool isIpv6,
+        int destPort) const;
+
+    bool ShouldExcludeEtwFlowNormalized(
+        uint32_t pid,
+        const std::string& lowerNormalizedProcName,
         const std::array<uint8_t, 16>& destIpBytes,
         bool isIpv6,
         int destPort) const;
@@ -67,12 +76,23 @@ private:
     std::atomic<bool> dedupEnabled_{ true };
     std::atomic<bool> ignoreLan_{ false };
 
+    std::atomic<bool> rawPredActive_{ false };
+    std::atomic<bool> hasStdPred_{ false };
+    mutable std::atomic<uint32_t> predInFlight_{ 0 };
+    std::atomic<RawRedirectedPortFn> rawPredFn_{ nullptr };
+    std::atomic<void*> rawPredCtx_{ nullptr };
+
     mutable std::mutex mutex_;
     std::unordered_set<std::string> excludedProcessNames_;
     std::vector<TunSubnetV4> tunSubnetsV4_;
     std::vector<TunSubnetV6> tunSubnetsV6_;
     RedirectedPortPredicate redirectedPortPred_;
     std::chrono::steady_clock::time_point lastTunRefresh_{};
+
+    bool MatchesExcludedProcOrTun(
+        const std::string& lowerNormalizedProcName,
+        const std::array<uint8_t, 16>& destIpBytes,
+        bool isIpv6) const;
 };
 
 } // namespace tl

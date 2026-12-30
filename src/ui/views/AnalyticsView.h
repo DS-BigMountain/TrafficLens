@@ -29,12 +29,10 @@ public:
     void SaveColumnWidths() const;
 
     void RequestDbRefresh(bool isPeriodicPoll = false);
-    void RefreshLive();
     void InspectExternalDrill(const DrillFilter& drill);
     void FocusSearch();
     bool HandleEscape();
     bool HandleReturnKey();
-    bool HandleCopyKey();
     bool HandleTimer(UINT_PTR timerId);
 
     void Paint(HDC hdc, Gdiplus::Graphics& g);
@@ -47,7 +45,6 @@ public:
     bool HandleLButtonUp();
     void HandleCaptureLost();
     bool HandleLButtonDblClk(POINT pt);
-    bool HandleRButtonDown(POINT pt);
     bool HandleMouseWheel(POINT clientPt, int wheelDelta);
     bool HandleSetCursor(POINT clientPt);
 
@@ -131,6 +128,22 @@ private:
         std::vector<ConnectionEventRow> recentEvents;
     };
 
+    struct TimelineCardLayout {
+        bool isErr = false;
+        bool isRej = false;
+        bool isHist = false;
+        std::wstring flowFull;
+        std::vector<std::wstring> flowLines;
+        bool flowTrunc = false;
+        std::wstring routeFull;
+        std::vector<std::wstring> routeLines;
+        bool routeTrunc = false;
+        std::wstring errFull;
+        std::vector<std::wstring> errLines;
+        bool errTrunc = false;
+        int cardH = 0;
+    };
+
     ViewHost& host_;
     bool visible_ = false;
     RECT bounds_{};
@@ -138,7 +151,6 @@ private:
     HWND lv_ = nullptr;
     HWND lvRoute_ = nullptr;
     HWND editSearch_ = nullptr;
-    bool hasSavedCols_ = false;
     bool suppressSearchChange_ = false;
     bool suppressLvNotify_ = false;
 
@@ -152,7 +164,7 @@ private:
     RECT rcTimelineScrollThumb_{};
     RECT rcInspectorCard_{};
     RECT rcDimDock_{};
-    RECT rcDimBtns_[8]{};
+    RECT rcDimBtns_[7]{};
     RECT rcTreeBtn_{};
     RECT rcFlatBtn_{};
     RECT rcLimitBtn_{};
@@ -163,54 +175,6 @@ private:
     std::vector<FilterChip> chips_;
     RECT rcActionBar_{};
     RECT rcRowActions_[4]{}; // 0=Drill, 1=Rule, 2=Watch, 3=Folder（位于左半区底部，明确作用于左侧选中项）
-
-    struct LogWrappedLine {
-        size_t start = 0;
-        size_t end = 0;
-    };
-
-    struct LogTextPos {
-        int row = -1;
-        size_t offset = 0;
-        bool IsValid() const { return row >= 0; }
-        bool operator==(const LogTextPos& o) const { return row == o.row && offset == o.offset; }
-        bool operator!=(const LogTextPos& o) const { return !(*this == o); }
-        bool operator<(const LogTextPos& o) const { return (row != o.row) ? (row < o.row) : (offset < o.offset); }
-    };
-
-    // 统一日志模式几何与滚动缓存
-    RECT rcLogLevelDock_{};
-    RECT rcLogLevelBtns_[5]{}; // ALL, DEBUG, INFO, WARNING, ERROR
-    RECT rcLogPauseBtn_{};
-    RECT rcLogOrderBtn_{};
-    RECT rcLogRestoreBtn_{};
-    RECT rcLogClearBtn_{};
-    RECT rcLogsViewport_{};
-    RECT rcLogsScrollTrack_{};
-    RECT rcLogsScrollThumb_{};
-    int logsScrollY_ = 0;
-    int logsContentH_ = 0;
-    int logLayoutWidth_ = 0;
-    int logLineH_ = 18;
-    int logHeaderH_ = 21;
-    int logPadTop_ = 7;
-    int hoveredLogLevel_ = -1;
-    int hoveredLogBtn_ = -1; // 0=pause, 1=order, 2=restore, 3=clear
-    int hoveredLogRow_ = -1;
-    int selectedLogRow_ = -1;
-    bool draggingLogThumb_ = false;
-    int dragLogThumbOffsetY_ = 0;
-    bool draggingLogText_ = false;
-    bool logsLockedByClick_ = false;
-    bool logsHasPendingUpdates_ = false;
-    LogTextPos logSelAnchor_{};
-    LogTextPos logSelCaret_{};
-    uint64_t lastFetchedLogSeq_ = 0;
-    std::vector<ProxyLogEntry> logEntries_;
-    std::vector<std::wstring> logRowTextsW_;
-    std::vector<std::vector<LogWrappedLine>> logRowLines_;
-    std::vector<int> logRowTops_;
-    std::vector<int> logRowHeights_;
 
     // 右上子模块时间线滚动与命中状态
     int timelineScrollY_ = 0;
@@ -237,25 +201,32 @@ private:
     int dataDim_ = 0;
     uint64_t refreshGen_ = 0;
     std::shared_ptr<std::atomic<uint64_t>> latestRefreshGen_ = std::make_shared<std::atomic<uint64_t>>(0);
+    uint64_t inspectorGen_ = 0;
+    std::shared_ptr<std::atomic<uint64_t>> latestInspectorGen_ = std::make_shared<std::atomic<uint64_t>>(0);
     bool pendingSidePanelRefresh_ = true;
     bool pendingInspectorFetch_ = false;
     std::vector<AggregateRow> flatRows_;
     int64_t flatMaxTotalBytes_ = 1;
     int64_t flatMaxEventCount_ = 1;
     std::vector<ProcessTreeNode> treeNodes_;
+    int64_t treeMaxTotalBytes_ = 1;
+    int64_t treeMaxEventCount_ = 1;
     std::vector<FlatTreeItem> visibleTreeItems_;
     std::vector<std::string> rowKeys_;
     std::vector<AggregateRow> topOutbounds_;
-    std::vector<AggregateRow> topHosts_;
-    std::vector<AggregateRow> globalInbounds_;
-    std::vector<ConnectionEventRow> globalRecentEvents_;
+    int64_t routeMaxTotalBytes_ = 1;
+    int64_t routeMaxEventCount_ = 1;
     std::vector<std::string> routeKeys_;
+    uint64_t timelineEventsVersion_ = 0;
+    uint64_t cachedTimelineVersion_ = 0;
+    int cachedTimelineInnerW_ = 0;
+    UINT cachedTimelineDpi_ = 0;
+    std::vector<TimelineCardLayout> cachedTimelineLayouts_;
     LeftRowSelection leftSel_{};
     InspectorData inspector_{};
     std::wstring dispBuf_;
 
     bool IsTreeActive() const;
-    bool IsLogsMode() const;
     int CurrentLimitValue() const;
     std::string CurrentDimensionKey() const;
     std::vector<std::wstring> ActiveHighlightKeywordsW() const;
@@ -264,26 +235,6 @@ private:
     void SyncSearchBoxFromDrill();
     void CommitSearchToFilterChip(bool forceRefresh);
     void ClearSearchInputOnly();
-    void RequestLogsRefresh(bool preserveScroll = true, bool isLiveAutoPoll = false, bool forceOverview = false);
-    void RebuildLogRowLayout();
-    void ClampLogsScroll();
-    bool IsLogsAtNewestEdge() const;
-    bool IsLogsAutoUpdateHeld() const;
-    void UnlockLogsLiveAndCatchUp();
-    void ClearLogTextSelection();
-    bool HasLogTextSelection() const;
-    std::wstring GetSelectedLogTextW() const;
-    LogTextPos HitTestLogTextPos(POINT pt) const;
-    void SelectLogWordAt(POINT pt);
-    void CopyLogSelectionToClipboard();
-    int HitTestLogRow(POINT pt) const;
-    RowActionTarget BuildLogRowTarget(int idx) const;
-    void ShowLogRowContextMenu(int idx, POINT screenPt);
-    void CopyLogEntryToClipboard(const ProxyLogEntry& e);
-    void CopyLogRowToClipboard(int idx);
-    void PaintLogsToolbar(HDC hdc, Gdiplus::Graphics& g);
-    void PaintLogsViewport(HDC hdc, Gdiplus::Graphics& g);
-    void PaintLogsActionBar(HDC hdc, Gdiplus::Graphics& g);
     void LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& outEditMoved, bool& outLvMoved, bool& outRouteMoved);
     void RelayoutAndRepaintMaster(bool forceEditRedraw = false, bool forceHeaderRedraw = false);
     void RequestDbRefreshInternal(bool includeSidePanels);
@@ -301,7 +252,9 @@ private:
     void RebuildVisibleTreeItems();
     void SortCurrentData();
     void SyncListView();
+    void RecomputeRouteMaxMetrics();
     void SyncRouteList();
+    void ClearInspectorState();
     void RebuildBreadcrumbChips(HDC hdc);
     void ShowLimitPopupMenu();
     void ClearLeftSelection();

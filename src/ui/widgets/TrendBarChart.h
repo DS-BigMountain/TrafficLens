@@ -22,7 +22,8 @@ public:
         const std::vector<HourlyTrendPoint>& points,
         const UiResources& res,
         int hoveredIndex,
-        std::vector<BarHit>& outHits);
+        std::vector<BarHit>& outHits,
+        bool hourlyGranularity = false);
 
     static int HitTest(const std::vector<BarHit>& hits, POINT pt);
 };

@@ -20,6 +20,25 @@ public:
     bool ExportConfigToFile(const AppConfig& config, const std::wstring& filePath, bool includeSecret = false) const;
     bool ImportConfigFromFile(const std::wstring& filePath, AppConfig& outConfig) const;
 
+    struct ProcessProxyImportResult {
+        size_t groupCount = 0;
+        size_t ruleCount = 0;
+        std::string lastGroupId;
+    };
+
+    static bool ExportProcessProxyGroupsJson(
+        const ProcessProxyConfig& config,
+        const std::vector<std::string>& groupIds,
+        const std::string& defaultGroupName,
+        std::string& outJson);
+
+    static bool ImportProcessProxyGroupsJson(
+        const std::string& jsonText,
+        const std::string& defaultGroupName,
+        int activeSocksPort,
+        ProcessProxyConfig& inOutConfig,
+        ProcessProxyImportResult& outResult);
+
 private:
     std::wstring dataDir_;
     std::wstring configPath_;

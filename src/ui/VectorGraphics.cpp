@@ -1,6 +1,6 @@
 #include "VectorGraphics.h"
+#include "widgets/HoverTooltip.h"
 #include "../common/Types.h"
-#include <uxtheme.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -96,41 +96,6 @@ void DrawVectorIcon(
     float cy = y + size * 0.5f;
 
     switch (icon) {
-        case VectorIconId::Logo: {
-            const auto& acc = ThemeManager::Accent();
-            COLORREF fgCol = RGB(255, 255, 255);
-            Gdiplus::GraphicsPath bg;
-            AddRoundRectPath(bg, x, y, size, size, size * 0.24f);
-            Gdiplus::SolidBrush bgBr(ToGpColor(acc.base));
-            g.FillPath(&bgBr, &bg);
-            Gdiplus::Pen wp(ToGpColor(fgCol), size * 0.11f);
-            g.DrawEllipse(&wp, x + size * 0.24f, y + size * 0.24f, size * 0.52f, size * 0.52f);
-            Gdiplus::SolidBrush wb(ToGpColor(fgCol));
-            g.FillEllipse(&wb, cx - size * 0.10f, cy - size * 0.10f, size * 0.20f, size * 0.20f);
-            break;
-        }
-        case VectorIconId::Overview: {
-            float cell = size * 0.36f;
-            float gap = size * 0.14f;
-            float ox = x + (size - (cell * 2 + gap)) * 0.5f;
-            float oy = y + (size - (cell * 2 + gap)) * 0.5f;
-            for (int r = 0; r < 2; ++r) {
-                for (int c = 0; c < 2; ++c) {
-                    Gdiplus::GraphicsPath p;
-                    AddRoundRectPath(p, ox + c * (cell + gap), oy + r * (cell + gap), cell, cell, size * 0.10f);
-                    g.DrawPath(&pen, &p);
-                }
-            }
-            break;
-        }
-        case VectorIconId::Audit: {
-            float b = y + size * 0.85f;
-            g.DrawLine(&pen, x + size * 0.22f, b, x + size * 0.22f, y + size * 0.50f);
-            g.DrawLine(&pen, cx,               b, cx,               y + size * 0.20f);
-            g.DrawLine(&pen, x + size * 0.78f, b, x + size * 0.78f, y + size * 0.36f);
-            break;
-        }
-        case VectorIconId::Live:
         case VectorIconId::Activity: {
             Gdiplus::PointF pts[6] = {
                 { x + size * 0.08f, cy },
@@ -141,37 +106,6 @@ void DrawVectorIcon(
                 { x + size * 0.92f, cy }
             };
             g.DrawLines(&pen, pts, 6);
-            break;
-        }
-        case VectorIconId::Watchlist: {
-            g.DrawEllipse(&pen, x + size * 0.20f, y + size * 0.20f, size * 0.60f, size * 0.60f);
-            g.DrawLine(&pen, cx, y + size * 0.06f, cx, y + size * 0.24f);
-            g.DrawLine(&pen, cx, y + size * 0.76f, cx, y + size * 0.94f);
-            g.DrawLine(&pen, x + size * 0.06f, cy, x + size * 0.24f, cy);
-            g.DrawLine(&pen, x + size * 0.76f, cy, x + size * 0.94f, cy);
-            g.FillEllipse(&br, cx - size * 0.09f, cy - size * 0.09f, size * 0.18f, size * 0.18f);
-            break;
-        }
-        case VectorIconId::Redirect: {
-            // 分流转发图标：主干分叉指向两条出站箭头
-            g.DrawLine(&pen, x + size * 0.12f, cy, x + size * 0.44f, cy);
-            g.DrawLine(&pen, x + size * 0.44f, cy, x + size * 0.84f, y + size * 0.24f);
-            g.DrawLine(&pen, x + size * 0.44f, cy, x + size * 0.84f, y + size * 0.76f);
-            g.DrawLine(&pen, x + size * 0.64f, y + size * 0.22f, x + size * 0.86f, y + size * 0.23f);
-            g.DrawLine(&pen, x + size * 0.86f, y + size * 0.23f, x + size * 0.80f, y + size * 0.43f);
-            g.DrawLine(&pen, x + size * 0.64f, y + size * 0.78f, x + size * 0.86f, y + size * 0.77f);
-            g.DrawLine(&pen, x + size * 0.86f, y + size * 0.77f, x + size * 0.80f, y + size * 0.57f);
-            break;
-        }
-        case VectorIconId::Settings: {
-            g.DrawEllipse(&pen, x + size * 0.31f, y + size * 0.31f, size * 0.38f, size * 0.38f);
-            for (int i = 0; i < 6; ++i) {
-                float ang = static_cast<float>(i) * 1.0471975f;
-                float r1 = size * 0.33f;
-                float r2 = size * 0.46f;
-                g.DrawLine(&pen, cx + std::cos(ang) * r1, cy + std::sin(ang) * r1,
-                                 cx + std::cos(ang) * r2, cy + std::sin(ang) * r2);
-            }
             break;
         }
         case VectorIconId::Refresh:
@@ -223,57 +157,15 @@ void DrawVectorIcon(
             g.DrawLines(&pen, tray, 4);
             break;
         }
-        case VectorIconId::DownArrow: {
-            g.DrawLine(&pen, cx, y + size * 0.16f, cx, y + size * 0.82f);
+        case VectorIconId::BackToTop: {
+            g.DrawLine(&pen, x + size * 0.20f, y + size * 0.17f, x + size * 0.80f, y + size * 0.17f);
+            g.DrawLine(&pen, cx, y + size * 0.86f, cx, y + size * 0.36f);
             Gdiplus::PointF ah[3] = {
-                { cx - size * 0.25f, y + size * 0.56f },
-                { cx,                y + size * 0.84f },
-                { cx + size * 0.25f, y + size * 0.56f }
+                { cx - size * 0.24f, y + size * 0.58f },
+                { cx,                y + size * 0.34f },
+                { cx + size * 0.24f, y + size * 0.58f }
             };
             g.DrawLines(&pen, ah, 3);
-            break;
-        }
-        case VectorIconId::UpArrow: {
-            g.DrawLine(&pen, cx, y + size * 0.84f, cx, y + size * 0.18f);
-            Gdiplus::PointF ah[3] = {
-                { cx - size * 0.25f, y + size * 0.44f },
-                { cx,                y + size * 0.16f },
-                { cx + size * 0.25f, y + size * 0.44f }
-            };
-            g.DrawLines(&pen, ah, 3);
-            break;
-        }
-        case VectorIconId::Globe: {
-            g.DrawEllipse(&pen, x + size * 0.12f, y + size * 0.12f, size * 0.76f, size * 0.76f);
-            g.DrawEllipse(&pen, x + size * 0.32f, y + size * 0.12f, size * 0.36f, size * 0.76f);
-            g.DrawLine(&pen, x + size * 0.14f, cy, x + size * 0.86f, cy);
-            break;
-        }
-        case VectorIconId::Direct: {
-            g.DrawLine(&pen, x + size * 0.16f, cy, x + size * 0.82f, cy);
-            Gdiplus::PointF ah[3] = {
-                { x + size * 0.56f, cy - size * 0.24f },
-                { x + size * 0.84f, cy },
-                { x + size * 0.56f, cy + size * 0.24f }
-            };
-            g.DrawLines(&pen, ah, 3);
-            break;
-        }
-        case VectorIconId::Layers: {
-            Gdiplus::PointF top[5] = {
-                { cx, y + size * 0.14f },
-                { x + size * 0.88f, y + size * 0.36f },
-                { cx, y + size * 0.58f },
-                { x + size * 0.12f, y + size * 0.36f },
-                { cx, y + size * 0.14f }
-            };
-            g.DrawLines(&pen, top, 5);
-            Gdiplus::PointF mid[3] = {
-                { x + size * 0.14f, y + size * 0.58f },
-                { cx, y + size * 0.78f },
-                { x + size * 0.86f, y + size * 0.58f }
-            };
-            g.DrawLines(&pen, mid, 3);
             break;
         }
         case VectorIconId::Search: {
@@ -344,18 +236,6 @@ void DrawVectorIcon(
             AddRoundRectPath(p, x + size * 0.24f, y + size * 0.36f, size * 0.52f, size * 0.30f, size * 0.12f);
             g.DrawPath(&pen, &p);
             g.DrawLine(&pen, cx, y + size * 0.66f, cx, y + size * 0.88f);
-            break;
-        }
-        case VectorIconId::Database: {
-            g.DrawEllipse(&pen, x + size * 0.18f, y + size * 0.14f, size * 0.64f, size * 0.24f);
-            g.DrawLine(&pen, x + size * 0.18f, y + size * 0.26f, x + size * 0.18f, y + size * 0.74f);
-            g.DrawLine(&pen, x + size * 0.82f, y + size * 0.26f, x + size * 0.82f, y + size * 0.74f);
-            g.DrawArc(&pen, x + size * 0.18f, y + size * 0.62f, size * 0.64f, size * 0.24f, 0.0f, 180.0f);
-            break;
-        }
-        case VectorIconId::Appearance: {
-            g.DrawEllipse(&pen, x + size * 0.14f, y + size * 0.14f, size * 0.72f, size * 0.72f);
-            g.FillPie(&br, x + size * 0.22f, y + size * 0.22f, size * 0.56f, size * 0.56f, -90.0f, 180.0f);
             break;
         }
         case VectorIconId::Shield: {
@@ -437,35 +317,10 @@ void DrawVectorIcon(
             g.FillEllipse(&br, cx - size * 0.06f, y + size * 0.70f, size * 0.12f, size * 0.12f);
             break;
         }
-        case VectorIconId::Filter: {
-            Gdiplus::PointF pts[6] = {
-                { x + size * 0.14f, y + size * 0.20f },
-                { x + size * 0.86f, y + size * 0.20f },
-                { x + size * 0.58f, y + size * 0.54f },
-                { x + size * 0.58f, y + size * 0.84f },
-                { x + size * 0.42f, y + size * 0.76f },
-                { x + size * 0.42f, y + size * 0.54f }
-            };
-            g.DrawPolygon(&pen, pts, 6);
-            break;
-        }
         case VectorIconId::Eye: {
             g.DrawArc(&pen, x + size * 0.10f, y + size * 0.26f, size * 0.80f, size * 0.48f, 180.0f, 180.0f);
             g.DrawArc(&pen, x + size * 0.10f, y + size * 0.26f, size * 0.80f, size * 0.48f, 0.0f, 180.0f);
             g.FillEllipse(&br, cx - size * 0.12f, cy - size * 0.12f, size * 0.24f, size * 0.24f);
-            break;
-        }
-        case VectorIconId::Terminal: {
-            Gdiplus::GraphicsPath p;
-            AddRoundRectPath(p, x + size * 0.12f, y + size * 0.16f, size * 0.76f, size * 0.68f, size * 0.12f);
-            g.DrawPath(&pen, &p);
-            Gdiplus::PointF chev[3] = {
-                { x + size * 0.28f, y + size * 0.36f },
-                { x + size * 0.44f, cy },
-                { x + size * 0.28f, y + size * 0.64f }
-            };
-            g.DrawLines(&pen, chev, 3);
-            g.DrawLine(&pen, x + size * 0.52f, y + size * 0.62f, x + size * 0.72f, y + size * 0.62f);
             break;
         }
         default:
@@ -563,115 +418,25 @@ void DrawTrafficPillAA(HDC hdc, const RECT& cellRc, const std::string& type, HFO
     const auto& th = ThemeManager::Colors();
     const auto& acc = ThemeManager::Accent();
 
-    // 极简空心描边胶囊：内部统统留空，仅保留语义细描边与文字
-    COLORREF border = BlendRgb(acc.base, th.bgSurface, th.isDark ? 0.35 : 0.45);
     COLORREF fg = acc.base;
     if (type == "DIRECT") {
-        border = th.successBorder;
         fg = th.successFg;
     } else if (type == "SYSTEM") {
-        border = th.borderStrong;
         fg = th.textSecondary;
     } else if (type == "REJECT" || type == "REJECT-DROP") {
-        border = th.dangerBorder;
         fg = th.dangerFg;
     }
 
     std::wstring label = Utf8ToWide(type);
+    int padX = MulDiv(8, static_cast<int>(dpi), 96);
+    RECT txtRc{ cellRc.left + padX, cellRc.top, cellRc.right - padX, cellRc.bottom };
+    if (txtRc.right <= txtRc.left) return;
+
     HGDIOBJ oldFont = SelectObject(hdc, badgeFont);
-    SIZE sz{};
-    GetTextExtentPoint32W(hdc, label.c_str(), static_cast<int>(label.size()), &sz);
-    SelectObject(hdc, oldFont);
-
-    float sf = static_cast<float>(dpi) / 96.0f;
-    int padX = MulDiv(10, static_cast<int>(dpi), 96);
-    int pillW = sz.cx + padX * 2;
-    int pillH = MulDiv(25, static_cast<int>(dpi), 96);
-    int left = cellRc.left + MulDiv(6, static_cast<int>(dpi), 96);
-    int top = cellRc.top + ((cellRc.bottom - cellRc.top) - pillH) / 2;
-    RECT pillRc{ left, top, std::min<LONG>(left + pillW, cellRc.right - MulDiv(4, static_cast<int>(dpi), 96)), top + pillH };
-    if (pillRc.right <= pillRc.left) return;
-
-    {
-        Gdiplus::Graphics g(hdc);
-        g.SetClip(Gdiplus::Rect(cellRc.left, cellRc.top, cellRc.right - cellRc.left, cellRc.bottom - cellRc.top));
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        DrawRoundRectAA(g, pillRc, 4.0f * sf, Gdiplus::Color(0, 0, 0, 0), ToGpColor(border), 1.0f);
-    }
-
-    oldFont = SelectObject(hdc, badgeFont);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, fg);
-    DrawTextW(hdc, label.c_str(), -1, &pillRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DrawTextW(hdc, label.c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     SelectObject(hdc, oldFont);
-}
-
-void DrawUsageBarCellAA(HDC hdc, const RECT& cellRc, double ratio01, const std::wstring& bytesText, COLORREF cStart, COLORREF cEnd, HFONT textFont, UINT dpi) {
-    if (cellRc.right <= cellRc.left || cellRc.bottom <= cellRc.top) return;
-    const auto& th = ThemeManager::Colors();
-    float sf = static_cast<float>(dpi) / 96.0f;
-    int padX = MulDiv(8, static_cast<int>(dpi), 96);
-    int gap = MulDiv(8, static_cast<int>(dpi), 96);
-    int barH = MulDiv(6, static_cast<int>(dpi), 96);
-    int availW = cellRc.right - cellRc.left - padX * 2;
-    if (availW <= 4) return;
-
-    // 优先保证右侧数值区宽度充足（使用 DrawTextW DT_CALCRECT 精确度量含中文字体回退后的真实宽度）
-    int textReserve = 0;
-    int minBarW = MulDiv(20, static_cast<int>(dpi), 96);
-    if (!bytesText.empty()) {
-        HGDIOBJ of = SelectObject(hdc, textFont);
-        RECT calcRc{ 0, 0, 0, 0 };
-        DrawTextW(hdc, bytesText.c_str(), -1, &calcRc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(hdc, of);
-        int desiredTextW = static_cast<int>(calcRc.right - calcRc.left) + MulDiv(6, static_cast<int>(dpi), 96);
-        int baselineW = std::max<int>(MulDiv(76, static_cast<int>(dpi), 96), desiredTextW);
-        if (baselineW + gap + minBarW <= availW) textReserve = baselineW;
-        else if (desiredTextW + gap + minBarW <= availW) textReserve = desiredTextW;
-        else textReserve = availW;
-    }
-
-    int barW = bytesText.empty() ? availW : (availW - textReserve - gap);
-    if (barW >= minBarW) {
-        barW = std::min<int>(barW, MulDiv(180, static_cast<int>(dpi), 96));
-        int barY = cellRc.top + ((cellRc.bottom - cellRc.top) - barH) / 2;
-        RECT trackRc{ cellRc.left + padX, barY, cellRc.left + padX + barW, barY + barH };
-
-        Gdiplus::Graphics g(hdc);
-        g.SetClip(Gdiplus::Rect(cellRc.left, cellRc.top, cellRc.right - cellRc.left, cellRc.bottom - cellRc.top));
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        DrawRoundRectAA(g, trackRc, 3.0f * sf, ToGpColor(th.bgDockTrack), ToGpColor(th.bgDockTrack, 0), 0.0f);
-
-        double clamped = std::clamp(ratio01, 0.0, 1.0);
-        int fillW = static_cast<int>(std::round(barW * clamped));
-        if (clamped > 0.0 && fillW < MulDiv(5, static_cast<int>(dpi), 96)) fillW = MulDiv(5, static_cast<int>(dpi), 96);
-        if (fillW > 0) {
-            Gdiplus::GraphicsPath fp;
-            AddRoundRectPath(fp,
-                static_cast<float>(trackRc.left), static_cast<float>(trackRc.top),
-                static_cast<float>(std::min<int>(fillW, barW)), static_cast<float>(barH),
-                3.0f * sf);
-            Gdiplus::LinearGradientBrush grad(
-                Gdiplus::PointF(static_cast<float>(trackRc.left), static_cast<float>(trackRc.top)),
-                Gdiplus::PointF(static_cast<float>(trackRc.right), static_cast<float>(trackRc.top)),
-                ToGpColor(cStart), ToGpColor(cEnd));
-            g.FillPath(&grad, &fp);
-        }
-    } else {
-        barW = 0;
-    }
-
-    if (!bytesText.empty()) {
-        int txtLeft = (barW > 0) ? (cellRc.left + padX + barW + gap) : (cellRc.left + padX);
-        RECT txtRc{ txtLeft, cellRc.top, cellRc.right - padX, cellRc.bottom };
-        if (txtRc.right > txtRc.left) {
-            HGDIOBJ oldFont = SelectObject(hdc, textFont);
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, th.textPrimary);
-            DrawTextW(hdc, bytesText.c_str(), -1, &txtRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            SelectObject(hdc, oldFont);
-        }
-    }
 }
 
 void DrawStackedUsageBarCellAA(
@@ -790,39 +555,6 @@ void DrawStackedUsageBarCellAA(
             DrawTextW(hdc, valueText.c_str(), -1, &txtRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             SelectObject(hdc, oldFont);
         }
-    }
-}
-
-void DrawSpeedBarCellAA(HDC hdc, const RECT& cellRc, double ratio01, COLORREF cStart, COLORREF cEnd, UINT dpi) {
-    if (cellRc.right <= cellRc.left || cellRc.bottom <= cellRc.top) return;
-    const auto& th = ThemeManager::Colors();
-    float sf = static_cast<float>(dpi) / 96.0f;
-    int padX = MulDiv(6, static_cast<int>(dpi), 96);
-    int barH = MulDiv(6, static_cast<int>(dpi), 96);
-    int barW = (cellRc.right - cellRc.left) - padX * 2;
-    if (barW <= 4) return;
-    int barY = cellRc.top + ((cellRc.bottom - cellRc.top) - barH) / 2;
-    RECT trackRc{ cellRc.left + padX, barY, cellRc.left + padX + barW, barY + barH };
-
-    Gdiplus::Graphics g(hdc);
-    g.SetClip(Gdiplus::Rect(cellRc.left, cellRc.top, cellRc.right - cellRc.left, cellRc.bottom - cellRc.top));
-    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    DrawRoundRectAA(g, trackRc, 3.0f * sf, ToGpColor(th.bgDockTrack), ToGpColor(th.bgDockTrack, 0), 0.0f);
-
-    double clamped = std::clamp(ratio01, 0.0, 1.0);
-    int fillW = static_cast<int>(std::round(barW * clamped));
-    if (clamped > 0.0 && fillW < MulDiv(5, static_cast<int>(dpi), 96)) fillW = MulDiv(5, static_cast<int>(dpi), 96);
-    if (fillW > 0) {
-        Gdiplus::GraphicsPath fp;
-        AddRoundRectPath(fp,
-            static_cast<float>(trackRc.left), static_cast<float>(trackRc.top),
-            static_cast<float>(std::min<int>(fillW, barW)), static_cast<float>(barH),
-            3.0f * sf);
-        Gdiplus::LinearGradientBrush grad(
-            Gdiplus::PointF(static_cast<float>(trackRc.left), static_cast<float>(trackRc.top)),
-            Gdiplus::PointF(static_cast<float>(trackRc.right), static_cast<float>(trackRc.top)),
-            ToGpColor(cStart), ToGpColor(cEnd));
-        g.FillPath(&grad, &fp);
     }
 }
 
@@ -967,62 +699,6 @@ void DrawSingleLineHighlightedSpanW(
     RestoreDC(hdc, saved);
 }
 
-struct WrappedLineSlice {
-    size_t start = 0;
-    size_t len = 0;
-    bool ellipsized = false;
-};
-
-std::vector<WrappedLineSlice> LayoutWrappedLinesW(HDC hdc, const std::wstring& text, int maxWidthPx, int maxLines) {
-    std::vector<WrappedLineSlice> lines;
-    if (text.empty() || maxWidthPx <= 8 || maxLines <= 0) return lines;
-
-    int ellW = 0;
-    {
-        SIZE esz{};
-        GetTextExtentPoint32W(hdc, L"...", 3, &esz);
-        ellW = esz.cx;
-    }
-
-    size_t pos = 0;
-    const size_t n = text.size();
-    while (pos < n && static_cast<int>(lines.size()) < maxLines) {
-        bool isLastLine = (static_cast<int>(lines.size()) + 1 == maxLines);
-        int fitCount = 0;
-        SIZE sz{};
-        GetTextExtentExPointW(hdc, text.c_str() + pos, static_cast<int>(n - pos), maxWidthPx, &fitCount, nullptr, &sz);
-        if (fitCount <= 0) fitCount = 1;
-
-        if (pos + static_cast<size_t>(fitCount) >= n) {
-            lines.push_back({ pos, n - pos, false });
-            break;
-        }
-
-        if (isLastLine) {
-            int availEll = std::max(4, maxWidthPx - ellW);
-            int ellFit = 0;
-            GetTextExtentExPointW(hdc, text.c_str() + pos, static_cast<int>(n - pos), availEll, &ellFit, nullptr, &sz);
-            if (ellFit < 0) ellFit = 0;
-            lines.push_back({ pos, static_cast<size_t>(ellFit), true });
-            break;
-        }
-
-        // 优先在空格边界换行（至少保留行宽 40% 以上，避免长 URL 导致首行过短）
-        size_t breakLen = static_cast<size_t>(fitCount);
-        size_t minNice = std::max<size_t>(1, breakLen * 2 / 5);
-        for (size_t k = breakLen; k > minNice; --k) {
-            if (text[pos + k - 1] == L' ') {
-                breakLen = k;
-                break;
-            }
-        }
-        lines.push_back({ pos, breakLen, false });
-        pos += breakLen;
-        while (pos < n && text[pos] == L' ') ++pos;
-    }
-    return lines;
-}
-
 } // namespace
 
 void DrawHighlightedTextMultiW(
@@ -1062,6 +738,10 @@ void DrawHighlightedTextMultiW(
         SIZE fitSz{};
         GetTextExtentExPointW(hdc, text.c_str(), static_cast<int>(text.size()), targetW, &fitCount, nullptr, &fitSz);
         if (fitCount < 0) fitCount = 0;
+        if (fitCount > static_cast<int>(text.size())) fitCount = static_cast<int>(text.size());
+        if (fitCount > 0 && IS_HIGH_SURROGATE(text[static_cast<size_t>(fitCount) - 1])) {
+            --fitCount;
+        }
         searchableLen = static_cast<size_t>(fitCount);
         dispText = text.substr(0, searchableLen) + L"...";
         SIZE dsz{};
@@ -1105,85 +785,6 @@ void DrawHighlightedTextW(
     }
     std::vector<std::wstring> one{ keyword };
     DrawHighlightedTextMultiW(hdc, text, one, rc, drawFlags, normalColor, dpi, isSelectedRow);
-}
-
-int MeasureHighlightedWrappedLinesW(
-    HDC hdc,
-    const std::wstring& text,
-    int maxWidthPx,
-    int maxLines) {
-    auto slices = LayoutWrappedLinesW(hdc, text, maxWidthPx, maxLines);
-    return std::max(1, static_cast<int>(slices.size()));
-}
-
-void DrawHighlightedWrappedTextMultiW(
-    HDC hdc,
-    const std::wstring& text,
-    const std::vector<std::wstring>& keywords,
-    const RECT& rc,
-    COLORREF normalColor,
-    UINT dpi,
-    bool isSelectedRow,
-    int maxLines) {
-    if (rc.right <= rc.left || rc.bottom <= rc.top || text.empty()) return;
-    int availW = rc.right - rc.left;
-    auto slices = LayoutWrappedLinesW(hdc, text, availW, maxLines);
-    if (slices.empty()) return;
-
-    std::vector<std::pair<size_t, size_t>> allMatches;
-    FindAllMatchRangesMultiW(text, keywords, allMatches);
-
-    TEXTMETRICW tm{};
-    GetTextMetricsW(hdc, &tm);
-    int lineH = std::max(MulDiv(16, static_cast<int>(dpi), 96), static_cast<int>(tm.tmHeight + MulDiv(2, static_cast<int>(dpi), 96)));
-    int textH = tm.tmHeight > 0 ? tm.tmHeight : lineH;
-
-    int cy = rc.top;
-    for (const auto& sl : slices) {
-        if (cy >= rc.bottom) break;
-        std::wstring lineStr = text.substr(sl.start, sl.len);
-        size_t searchableLen = lineStr.size();
-        if (sl.ellipsized) lineStr += L"...";
-
-        RECT lineRc{ rc.left, cy, rc.right, std::min<LONG>(rc.bottom, cy + lineH) };
-        if (allMatches.empty()) {
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, normalColor);
-            DrawTextW(hdc, lineStr.c_str(), -1, &lineRc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-        } else {
-            std::vector<std::pair<size_t, size_t>> localMatches;
-            size_t slEnd = sl.start + sl.len;
-            for (const auto& [mS, mE] : allMatches) {
-                if (mE <= sl.start) continue;
-                if (mS >= slEnd) break;
-                size_t ls = (mS > sl.start) ? (mS - sl.start) : 0;
-                size_t le = std::min(mE, slEnd) - sl.start;
-                if (le > ls) localMatches.emplace_back(ls, le);
-            }
-            if (localMatches.empty()) {
-                SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, normalColor);
-                DrawTextW(hdc, lineStr.c_str(), -1, &lineRc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-            } else {
-                DrawSingleLineHighlightedSpanW(hdc, lineStr, searchableLen, localMatches, rc.left, cy, textH, lineRc, normalColor, dpi, isSelectedRow);
-            }
-        }
-        cy += lineH;
-    }
-}
-
-void DrawHighlightedWrappedTextW(
-    HDC hdc,
-    const std::wstring& text,
-    const std::wstring& keyword,
-    const RECT& rc,
-    COLORREF normalColor,
-    UINT dpi,
-    bool isSelectedRow,
-    int maxLines) {
-    std::vector<std::wstring> one;
-    if (!keyword.empty()) one.push_back(keyword);
-    DrawHighlightedWrappedTextMultiW(hdc, text, one, rc, normalColor, dpi, isSelectedRow, maxLines);
 }
 
 void DrawProcessCellWithIconAA(
@@ -1354,101 +955,30 @@ LRESULT CALLBACK ModernButtonSubclassProc(
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
-constexpr UINT_PTR kHeaderTooltipTimerId = 4301;
+bool IsModernButtonHovered(HWND btn) {
+    if (!btn || !IsWindowEnabled(btn)) return false;
+    DWORD_PTR refData = 0;
+    if (GetWindowSubclass(btn, ModernButtonSubclassProc, kModernButtonSubclassId, &refData) && refData) {
+        return reinterpret_cast<ModernButtonState*>(refData)->hovered;
+    }
+    return false;
+}
 
 struct ModernHeaderContext {
     HFONT font = nullptr;
     UINT dpi = 96;
-    HWND tipHwnd = nullptr;
+    TrackedTooltip tooltip;
     bool mouseTracking = false;
-    bool trackingActive = false;
-    bool pendingShow = false;
     int activeItem = -1;
-    POINT pendingPt{};
-    std::wstring activeText;
+    int lastCheckedItem = -1;
 };
 
-TTTOOLINFOW MakeHdrToolInfo(HWND hdr, const wchar_t* text) {
-    TTTOOLINFOW ti{};
-    ti.cbSize = TTTOOLINFOW_V2_SIZE;
-    ti.uFlags = TTF_IDISHWND | TTF_TRACK | TTF_ABSOLUTE;
-    ti.hwnd = hdr;
-    ti.uId = reinterpret_cast<UINT_PTR>(hdr);
-    ti.lpszText = const_cast<LPWSTR>(text ? text : L"");
-    return ti;
-}
-
-void ApplyHeaderTooltipTheme(ModernHeaderContext* ctx) {
-    if (!ctx || !ctx->tipHwnd || !IsWindow(ctx->tipHwnd)) return;
-    bool isDark = ThemeManager::IsDark();
-    SetWindowTheme(ctx->tipHwnd, isDark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
-    const auto& th = ThemeManager::Colors();
-    SendMessageW(ctx->tipHwnd, TTM_SETTIPBKCOLOR, static_cast<WPARAM>(th.bgSurface), 0);
-    SendMessageW(ctx->tipHwnd, TTM_SETTIPTEXTCOLOR, static_cast<WPARAM>(th.textPrimary), 0);
-    SendMessageW(ctx->tipHwnd, TTM_SETMAXTIPWIDTH, 0, MulDiv(360, static_cast<int>(ctx->dpi ? ctx->dpi : 96), 96));
-}
-
-void HideHeaderTooltip(HWND hdr, ModernHeaderContext* ctx) {
+void HideHeaderTooltip(ModernHeaderContext* ctx, bool resetChecked = false) {
     if (!ctx) return;
-    if (hdr && IsWindow(hdr)) KillTimer(hdr, kHeaderTooltipTimerId);
-    if (ctx->trackingActive && ctx->tipHwnd && IsWindow(ctx->tipHwnd) && hdr) {
-        TTTOOLINFOW ti = MakeHdrToolInfo(hdr, L"");
-        SendMessageW(ctx->tipHwnd, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&ti));
-    }
-    ctx->trackingActive = false;
-    ctx->pendingShow = false;
+    ctx->tooltip.Hide();
     ctx->activeItem = -1;
-    ctx->activeText.clear();
-}
-
-void ShowHeaderTooltipTracked(HWND hdr, ModernHeaderContext* ctx, POINT clientPt) {
-    if (!ctx || !hdr || !ctx->tipHwnd || !IsWindow(hdr) || !IsWindow(ctx->tipHwnd) ||
-        !IsWindowVisible(hdr) || ctx->activeText.empty()) {
-        HideHeaderTooltip(hdr, ctx);
-        return;
-    }
-    HWND root = GetAncestor(hdr, GA_ROOT);
-    if (root && (!IsWindowVisible(root) || IsIconic(root))) {
-        HideHeaderTooltip(hdr, ctx);
-        return;
-    }
-    POINT scrPt = clientPt;
-    ClientToScreen(hdr, &scrPt);
-    int dpi = static_cast<int>(ctx->dpi ? ctx->dpi : 96);
-    int x = scrPt.x + MulDiv(10, dpi, 96);
-    int y = scrPt.y + MulDiv(20, dpi, 96);
-
-    HMONITOR hMon = MonitorFromWindow(root ? root : hdr, MONITOR_DEFAULTTONULL);
-    if (hMon) {
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(hMon, &mi)) {
-            int maxX = std::max<int>(mi.rcWork.left, mi.rcWork.right - MulDiv(100, dpi, 96));
-            int maxY = std::max<int>(mi.rcWork.top, mi.rcWork.bottom - MulDiv(36, dpi, 96));
-            x = std::clamp<int>(x, mi.rcWork.left + MulDiv(4, dpi, 96), maxX);
-            y = std::clamp<int>(y, mi.rcWork.top + MulDiv(4, dpi, 96), maxY);
-        }
-    }
-    SendMessageW(ctx->tipHwnd, TTM_TRACKPOSITION, 0, MAKELPARAM(x, y));
-    TTTOOLINFOW ti = MakeHdrToolInfo(hdr, ctx->activeText.c_str());
-    SendMessageW(ctx->tipHwnd, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&ti));
-    ctx->trackingActive = true;
-}
-
-void EnsureHeaderTooltip(HWND hdr, ModernHeaderContext* ctx) {
-    if (!hdr || !ctx || (ctx->tipHwnd && IsWindow(ctx->tipHwnd))) return;
-    HINSTANCE hInst = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hdr, GWLP_HINSTANCE));
-    ctx->tipHwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        TOOLTIPS_CLASSW,
-        nullptr,
-        WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
-        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
-        hdr, nullptr, hInst, nullptr);
-    if (ctx->tipHwnd) {
-        TTTOOLINFOW ti = MakeHdrToolInfo(hdr, L"");
-        SendMessageW(ctx->tipHwnd, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
-        ApplyHeaderTooltipTheme(ctx);
+    if (resetChecked) {
+        ctx->lastCheckedItem = -1;
     }
 }
 
@@ -1472,10 +1002,13 @@ LRESULT CALLBACK ModernHeaderSubclassProc(
         hti.pt = pt;
         int idx = static_cast<int>(SendMessageW(hwnd, HDM_HITTEST, 0, reinterpret_cast<LPARAM>(&hti)));
         if (idx < 0 || !(hti.flags & (HHT_ONHEADER | HHT_ONDIVIDER | HHT_ONDIVOPEN))) {
-            HideHeaderTooltip(hwnd, ctx);
-        } else if (idx == ctx->activeItem && (ctx->trackingActive || ctx->pendingShow)) {
-            if (ctx->pendingShow) ctx->pendingPt = pt;
+            HideHeaderTooltip(ctx, true);
+        } else if (idx == ctx->activeItem && ctx->tooltip.IsActiveOrPending()) {
+            ctx->tooltip.UpdatePendingPos(pt);
+        } else if (idx == ctx->lastCheckedItem && ctx->activeItem < 0 && !ctx->tooltip.IsActiveOrPending()) {
+            // Same non-truncated header item; skip repeated GDI measurement.
         } else {
+            ctx->lastCheckedItem = idx;
             RECT irc{};
             wchar_t textBuf[128]{};
             HDITEMW hi{};
@@ -1499,41 +1032,26 @@ LRESULT CALLBACK ModernHeaderSubclassProc(
                 }
             }
             if (truncated) {
-                EnsureHeaderTooltip(hwnd, ctx);
+                if (!ctx->tooltip.IsAttached()) {
+                    ctx->tooltip.Attach(hwnd, nullptr, ctx->dpi, 360);
+                }
                 ctx->activeItem = idx;
-                ctx->activeText = textBuf;
-                ctx->pendingPt = pt;
-                if (ctx->tipHwnd && IsWindow(ctx->tipHwnd)) {
-                    TTTOOLINFOW ti = MakeHdrToolInfo(hwnd, ctx->activeText.c_str());
-                    SendMessageW(ctx->tipHwnd, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
-                }
-                if (ctx->trackingActive) {
-                    KillTimer(hwnd, kHeaderTooltipTimerId);
-                    ctx->pendingShow = false;
-                    ShowHeaderTooltipTracked(hwnd, ctx, pt);
-                } else {
-                    ctx->pendingShow = true;
-                    SetTimer(hwnd, kHeaderTooltipTimerId, 200, nullptr);
-                }
+                ctx->tooltip.ShowDelayedOrUpdate(textBuf, pt);
             } else {
-                HideHeaderTooltip(hwnd, ctx);
+                HideHeaderTooltip(ctx, false);
             }
         }
     }
-    if (msg == WM_TIMER && wParam == kHeaderTooltipTimerId && ctx) {
-        KillTimer(hwnd, kHeaderTooltipTimerId);
-        if (ctx->pendingShow && !ctx->activeText.empty()) {
-            ctx->pendingShow = false;
-            ShowHeaderTooltipTracked(hwnd, ctx, ctx->pendingPt);
-        }
-        return 0;
-    }
     if (msg == WM_MOUSELEAVE && ctx) {
         ctx->mouseTracking = false;
-        HideHeaderTooltip(hwnd, ctx);
+        HideHeaderTooltip(ctx, true);
     }
     if ((msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) && ctx) {
-        HideHeaderTooltip(hwnd, ctx);
+        HideHeaderTooltip(ctx, true);
+    }
+    if ((msg == WM_SIZE || msg == HDM_SETITEMW || msg == HDM_SETITEMA ||
+         msg == HDM_INSERTITEMW || msg == HDM_INSERTITEMA || msg == HDM_DELETEITEM) && ctx) {
+        ctx->lastCheckedItem = -1;
     }
 
     if (msg == HDM_LAYOUT && ctx) {
@@ -1559,18 +1077,24 @@ LRESULT CALLBACK ModernHeaderSubclassProc(
             const auto& th = ThemeManager::Colors();
             HDC memDc = CreateCompatibleDC(hdc);
             HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+            if (!memDc || !bmp) {
+                if (bmp) DeleteObject(bmp);
+                if (memDc) DeleteDC(memDc);
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             HGDIOBJ oldBmp = SelectObject(memDc, bmp);
 
-            HBRUSH bgBr = CreateSolidBrush(th.bgSurfaceAlt);
-            FillRect(memDc, &rc, bgBr);
-            DeleteObject(bgBr);
+            COLORREF oldBk = SetBkColor(memDc, th.bgSurfaceAlt);
+            ExtTextOutW(memDc, 0, 0, ETO_OPAQUE, &rc, nullptr, 0, nullptr);
+            SetBkColor(memDc, oldBk);
 
-            HPEN botPen = CreatePen(PS_SOLID, 1, th.borderSubtle);
-            HGDIOBJ oldPen = SelectObject(memDc, botPen);
+            HGDIOBJ oldPen = SelectObject(memDc, GetStockObject(DC_PEN));
+            COLORREF oldPenCol = SetDCPenColor(memDc, th.borderSubtle);
             MoveToEx(memDc, 0, h - 1, nullptr);
             LineTo(memDc, w, h - 1);
+            SetDCPenColor(memDc, oldPenCol);
             SelectObject(memDc, oldPen);
-            DeleteObject(botPen);
 
             int count = Header_GetItemCount(hwnd);
             HGDIOBJ oldFont = SelectObject(memDc, ctx->font);
@@ -1638,10 +1162,7 @@ LRESULT CALLBACK ModernHeaderSubclassProc(
 
     if (msg == WM_NCDESTROY) {
         if (ctx) {
-            HideHeaderTooltip(hwnd, ctx);
-            if (ctx->tipHwnd && IsWindow(ctx->tipHwnd)) {
-                DestroyWindow(ctx->tipHwnd);
-            }
+            ctx->tooltip.Detach();
             delete ctx;
         }
         RemoveWindowSubclass(hwnd, ModernHeaderSubclassProc, 1);
@@ -1658,15 +1179,6 @@ void InstallModernButtonSubclass(HWND btn) {
     if (GetWindowSubclass(btn, ModernButtonSubclassProc, kModernButtonSubclassId, &existing)) return;
     auto* st = new ModernButtonState{};
     SetWindowSubclass(btn, ModernButtonSubclassProc, kModernButtonSubclassId, reinterpret_cast<DWORD_PTR>(st));
-}
-
-bool IsModernButtonHovered(HWND btn) {
-    if (!btn || !IsWindowEnabled(btn)) return false;
-    DWORD_PTR refData = 0;
-    if (GetWindowSubclass(btn, ModernButtonSubclassProc, kModernButtonSubclassId, &refData) && refData) {
-        return reinterpret_cast<ModernButtonState*>(refData)->hovered;
-    }
-    return false;
 }
 
 void DrawModernButtonGdiPlus(
@@ -1771,7 +1283,8 @@ void InstallModernListHeader(HWND lv, HFONT headerFont, UINT dpi) {
         auto* ctx = reinterpret_cast<ModernHeaderContext*>(existing);
         ctx->font = headerFont;
         ctx->dpi = dpi;
-        ApplyHeaderTooltipTheme(ctx);
+        ctx->lastCheckedItem = -1;
+        ctx->tooltip.ApplyTheme(ThemeManager::IsDark(), ctx->dpi);
         InvalidateRect(hdr, nullptr, FALSE);
         return;
     }
@@ -1789,7 +1302,8 @@ void UpdateModernListHeader(HWND lv, HFONT headerFont, UINT dpi) {
         auto* ctx = reinterpret_cast<ModernHeaderContext*>(refData);
         ctx->font = headerFont;
         ctx->dpi = dpi;
-        ApplyHeaderTooltipTheme(ctx);
+        ctx->lastCheckedItem = -1;
+        ctx->tooltip.ApplyTheme(ThemeManager::IsDark(), ctx->dpi);
         InvalidateRect(hdr, nullptr, FALSE);
     }
 }

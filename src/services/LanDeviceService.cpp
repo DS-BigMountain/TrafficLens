@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -32,29 +33,48 @@ struct CachedHostEntry {
     std::chrono::steady_clock::time_point expireAt;
 };
 
+struct WorkerControl {
+    std::atomic<bool> stop{ false };
+    std::atomic<bool> exited{ false };
+};
+
 struct ServiceState {
+    std::mutex lifecycleMutex;
     std::mutex dataMutex;
     std::chrono::steady_clock::time_point lastRefresh{};
     std::unordered_set<std::string> localIps;
     std::vector<SubnetV4> hotspotSubnets;
-    std::unordered_map<uint32_t, std::pair<std::string, bool>> ifIndexMap; // ifIndex -> (name, isHotspot)
+    std::unordered_map<uint32_t, std::pair<std::string, bool>> ifIndexMap;
     std::unordered_map<std::string, LanDeviceInfo> arpDevices;
     std::unordered_map<std::string, CachedHostEntry> hostCache;
 
-    std::atomic<bool> topologyRefreshing{ false };
     std::mutex queueMutex;
     std::condition_variable queueCv;
     std::deque<std::string> resolveQueue;
     std::unordered_set<std::string> resolveQueued;
     std::atomic<bool> running{ false };
     std::atomic<bool> stopRequested{ false };
-    std::atomic<bool> workerExited{ true };
+    std::shared_ptr<WorkerControl> currentWorker;
     std::thread worker;
 };
 
-ServiceState& State() {
-    static ServiceState s;
-    return s;
+struct StateHolder {
+    std::mutex mutex;
+    std::shared_ptr<ServiceState> state;
+};
+
+StateHolder& Holder() {
+    static auto* holder = new StateHolder();
+    return *holder;
+}
+
+std::shared_ptr<ServiceState> GetState() {
+    auto& h = Holder();
+    std::lock_guard<std::mutex> lock(h.mutex);
+    if (!h.state) {
+        h.state = std::make_shared<ServiceState>();
+    }
+    return h.state;
 }
 
 bool ParseIpv4HostOrder(const std::string& ip, uint32_t& outHost) {
@@ -101,7 +121,11 @@ std::string FormatMacBytes(const uint8_t* phys, ULONG len) {
 std::string LookupVendorByMac(const std::string& mac) {
     if (mac.size() < 8) return {};
     std::string oui = ToUpperAscii(mac.substr(0, 8));
-    static const std::unordered_map<std::string, const char*> kOuiTable = {
+    struct OuiEntry {
+        const char* prefix;
+        const char* vendor;
+    };
+    static constexpr OuiEntry kOuiTable[] = {
         { "00:03:93", "Apple" }, { "00:1C:B3", "Apple" }, { "28:CF:E9", "Apple" },
         { "3C:15:C2", "Apple" }, { "40:A6:D9", "Apple" }, { "7C:D1:C3", "Apple" },
         { "8C:85:90", "Apple" }, { "A4:83:E7", "Apple" }, { "AC:BC:32", "Apple" },
@@ -127,8 +151,9 @@ std::string LookupVendorByMac(const std::string& mac) {
         { "28:39:26", "OPPO" }, { "A4:3B:FA", "vivo" }, { "C0:EE:FB", "OnePlus" },
         { "00:E0:4C", "Realtek" }, { "50:EB:F6", "ASUS" }, { "04:D4:C4", "ASUS" }
     };
-    auto it = kOuiTable.find(oui);
-    if (it != kOuiTable.end()) return it->second;
+    for (const auto& entry : kOuiTable) {
+        if (oui == entry.prefix) return entry.vendor;
+    }
 
     // 私有随机 MAC（第二十六进制字符最低位第 2 bit 为 1，如 x2/x6/xA/xE）
     char c1 = oui[1];
@@ -158,22 +183,10 @@ std::string FormatSockaddrIp(const SOCKADDR* sa) {
     return {};
 }
 
-void RefreshTopologyIfStale(ServiceState& st, bool force = false) {
-    auto now = std::chrono::steady_clock::now();
-    {
-        std::lock_guard<std::mutex> lock(st.dataMutex);
-        if (!force && st.lastRefresh.time_since_epoch().count() != 0 &&
-            (now - st.lastRefresh) < std::chrono::seconds(8)) {
-            return;
-        }
-    }
-    if (st.topologyRefreshing.exchange(true, std::memory_order_acq_rel)) {
+void RefreshTopology(ServiceState& st, const WorkerControl& ctrl) {
+    if (ctrl.stop.load(std::memory_order_acquire) || st.stopRequested.load(std::memory_order_acquire)) {
         return;
     }
-    struct ResetGuard {
-        std::atomic<bool>& flag;
-        ~ResetGuard() { flag.store(false, std::memory_order_release); }
-    } resetGuard{ st.topologyRefreshing };
 
     std::unordered_set<std::string> nextLocal;
     std::vector<SubnetV4> nextHotspot;
@@ -297,6 +310,10 @@ void RefreshTopologyIfStale(ServiceState& st, bool force = false) {
         FreeMibTable(netTable);
     }
 
+    if (ctrl.stop.load(std::memory_order_acquire) || st.stopRequested.load(std::memory_order_acquire)) {
+        return;
+    }
+
     {
         std::lock_guard<std::mutex> lock(st.dataMutex);
         st.lastRefresh = std::chrono::steady_clock::now();
@@ -307,29 +324,71 @@ void RefreshTopologyIfStale(ServiceState& st, bool force = false) {
     }
 }
 
-void EnqueueHostnameResolve(const std::string& ip) {
-    auto& st = State();
-    if (!st.running.load(std::memory_order_relaxed) || ip.empty() || IsLoopbackOrZeroIp(ip)) return;
-    std::lock_guard<std::mutex> ql(st.queueMutex);
-    if (st.resolveQueued.size() > 128 || st.resolveQueued.count(ip) > 0) return;
-    st.resolveQueued.insert(ip);
-    st.resolveQueue.push_back(ip);
-    st.queueCv.notify_one();
+void EnqueueHostnameResolve(const std::shared_ptr<ServiceState>& st, const std::string& ip) {
+    if (!st || !st->running.load(std::memory_order_relaxed) || ip.empty() || IsLoopbackOrZeroIp(ip)) return;
+    std::lock_guard<std::mutex> ql(st->queueMutex);
+    if (st->stopRequested.load(std::memory_order_acquire)) return;
+    if (st->resolveQueued.size() > 128 || st->resolveQueued.count(ip) > 0) return;
+    st->resolveQueued.insert(ip);
+    st->resolveQueue.push_back(ip);
+    st->queueCv.notify_one();
 }
 
-void HostnameWorkerLoop() {
-    auto& st = State();
-    st.workerExited.store(false, std::memory_order_release);
-    while (!st.stopRequested.load(std::memory_order_acquire)) {
+void HostnameWorkerLoop(std::shared_ptr<ServiceState> st, std::shared_ptr<WorkerControl> ctrl) {
+    struct ExitGuard {
+        std::shared_ptr<WorkerControl> control;
+        ~ExitGuard() {
+            if (control) control->exited.store(true, std::memory_order_release);
+        }
+    } exitGuard{ ctrl };
+
+    std::string localNetBios;
+    {
+        wchar_t buf[MAX_COMPUTERNAME_LENGTH + 1]{};
+        DWORD len = MAX_COMPUTERNAME_LENGTH + 1;
+        if (GetComputerNameW(buf, &len)) localNetBios = TrimAscii(WideToUtf8(buf));
+    }
+    std::string localDnsHost;
+    {
+        wchar_t buf[256]{};
+        DWORD len = 256;
+        if (GetComputerNameExW(ComputerNameDnsHostname, buf, &len)) localDnsHost = TrimAscii(WideToUtf8(buf));
+    }
+
+    constexpr auto kTopologyInterval = std::chrono::seconds(8);
+    auto nextTopologyRefresh = std::chrono::steady_clock::time_point{};
+
+    while (!ctrl->stop.load(std::memory_order_acquire) &&
+           !st->stopRequested.load(std::memory_order_acquire)) {
+        auto now = std::chrono::steady_clock::now();
+        if (nextTopologyRefresh.time_since_epoch().count() == 0 || now >= nextTopologyRefresh) {
+            RefreshTopology(*st, *ctrl);
+            if (ctrl->stop.load(std::memory_order_acquire) ||
+                st->stopRequested.load(std::memory_order_acquire)) {
+                break;
+            }
+            nextTopologyRefresh = std::chrono::steady_clock::now() + kTopologyInterval;
+        }
+
         std::string ip;
         {
-            std::unique_lock<std::mutex> lock(st.queueMutex);
-            st.queueCv.wait(lock, [&]() {
-                return st.stopRequested.load(std::memory_order_acquire) || !st.resolveQueue.empty();
+            std::unique_lock<std::mutex> lock(st->queueMutex);
+            st->queueCv.wait_until(lock, nextTopologyRefresh, [&]() {
+                return ctrl->stop.load(std::memory_order_acquire) ||
+                       st->stopRequested.load(std::memory_order_acquire) ||
+                       !st->resolveQueue.empty();
             });
-            if (st.stopRequested.load(std::memory_order_acquire)) break;
-            ip = std::move(st.resolveQueue.front());
-            st.resolveQueue.pop_front();
+            if (ctrl->stop.load(std::memory_order_acquire) ||
+                st->stopRequested.load(std::memory_order_acquire)) {
+                break;
+            }
+            if (!st->resolveQueue.empty()) {
+                ip = std::move(st->resolveQueue.front());
+                st->resolveQueue.pop_front();
+            }
+        }
+        if (ip.empty()) {
+            continue;
         }
 
         std::string resolved;
@@ -350,44 +409,37 @@ void HostnameWorkerLoop() {
         }
 
         if (ssLen > 0) {
-            static const std::string kLocalNetBios = []() {
-                wchar_t buf[MAX_COMPUTERNAME_LENGTH + 1]{};
-                DWORD len = MAX_COMPUTERNAME_LENGTH + 1;
-                return GetComputerNameW(buf, &len) ? TrimAscii(WideToUtf8(buf)) : std::string{};
-            }();
-            static const std::string kLocalDnsHost = []() {
-                wchar_t buf[256]{};
-                DWORD len = 256;
-                return GetComputerNameExW(ComputerNameDnsHostname, buf, &len) ? TrimAscii(WideToUtf8(buf)) : std::string{};
-            }();
-
             wchar_t hostBuf[NI_MAXHOST]{};
             if (GetNameInfoW(reinterpret_cast<const SOCKADDR*>(&ss), ssLen,
                     hostBuf, NI_MAXHOST, nullptr, 0, NI_NOFQDN) == 0) {
                 std::string candidate = TrimAscii(WideToUtf8(hostBuf));
                 while (!candidate.empty() && candidate.back() == '.') candidate.pop_back();
-                bool isLocalSelf = (!kLocalNetBios.empty() && EqualsIgnoreCase(candidate, kLocalNetBios)) ||
-                                   (!kLocalDnsHost.empty() && EqualsIgnoreCase(candidate, kLocalDnsHost));
+                bool isLocalSelf = (!localNetBios.empty() && EqualsIgnoreCase(candidate, localNetBios)) ||
+                                   (!localDnsHost.empty() && EqualsIgnoreCase(candidate, localDnsHost));
                 if (!candidate.empty() && !EqualsIgnoreCase(candidate, ip) && !isLocalSelf) {
                     resolved = std::move(candidate);
                 }
             }
         }
 
+        if (ctrl->stop.load(std::memory_order_acquire) ||
+            st->stopRequested.load(std::memory_order_acquire)) {
+            break;
+        }
+
         {
-            std::lock_guard<std::mutex> dl(st.dataMutex);
-            if (st.hostCache.size() > 512) st.hostCache.clear();
-            st.hostCache[ip] = {
+            std::lock_guard<std::mutex> dl(st->dataMutex);
+            if (st->hostCache.size() > 512) st->hostCache.clear();
+            st->hostCache[ip] = {
                 resolved,
                 std::chrono::steady_clock::now() + std::chrono::minutes(resolved.empty() ? 3 : 10)
             };
         }
         {
-            std::lock_guard<std::mutex> ql(st.queueMutex);
-            st.resolveQueued.erase(ip);
+            std::lock_guard<std::mutex> ql(st->queueMutex);
+            st->resolveQueued.erase(ip);
         }
     }
-    st.workerExited.store(true, std::memory_order_release);
 }
 
 ClientKind ClassifyLocked(const ServiceState& st, const std::string& ip) {
@@ -414,38 +466,47 @@ ClientKind ClassifyLocked(const ServiceState& st, const std::string& ip) {
 } // namespace
 
 void LanDeviceService::Start() {
-    auto& st = State();
-    if (st.running.exchange(true)) return;
+    auto st = GetState();
+    std::lock_guard<std::mutex> lifeLock(st->lifecycleMutex);
+    if (st->running.exchange(true, std::memory_order_acq_rel)) return;
+
+    auto ctrl = std::make_shared<WorkerControl>();
     {
-        std::lock_guard<std::mutex> ql(st.queueMutex);
-        st.stopRequested.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> ql(st->queueMutex);
+        st->stopRequested.store(false, std::memory_order_release);
+        st->currentWorker = ctrl;
     }
-    RefreshTopologyIfStale(st, true);
-    if (!st.worker.joinable()) {
-        st.worker = std::thread(HostnameWorkerLoop);
-    }
+    st->worker = std::thread(HostnameWorkerLoop, st, std::move(ctrl));
 }
 
 void LanDeviceService::Shutdown() {
-    auto& st = State();
-    if (!st.running.exchange(false)) return;
+    auto st = GetState();
+    std::shared_ptr<WorkerControl> ctrl;
+    std::thread workerToStop;
     {
-        std::lock_guard<std::mutex> ql(st.queueMutex);
-        st.stopRequested.store(true, std::memory_order_release);
-        st.resolveQueue.clear();
-        st.resolveQueued.clear();
+        std::lock_guard<std::mutex> lifeLock(st->lifecycleMutex);
+        if (!st->running.exchange(false, std::memory_order_acq_rel)) return;
+        {
+            std::lock_guard<std::mutex> ql(st->queueMutex);
+            st->stopRequested.store(true, std::memory_order_release);
+            ctrl = std::move(st->currentWorker);
+            if (ctrl) ctrl->stop.store(true, std::memory_order_release);
+            st->resolveQueue.clear();
+            st->resolveQueued.clear();
+        }
+        workerToStop = std::move(st->worker);
     }
-    st.queueCv.notify_all();
-    if (st.worker.joinable()) {
-        // GetNameInfoW 不可取消且对无应答内网地址可阻塞 4~9 秒，退出时有界等待避免拖慢进程退出
+    st->queueCv.notify_all();
+    if (workerToStop.joinable()) {
         auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
-        while (!st.workerExited.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        while (ctrl && !ctrl->exited.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
             Sleep(10);
         }
-        if (st.workerExited.load(std::memory_order_acquire)) {
-            st.worker.join();
+        if (!ctrl || ctrl->exited.load(std::memory_order_acquire)) {
+            workerToStop.join();
         } else {
-            st.worker.detach();
+            workerToStop.detach();
         }
     }
 }
@@ -483,10 +544,9 @@ std::string LanDeviceService::NormalizeIp(std::string_view rawIp) {
 ClientKind LanDeviceService::ClassifyClient(std::string_view rawIp) {
     std::string ip = NormalizeIp(rawIp);
     if (IsLoopbackOrZeroIp(ip)) return ClientKind::Local;
-    auto& st = State();
-    RefreshTopologyIfStale(st);
-    std::lock_guard<std::mutex> lock(st.dataMutex);
-    return ClassifyLocked(st, ip);
+    auto st = GetState();
+    std::lock_guard<std::mutex> lock(st->dataMutex);
+    return ClassifyLocked(*st, ip);
 }
 
 LanDeviceInfo LanDeviceService::LookupDevice(std::string_view rawIp) {
@@ -498,73 +558,29 @@ LanDeviceInfo LanDeviceService::LookupDevice(std::string_view rawIp) {
         return out;
     }
 
-    auto& st = State();
-    RefreshTopologyIfStale(st);
+    auto st = GetState();
     bool needResolve = false;
     {
-        std::lock_guard<std::mutex> lock(st.dataMutex);
-        out.kind = ClassifyLocked(st, ip);
+        std::lock_guard<std::mutex> lock(st->dataMutex);
+        out.kind = ClassifyLocked(*st, ip);
         if (out.kind == ClientKind::Local) return out;
 
-        auto arpIt = st.arpDevices.find(ip);
-        if (arpIt != st.arpDevices.end()) {
+        auto arpIt = st->arpDevices.find(ip);
+        if (arpIt != st->arpDevices.end()) {
             out = arpIt->second;
         }
         auto now = std::chrono::steady_clock::now();
-        auto hostIt = st.hostCache.find(ip);
-        if (hostIt != st.hostCache.end() && hostIt->second.expireAt > now) {
+        auto hostIt = st->hostCache.find(ip);
+        if (hostIt != st->hostCache.end() && hostIt->second.expireAt > now) {
             out.hostname = hostIt->second.hostname;
         } else {
             needResolve = true;
         }
     }
     if (needResolve) {
-        EnqueueHostnameResolve(ip);
+        EnqueueHostnameResolve(st, ip);
     }
     return out;
-}
-
-std::vector<LanDeviceInfo> LanDeviceService::ListActiveRemoteDevices() {
-    auto& st = State();
-    RefreshTopologyIfStale(st);
-    std::vector<LanDeviceInfo> list;
-    std::vector<std::string> toResolve;
-    {
-        std::lock_guard<std::mutex> lock(st.dataMutex);
-        auto now = std::chrono::steady_clock::now();
-        list.reserve(st.arpDevices.size());
-        for (const auto& [ip, dev] : st.arpDevices) {
-            if (dev.kind == ClientKind::Local) continue;
-            LanDeviceInfo copy = dev;
-            auto hostIt = st.hostCache.find(ip);
-            if (hostIt != st.hostCache.end() && hostIt->second.expireAt > now) {
-                copy.hostname = hostIt->second.hostname;
-            } else if (copy.kind == ClientKind::Hotspot || copy.arpOnline) {
-                toResolve.push_back(ip);
-            }
-            list.push_back(std::move(copy));
-        }
-    }
-    for (const auto& ip : toResolve) {
-        EnqueueHostnameResolve(ip);
-    }
-    std::sort(list.begin(), list.end(), [](const LanDeviceInfo& a, const LanDeviceInfo& b) {
-        if (a.kind != b.kind) return static_cast<int>(a.kind) < static_cast<int>(b.kind);
-        if (a.arpOnline != b.arpOnline) return a.arpOnline;
-        return a.ip < b.ip;
-    });
-    return list;
-}
-
-int LanDeviceService::CountActiveHotspotDevices() {
-    auto& st = State();
-    RefreshTopologyIfStale(st);
-    std::lock_guard<std::mutex> lock(st.dataMutex);
-    int cnt = 0;
-    for (const auto& [_, dev] : st.arpDevices) {
-        if (dev.kind == ClientKind::Hotspot) ++cnt;
-    }
-    return cnt;
 }
 
 std::string LanDeviceService::FormatClientDisplay(std::string_view rawIp, bool includeMac) {
@@ -661,10 +677,9 @@ LanDeviceService::KeywordClientMatch LanDeviceService::ExpandKeywordForClients(s
         res.matchAllRemote = true;
     }
 
-    auto& st = State();
-    RefreshTopologyIfStale(st);
-    std::lock_guard<std::mutex> lock(st.dataMutex);
-    for (const auto& [ip, dev] : st.arpDevices) {
+    auto st = GetState();
+    std::lock_guard<std::mutex> lock(st->dataMutex);
+    for (const auto& [ip, dev] : st->arpDevices) {
         bool hit = false;
         if (res.matchAllHotspot && dev.kind == ClientKind::Hotspot) hit = true;
         else if (res.matchAllRemote && dev.kind != ClientKind::Local) hit = true;
@@ -673,8 +688,8 @@ LanDeviceService::KeywordClientMatch LanDeviceService::ExpandKeywordForClients(s
             else if (!dev.vendor.empty() && ContainsIgnoreCase(dev.vendor, kw)) hit = true;
             else if (!dev.adapterName.empty() && ContainsIgnoreCase(dev.adapterName, kw)) hit = true;
             else {
-                auto hIt = st.hostCache.find(ip);
-                if (hIt != st.hostCache.end() && !hIt->second.hostname.empty() &&
+                auto hIt = st->hostCache.find(ip);
+                if (hIt != st->hostCache.end() && !hIt->second.hostname.empty() &&
                     ContainsIgnoreCase(hIt->second.hostname, kw)) {
                     hit = true;
                 }

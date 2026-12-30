@@ -23,15 +23,15 @@ class HoverTooltip;
 
 namespace NavIndex {
 constexpr int Overview = 0;
-constexpr int Audit = 1;
-constexpr int Watchlist = 2;
-constexpr int Live = 3;
+constexpr int Live = 1;
+constexpr int Audit = 2;
+constexpr int Watchlist = 3;
 constexpr int ProcessProxy = 4;
 constexpr int Settings = 5;
 } // namespace NavIndex
 
 // 跨视图共享的界面会话状态（最小化至托盘销毁窗口后仍由 main 持久保留，恢复窗口时无损复原）
-// 左侧导航顺序：0=总览, 1=流量审计, 2=监控规则, 3=实时流量, 4=进程代理, 5=系统设置
+// 左侧导航顺序：0=总览, 1=实时流量, 2=流量审计, 3=监控规则, 4=进程代理, 5=系统设置
 struct UiSessionState {
     int activeNav = NavIndex::Overview;
     std::string scope = "ALL";
@@ -46,11 +46,11 @@ struct UiSessionState {
     std::optional<int64_t> exactEndEpoch;
     std::wstring exactRangeLabel;
 
-    // Traffic Audit 右栏子模块标签：0=出站策略, 1=关联维度/域名, 2=接入端口, 3=连接时间线
-    int analyticsRightTab = 0;
+    // Traffic Audit 右栏子模块标签：0=出站策略, 1=关联维度/域名, 2=接入端口, 3=连接时间线（界面排布 1,3,2,0，默认选中首项）
+    int analyticsRightTab = 1;
 
     // Traffic Audit 状态
-    int analyticsDim = 7; // 0=Process, 1=Host, 2=Ip, 3=Port, 4=Rule, 5=Outbound, 6=Client, 7=Logs（默认首栏）
+    int analyticsDim = 0; // 0=Process, 1=Host, 2=Ip, 3=Port, 4=Rule, 5=Outbound, 6=Client
     bool analyticsTreeMode = true;
     int analyticsLimitIdx = 1; // 0=20, 1=50, 2=100, 3=All
     std::string analyticsSearch;
@@ -58,27 +58,28 @@ struct UiSessionState {
     std::unordered_set<std::string> expandedProcesses;
     std::string analyticsAutoExpandSearch;
     std::unordered_set<std::string> analyticsSearchHandledProcesses;
-    SortState analyticsSort{ 2, false };
+    SortState analyticsSort{ -1, false };
 
-    // Traffic Audit 统一日志视图状态
-    std::string analyticsLogLevel = "ALL"; // "ALL" | "DEBUG" | "INFO" | "WARNING" | "ERROR"
-    bool analyticsLogsPaused = false;
-    bool analyticsLogsNewestFirst = true;
-    uint64_t analyticsLogsMinSeq = 0;
-    int64_t analyticsLogsMinEpoch = 0;
-
-    // Live Traffic 状态
+    // Live Traffic 状态（0=日志, 1=实时连接）
+    int liveTab = 0;
     bool livePaused = false;
-    int liveFilterMode = 0; // 0=All, 1=Transferring, 2=Proxy, 3=Direct, 4=System, 5=Lan/Hotspot
     std::string liveSearch;
-    SortState liveSort{ 8, false };
+    SortState liveSort{ -1, false };
+
+    // Live Traffic 统一日志视图状态
+    std::string liveLogLevel = "ALL"; // "ALL" | "DEBUG" | "INFO" | "WARNING" | "ERROR"
+    bool liveLogsPaused = false;
+    uint64_t liveLogsMinSeq = 0;
+    int64_t liveLogsMinEpoch = 0;
+    std::string liveLogSearch;
+    DrillFilter liveLogDrill;
 
     // Watch Rules 状态
     std::string selectedWatchRuleId;
     bool watchDetailLiveMode = false;
     std::string watchDetailSearch;
-    SortState watchSort{ 7, false };
-    SortState watchDetailSort{ 7, false };
+    SortState watchSort{ -1, false };
+    SortState watchDetailSort{ -1, false };
 
     // Settings 状态
     int settingsCategory = 0; // 0=General, 1=Probes, 2=Storage, 3=Diagnostics
@@ -132,7 +133,16 @@ struct RowActionTarget {
     std::string protocol;
     std::string rule;
     std::string outbound;
+    std::optional<DrillFilter> drillOverride;
 };
+
+// 共享顶部双联遥测带（实时带宽）与流量审计右栏宽度计算，保证两栏竖向中缝像素级严格对齐
+inline int ComputeSplitRightWidth(int totalW, int gap, const UiResources& res) {
+    int maxRight = std::max<int>(res.S(260), totalW - gap - res.S(320));
+    int minRight = std::min<int>(res.S(348), maxRight);
+    int capRight = std::min<int>(res.S(520), maxRight);
+    return std::clamp<int>((totalW - gap) * 33 / 100, minRight, std::max(minRight, capRight));
+}
 
 // 生命周期隔离的跨线程 UI 派发桥：由 MainWindow 持有 shared_ptr，后台任务仅捕获 shared_ptr，
 // 杜绝后台线程回调时对已释放 MainWindow/View 裸指针的 UAF 访问。
@@ -230,6 +240,30 @@ struct ViewHost {
         };
         if (latestOnly) runner->PostLatest(lane, std::move(job));
         else runner->Post(lane, std::move(job));
+    }
+
+    template <typename BgFn, typename UiFn>
+    void RunGuardedKeyed(TaskLane lane, std::string key, BgFn&& bgWork, UiFn&& uiApply) const {
+        if (!runner || !coordinator || !uiBridge) return;
+        auto bridge = uiBridge;
+        TelemetryCoordinator* coord = coordinator;
+        auto job = [bridge, coord,
+                    bg = std::forward<BgFn>(bgWork),
+                    ui = std::forward<UiFn>(uiApply)]() mutable {
+            if (!bridge->IsAlive()) return;
+            if constexpr (std::is_void_v<std::invoke_result_t<BgFn&, TelemetryCoordinator&>>) {
+                bg(*coord);
+                if (!bridge->IsAlive()) return;
+                bridge->Post(std::move(ui));
+            } else {
+                auto result = bg(*coord);
+                if (!bridge->IsAlive()) return;
+                bridge->Post([ui = std::move(ui), res = std::move(result)]() mutable {
+                    ui(std::move(res));
+                });
+            }
+        };
+        runner->PostKeyedLatest(lane, std::move(key), std::move(job));
     }
 
     std::function<void(std::function<void()>)> postToUi;

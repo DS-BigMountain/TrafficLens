@@ -1,9 +1,12 @@
 #include "DataExporter.h"
+#include "../common/Json.h"
 #include "../core/Logger.h"
 #include "../probes/WatchRuleMatcher.h"
 #include "../services/LanDeviceService.h"
+#include "../services/Localization.h"
 #include "../services/ProcessPathService.h"
 #include <objbase.h>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -36,30 +39,6 @@ std::string CsvEscape(const std::string& raw) {
         return out;
     }
     return s;
-}
-
-std::string JsonEscape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-                break;
-        }
-    }
-    return out;
 }
 
 uint64_t GenerateExportSalt() {
@@ -115,6 +94,73 @@ std::string AnonymizeRuleField(const std::string& rule, uint64_t salt) {
     return rule;
 }
 
+std::string AnonymizeOutboundField(const std::string& ob, uint64_t salt) {
+    if (ob.empty() || ob[0] == '<') return ob;
+    if (EqualsIgnoreCase(ob, "DIRECT") || EqualsIgnoreCase(ob, "REJECT") ||
+        EqualsIgnoreCase(ob, "REJECT-DROP") || EqualsIgnoreCase(ob, "PASS")) {
+        return ob;
+    }
+    return HashAnonymize("out", ob, salt);
+}
+
+std::string AnonymizeOutboundSummary(const std::string& summary, uint64_t salt) {
+    if (summary.empty()) return summary;
+    static const std::string kSep = " · ";
+    const std::string otherLabel = Localization::T("Common.Other");
+    std::string out;
+    out.reserve(summary.size() + 32);
+
+    size_t pos = 0;
+    while (pos <= summary.size()) {
+        size_t next = summary.find(kSep, pos);
+        std::string seg = (next == std::string::npos)
+            ? summary.substr(pos)
+            : summary.substr(pos, next - pos);
+        if (pos > 0) out += kSep;
+
+        bool splitPct = false;
+        if (seg.size() >= 3 && seg.back() == '%') {
+            size_t p = seg.size() - 1;
+            size_t digitCount = 0;
+            while (p > 0) {
+                unsigned char ch = static_cast<unsigned char>(seg[p - 1]);
+                if ((ch >= '0' && ch <= '9') || ch == '.') {
+                    if (ch >= '0' && ch <= '9') ++digitCount;
+                    --p;
+                } else {
+                    break;
+                }
+            }
+            if (digitCount > 0 && p > 1 && seg[p - 1] == ' ') {
+                std::string name = seg.substr(0, p - 1);
+                std::string suffix = seg.substr(p - 1);
+                if (name == otherLabel) {
+                    out += name;
+                } else {
+                    out += AnonymizeOutboundField(name, salt);
+                }
+                out += suffix;
+                splitPct = true;
+            }
+        }
+        if (!splitPct) {
+            out += (seg == otherLabel) ? seg : AnonymizeOutboundField(seg, salt);
+        }
+
+        if (next == std::string::npos) break;
+        pos = next + kSep.size();
+    }
+    return out;
+}
+
+void AppendInt64(std::string& dst, int64_t v) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc{}) {
+        dst.append(buf, static_cast<size_t>(ptr - buf));
+    }
+}
+
 } // namespace
 
 bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
@@ -141,14 +187,16 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
         char pctBuf[32];
         for (const auto& r : rows) {
             std::string name = r.name;
+            std::string obOut = r.outboundSummary;
             if (req.anonymize) {
                 name = (req.mode == ExportMode::HostSummaryCsv)
                     ? HashAnonymize("host", r.name, salt)
                     : AnonymizeProcessField(r.name, salt);
+                obOut = AnonymizeOutboundSummary(r.outboundSummary, salt);
             }
             std::snprintf(pctBuf, sizeof(pctBuf), "%.4f", r.sharePercent);
             ofs << CsvEscape(name) << ','
-                << CsvEscape(r.outboundSummary) << ','
+                << CsvEscape(obOut) << ','
                 << r.connCount << ','
                 << r.failCount << ','
                 << r.downloadBytes << ','
@@ -171,7 +219,11 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
     compiledRules.reserve(req.watchRules.size());
     for (const auto& r : req.watchRules) {
         if (r.enabled) {
-            compiledRules.emplace_back(CompiledWatchRule::LocalizedDisplayName(r), CompiledWatchRule(r));
+            std::string dispName = CompiledWatchRule::LocalizedDisplayName(r);
+            if (req.anonymize) {
+                dispName = HashAnonymize("watch", dispName, salt);
+            }
+            compiledRules.emplace_back(std::move(dispName), CompiledWatchRule(r));
         }
     }
 
@@ -180,6 +232,11 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
         const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
         ofs.write(reinterpret_cast<const char*>(bom), 3);
         ofs << "HourBucket,Source,TrafficType,SourceIP,InboundType,InboundPort,Process,ProcessPath,Host,DestIP,DestPort,Protocol,Rule,Outbound,WatchRules,ConnCount,FailCount,DownloadBytes,UploadBytes,TotalBytes,SharePercent\r\n";
+    }
+
+    std::string rowBuf;
+    if (req.mode == ExportMode::RawHourlyJsonl) {
+        rowBuf.reserve(512);
     }
 
     char pctBuf[32];
@@ -208,6 +265,7 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
             std::string ipOut = req.anonymize ? HashAnonymize("ip", f.destIp, salt) : f.destIp;
             std::string srcIpOut = req.anonymize ? HashAnonymize("src", f.sourceIp, salt) : f.sourceIp;
             std::string ruleOut = req.anonymize ? AnonymizeRuleField(f.rule, salt) : f.rule;
+            std::string outboundOut = req.anonymize ? AnonymizeOutboundField(f.outbound, salt) : f.outbound;
             std::string pathOut = req.anonymize ? "" : procPath;
 
             int64_t total = f.TotalBytes();
@@ -215,27 +273,51 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
             std::snprintf(pctBuf, sizeof(pctBuf), "%.4f", share);
 
             if (req.mode == ExportMode::RawHourlyJsonl) {
-                ofs << "{\"hour\":\"" << JsonEscape(f.hourBucket)
-                    << "\",\"source\":\"" << JsonEscape(f.source)
-                    << "\",\"type\":\"" << JsonEscape(f.trafficType)
-                    << "\",\"sourceIp\":\"" << JsonEscape(srcIpOut)
-                    << "\",\"inboundType\":\"" << JsonEscape(f.inboundType)
-                    << "\",\"inboundPort\":" << f.inboundPort
-                    << ",\"process\":\"" << JsonEscape(procOut)
-                    << "\",\"processPath\":\"" << JsonEscape(pathOut)
-                    << "\",\"host\":\"" << JsonEscape(hostOut)
-                    << "\",\"destIp\":\"" << JsonEscape(ipOut)
-                    << "\",\"destPort\":" << f.destPort
-                    << ",\"protocol\":\"" << JsonEscape(f.protocol)
-                    << "\",\"rule\":\"" << JsonEscape(ruleOut)
-                    << "\",\"outbound\":\"" << JsonEscape(f.outbound)
-                    << "\",\"watchRules\":\"" << JsonEscape(matchedWatch)
-                    << "\",\"connCount\":" << f.connCount
-                    << ",\"failCount\":" << f.failCount
-                    << ",\"downBytes\":" << f.downloadBytes
-                    << ",\"upBytes\":" << f.uploadBytes
-                    << ",\"totalBytes\":" << total
-                    << ",\"sharePercent\":" << pctBuf << "}\r\n";
+                rowBuf.clear();
+                rowBuf += "{\"hour\":";
+                JsonValue::AppendEscapedString(rowBuf, f.hourBucket);
+                rowBuf += ",\"source\":";
+                JsonValue::AppendEscapedString(rowBuf, f.source);
+                rowBuf += ",\"type\":";
+                JsonValue::AppendEscapedString(rowBuf, f.trafficType);
+                rowBuf += ",\"sourceIp\":";
+                JsonValue::AppendEscapedString(rowBuf, srcIpOut);
+                rowBuf += ",\"inboundType\":";
+                JsonValue::AppendEscapedString(rowBuf, f.inboundType);
+                rowBuf += ",\"inboundPort\":";
+                AppendInt64(rowBuf, f.inboundPort);
+                rowBuf += ",\"process\":";
+                JsonValue::AppendEscapedString(rowBuf, procOut);
+                rowBuf += ",\"processPath\":";
+                JsonValue::AppendEscapedString(rowBuf, pathOut);
+                rowBuf += ",\"host\":";
+                JsonValue::AppendEscapedString(rowBuf, hostOut);
+                rowBuf += ",\"destIp\":";
+                JsonValue::AppendEscapedString(rowBuf, ipOut);
+                rowBuf += ",\"destPort\":";
+                AppendInt64(rowBuf, f.destPort);
+                rowBuf += ",\"protocol\":";
+                JsonValue::AppendEscapedString(rowBuf, f.protocol);
+                rowBuf += ",\"rule\":";
+                JsonValue::AppendEscapedString(rowBuf, ruleOut);
+                rowBuf += ",\"outbound\":";
+                JsonValue::AppendEscapedString(rowBuf, outboundOut);
+                rowBuf += ",\"watchRules\":";
+                JsonValue::AppendEscapedString(rowBuf, matchedWatch);
+                rowBuf += ",\"connCount\":";
+                AppendInt64(rowBuf, f.connCount);
+                rowBuf += ",\"failCount\":";
+                AppendInt64(rowBuf, f.failCount);
+                rowBuf += ",\"downBytes\":";
+                AppendInt64(rowBuf, f.downloadBytes);
+                rowBuf += ",\"upBytes\":";
+                AppendInt64(rowBuf, f.uploadBytes);
+                rowBuf += ",\"totalBytes\":";
+                AppendInt64(rowBuf, total);
+                rowBuf += ",\"sharePercent\":";
+                rowBuf += pctBuf;
+                rowBuf += "}\r\n";
+                ofs.write(rowBuf.data(), static_cast<std::streamsize>(rowBuf.size()));
             } else {
                 ofs << CsvEscape(f.hourBucket) << ','
                     << CsvEscape(f.source) << ','
@@ -250,7 +332,7 @@ bool DataExporter::Export(const TrafficDatabase& db, const ExportRequest& req) {
                     << f.destPort << ','
                     << CsvEscape(f.protocol) << ','
                     << CsvEscape(ruleOut) << ','
-                    << CsvEscape(f.outbound) << ','
+                    << CsvEscape(outboundOut) << ','
                     << CsvEscape(matchedWatch) << ','
                     << f.connCount << ','
                     << f.failCount << ','

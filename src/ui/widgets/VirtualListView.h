@@ -34,7 +34,10 @@ public:
     static void SetColumns(HWND lv, const std::vector<std::tuple<std::wstring, int, int>>& cols);
     static void UpdateColumnHeaders(HWND lv, const std::vector<std::wstring>& titles);
     static void FitColumnsToWidth(HWND lv, const std::vector<FlexColumn>& specs, int availWidth, UINT dpi);
+    static bool HasUserCustomizedColumns(HWND lv);
+    static void MarkUserCustomizedColumns(HWND lv, bool customized);
     static void ApplyTheme(HWND lv, const UiResources& res, HIMAGELIST rowHeightImgList = nullptr);
+    static void CycleSort(SortState& state, int clickedCol, bool firstAsc);
     static void UpdateSortArrows(HWND lv, const SortState& sort);
 
     // O(1) 刷新虚拟列表行数，并按逻辑键保持选中项与平滑视口不跳动

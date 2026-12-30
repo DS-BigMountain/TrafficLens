@@ -1,7 +1,11 @@
 #pragma once
 
 #include "ViewContext.h"
+#include "../../probes/WatchRuleMatcher.h"
 #include <windows.h>
+#include <atomic>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -60,8 +64,6 @@ private:
     HWND editDetailSearch_ = nullptr;
     bool suppressSearchChange_ = false;
     bool suppressLvNotify_ = false;
-    bool hasSavedRulesCols_ = false;
-    bool hasSavedDetailCols_ = false;
 
     // 几何缓存（Layout 单一真相源，Paint 直接复用）
     RECT rcRulesCard_{};
@@ -77,7 +79,12 @@ private:
     bool hoveredSearchClear_ = false;
 
     // 数据缓存
+    uint64_t rulesGen_ = 0;
+    std::shared_ptr<std::atomic<uint64_t>> latestRulesGen_ = std::make_shared<std::atomic<uint64_t>>(0);
+    uint64_t detailGen_ = 0;
+    std::shared_ptr<std::atomic<uint64_t>> latestDetailGen_ = std::make_shared<std::atomic<uint64_t>>(0);
     std::vector<WatchStatRow> rules_;
+    std::vector<CompiledWatchRule> compiledRules_;
     std::vector<std::string> ruleKeys_;
     std::vector<DetailedFlowRow> rawHistoryFlows_;
     std::vector<DetailedFlowRow> filteredHistoryFlows_;
@@ -86,6 +93,9 @@ private:
     std::wstring dispBuf_;
 
     const WatchStatRow* FindSelectedRule() const;
+    int FindSelectedRuleIndex() const;
+    void RebuildCompiledMatchers();
+    void UpdateDetailSearchEditRect();
     void SortRules();
     void SyncRulesList(const std::string& explicitSelectId = {});
     void RequestDetailRefresh();

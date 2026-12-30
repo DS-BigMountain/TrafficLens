@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <utility>
 
 #pragma warning(push)
 #pragma warning(disable: 4458)
@@ -18,71 +19,8 @@ using std::max;
 
 namespace tl {
 
-// RAII GDI+ 运行时守护（纯 CPU 抗锯齿矢量渲染，不加载 Direct3D/显卡驱动）
-class GdiplusGuard {
-public:
-    GdiplusGuard() {
-        Gdiplus::GdiplusStartupInput input;
-        if (Gdiplus::GdiplusStartup(&token_, &input, nullptr) == Gdiplus::Ok) {
-            started_ = true;
-        }
-    }
-    ~GdiplusGuard() {
-        if (started_) {
-            Gdiplus::GdiplusShutdown(token_);
-            started_ = false;
-        }
-    }
-    GdiplusGuard(const GdiplusGuard&) = delete;
-    GdiplusGuard& operator=(const GdiplusGuard&) = delete;
-
-private:
-    ULONG_PTR token_ = 0;
-    bool started_ = false;
-};
-
-struct ThemePalette {
-    static constexpr COLORREF BgCanvas      = RGB(243, 243, 243);
-    static constexpr COLORREF BgSurface     = RGB(255, 255, 255);
-    static constexpr COLORREF BgSurfaceAlt  = RGB(249, 249, 249);
-    static constexpr COLORREF BgDockTrack   = RGB(235, 235, 235);
-    static constexpr COLORREF BgMuted       = RGB(240, 240, 240);
-    static constexpr COLORREF BgHover       = RGB(245, 245, 245);
-    static constexpr COLORREF BgPressed     = RGB(232, 232, 232);
-    static constexpr COLORREF BgRowAlt      = RGB(252, 252, 252);
-    static constexpr COLORREF BgChildRow    = RGB(248, 248, 248);
-    static constexpr COLORREF BgRowSelected = RGB(238, 238, 238);
-
-    static constexpr COLORREF BorderSubtle  = RGB(229, 229, 229);
-    static constexpr COLORREF BorderStrong  = RGB(204, 204, 204);
-    static constexpr COLORREF Hairline      = RGB(240, 240, 240);
-
-    static constexpr COLORREF TextPrimary   = RGB(26, 26, 26);
-    static constexpr COLORREF TextBody      = RGB(64, 64, 64);
-    static constexpr COLORREF TextSecondary = RGB(96, 96, 96);
-    static constexpr COLORREF TextMuted     = RGB(138, 138, 138);
-
-    static constexpr COLORREF InkStrong     = RGB(38, 38, 38);
-    static constexpr COLORREF InkMedium     = RGB(115, 115, 115);
-    static constexpr COLORREF PillBg        = RGB(242, 242, 242);
-    static constexpr COLORREF PillStrongBg  = RGB(234, 234, 234);
-    static constexpr COLORREF PillBorder    = RGB(218, 218, 218);
-    static constexpr COLORREF PillFg        = RGB(51, 51, 51);
-
-    static constexpr COLORREF DangerFg      = RGB(196, 43, 28);
-    static constexpr COLORREF DangerSoft    = RGB(253, 244, 244);
-    static constexpr COLORREF DangerHover   = RGB(250, 232, 232);
-    static constexpr COLORREF DangerBorder  = RGB(230, 185, 180);
-
-    static constexpr COLORREF SuccessFg     = RGB(15, 123, 15);
-    static constexpr COLORREF SuccessSoft   = RGB(243, 249, 243);
-    static constexpr COLORREF SuccessBorder = RGB(198, 224, 198);
-
-    static constexpr COLORREF WinDefaultAccent = RGB(0, 103, 192);
-};
-
 struct SystemAccent {
-    COLORREF base     = ThemePalette::WinDefaultAccent;
+    COLORREF base     = RGB(0, 103, 192);
     COLORREF hover    = RGB(0, 92, 173);
     COLORREF pressed  = RGB(0, 78, 148);
     COLORREF soft     = RGB(235, 243, 250);
@@ -100,50 +38,6 @@ inline COLORREF BlendRgb(COLORREF a, COLORREF b, double tB) {
         mix(GetBValue(a), GetBValue(b)));
 }
 
-inline SystemAccent QueryWindowsSystemAccent() {
-    COLORREF raw = ThemePalette::WinDefaultAccent;
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-        DWORD val = 0;
-        DWORD sz = sizeof(val);
-        DWORD type = 0;
-        if (RegQueryValueExW(hKey, L"AccentColor", nullptr, &type, reinterpret_cast<BYTE*>(&val), &sz) == ERROR_SUCCESS && type == REG_DWORD) {
-            raw = static_cast<COLORREF>(val & 0x00FFFFFFu);
-        } else {
-            sz = sizeof(val);
-            if (RegQueryValueExW(hKey, L"ColorizationColor", nullptr, &type, reinterpret_cast<BYTE*>(&val), &sz) == ERROR_SUCCESS && type == REG_DWORD) {
-                raw = RGB((val >> 16) & 0xFFu, (val >> 8) & 0xFFu, val & 0xFFu);
-            }
-        }
-        RegCloseKey(hKey);
-    }
-
-    double lum = (0.299 * GetRValue(raw) + 0.587 * GetGValue(raw) + 0.114 * GetBValue(raw)) / 255.0;
-    COLORREF base = raw;
-    if (lum > 0.50) {
-        double darken = std::clamp((lum - 0.42) / std::max(0.01, lum), 0.12, 0.55);
-        base = BlendRgb(raw, RGB(0, 0, 0), darken);
-    }
-
-    SystemAccent out;
-    out.base     = base;
-    out.hover    = BlendRgb(base, RGB(0, 0, 0), 0.10);
-    out.pressed  = BlendRgb(base, RGB(0, 0, 0), 0.22);
-    out.soft     = BlendRgb(base, RGB(255, 255, 255), 0.88);
-    out.disabled = BlendRgb(base, RGB(220, 220, 220), 0.58);
-    return out;
-}
-
-inline const SystemAccent& GetSystemAccent(bool refresh = false) {
-    static bool initialized = false;
-    static SystemAccent cached{};
-    if (!initialized || refresh) {
-        cached = QueryWindowsSystemAccent();
-        initialized = true;
-    }
-    return cached;
-}
-
 inline Gdiplus::Color ToGpColor(COLORREF c, BYTE alpha = 255) {
     return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
 }
@@ -156,14 +50,16 @@ enum class ModernButtonKind {
 };
 
 struct UiResources {
-    UINT dpi = 96;
+    static constexpr int kGlobalUiScaleNum = 5;
+    static constexpr int kGlobalUiScaleDen = 4;
+
+    UINT rawDpi = 96;
+    UINT dpi = 120;
     HFONT fontRegular = nullptr;
     HFONT fontMedium = nullptr;
     HFONT fontSection = nullptr;
     HFONT fontTitle = nullptr;
-    HFONT fontKpi = nullptr;
     HFONT fontKpiSm = nullptr;
-    HFONT fontKpiPct = nullptr;
     HFONT fontSmall = nullptr;
     HFONT fontSmallBold = nullptr;
     HFONT fontHeader = nullptr;
@@ -175,7 +71,31 @@ struct UiResources {
     HBRUSH brSurfaceAlt = nullptr;
     HBRUSH brMuted = nullptr;
 
+    UiResources() = default;
+    UiResources(const UiResources&) = delete;
+    UiResources& operator=(const UiResources&) = delete;
+
+    void Swap(UiResources& other) noexcept {
+        std::swap(rawDpi, other.rawDpi);
+        std::swap(dpi, other.dpi);
+        std::swap(fontRegular, other.fontRegular);
+        std::swap(fontMedium, other.fontMedium);
+        std::swap(fontSection, other.fontSection);
+        std::swap(fontTitle, other.fontTitle);
+        std::swap(fontKpiSm, other.fontKpiSm);
+        std::swap(fontSmall, other.fontSmall);
+        std::swap(fontSmallBold, other.fontSmallBold);
+        std::swap(fontHeader, other.fontHeader);
+        std::swap(fontBadge, other.fontBadge);
+        std::swap(fontMono, other.fontMono);
+        std::swap(brCanvas, other.brCanvas);
+        std::swap(brSurface, other.brSurface);
+        std::swap(brSurfaceAlt, other.brSurfaceAlt);
+        std::swap(brMuted, other.brMuted);
+    }
+
     int S(int px) const { return MulDiv(px, static_cast<int>(dpi), 96); }
+    int SRaw(int px) const { return MulDiv(px, static_cast<int>(rawDpi), 96); }
     float Sf(float px) const { return px * static_cast<float>(dpi) / 96.0f; }
 
     void RefreshBrushes(COLORREF canvas, COLORREF surface, COLORREF surfaceAlt, COLORREF muted) {
@@ -189,9 +109,10 @@ struct UiResources {
         resetBr(brMuted, muted);
     }
 
-    void Init(UINT targetDpi, COLORREF canvas = ThemePalette::BgCanvas, COLORREF surface = ThemePalette::BgSurface, COLORREF surfaceAlt = ThemePalette::BgSurfaceAlt, COLORREF muted = ThemePalette::BgMuted) {
+    void Init(UINT targetDpi, COLORREF canvas = RGB(243, 243, 243), COLORREF surface = RGB(255, 255, 255), COLORREF surfaceAlt = RGB(249, 249, 249), COLORREF muted = RGB(240, 240, 240)) {
         Destroy();
-        dpi = targetDpi ? targetDpi : 96;
+        rawDpi = targetDpi ? targetDpi : 96;
+        dpi = static_cast<UINT>(MulDiv(static_cast<int>(rawDpi), kGlobalUiScaleNum, kGlobalUiScaleDen));
 
         auto hasFontFamily = [](const wchar_t* face) -> bool {
             bool found = false;
@@ -225,9 +146,7 @@ struct UiResources {
         fontMedium   = mkFontHalfPt(23, FW_SEMIBOLD, uiTextFace); // 11.5pt 选中项与主实体的半粗强调
         fontSection  = mkFontHalfPt(25, FW_SEMIBOLD, uiTextFace); // 12.5pt 卡片区块标题
         fontTitle    = mkFontHalfPt(35, FW_SEMIBOLD, uiDispFace); // 17.5pt 页面主标题
-        fontKpi      = mkFontHalfPt(40, FW_SEMIBOLD, uiDispFace); // 20.0pt 主指标数值
         fontKpiSm    = mkFontHalfPt(32, FW_SEMIBOLD, uiDispFace); // 16.0pt KPI 卡片主读数
-        fontKpiPct   = mkFontHalfPt(22, FW_SEMIBOLD, uiTextFace); // 11.0pt 占比读数
         fontSmall     = mkFontHalfPt(21, FW_NORMAL,   uiTextFace); // 10.5pt 次级标签与坐标轴
         fontSmallBold = mkFontHalfPt(21, FW_SEMIBOLD, uiTextFace); // 10.5pt 分段控件选中态（与常规态等字号不跳动）
         fontHeader    = mkFontHalfPt(21, FW_NORMAL,   uiTextFace); // 10.5pt 表头（清爽常规字重）
@@ -248,9 +167,7 @@ struct UiResources {
         delObj(fontMedium);
         delObj(fontSection);
         delObj(fontTitle);
-        delObj(fontKpi);
         delObj(fontKpiSm);
-        delObj(fontKpiPct);
         delObj(fontSmall);
         delObj(fontSmallBold);
         delObj(fontHeader);

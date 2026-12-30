@@ -20,33 +20,44 @@ TTTOOLINFOW MakeTrackedToolInfo(HWND owner, const wchar_t* text) {
 
 } // namespace
 
-HoverTooltip::~HoverTooltip() {
+TrackedTooltip::~TrackedTooltip() {
     Detach();
 }
 
-LRESULT CALLBACK HoverTooltip::TipSubclassProc(
+LRESULT CALLBACK TrackedTooltip::TipSubclassProc(
     HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
     UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
-    auto* self = reinterpret_cast<HoverTooltip*>(dwRefData);
+    auto* self = reinterpret_cast<TrackedTooltip*>(dwRefData);
     if (msg == WM_TIMER && wParam == kHoverTimerId && self) {
         KillTimer(hwnd, kHoverTimerId);
         if (self->pendingShow_ && !self->activeText_.empty()) {
             self->pendingShow_ = false;
-            self->ShowTracked(self->pendingClientPt_);
+            self->ShowNow(self->pendingClientPt_);
         }
         return 0;
     }
     if (msg == WM_NCDESTROY) {
+        KillTimer(hwnd, kHoverTimerId);
+        if (self && self->tipHwnd_ == hwnd) {
+            self->tipHwnd_ = nullptr;
+            self->trackingActive_ = false;
+            self->pendingShow_ = false;
+        }
         RemoveWindowSubclass(hwnd, TipSubclassProc, uIdSubclass);
     }
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
-void HoverTooltip::Attach(HWND owner, HINSTANCE hInst, UINT dpi) {
+void TrackedTooltip::Attach(HWND owner, HINSTANCE hInst, UINT dpi, int maxWidthDip) {
     Detach();
     if (!owner || !IsWindow(owner)) return;
     owner_ = owner;
-    dpi_ = dpi ? dpi : 96;
+    dpi_ = dpi ? dpi : GetDpiForWindow(owner_);
+    if (dpi_ == 0) dpi_ = 96;
+    maxWidthDip_ = maxWidthDip > 0 ? maxWidthDip : 460;
+    if (!hInst) {
+        hInst = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(owner_, GWLP_HINSTANCE));
+    }
 
     tipHwnd_ = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -66,27 +77,136 @@ void HoverTooltip::Attach(HWND owner, HINSTANCE hInst, UINT dpi) {
     ApplyTheme(ThemeManager::IsDark(), dpi_);
 }
 
-void HoverTooltip::Detach() {
+void TrackedTooltip::Detach() {
     Hide();
-    if (tipHwnd_ && IsWindow(tipHwnd_)) {
-        RemoveWindowSubclass(tipHwnd_, TipSubclassProc, kSubclassId);
-        DestroyWindow(tipHwnd_);
-    }
+    HWND tip = tipHwnd_;
     tipHwnd_ = nullptr;
     owner_ = nullptr;
-    entries_.clear();
+    if (tip && IsWindow(tip)) {
+        RemoveWindowSubclass(tip, TipSubclassProc, kSubclassId);
+        DestroyWindow(tip);
+    }
 }
 
-void HoverTooltip::ApplyTheme(bool isDark, UINT dpi) {
+void TrackedTooltip::ApplyTheme(bool isDark, UINT dpi) {
     isDark_ = isDark;
-    dpi_ = dpi ? dpi : 96;
+    if (dpi) dpi_ = dpi;
     if (!tipHwnd_ || !IsWindow(tipHwnd_)) return;
 
     SetWindowTheme(tipHwnd_, isDark_ ? L"DarkMode_Explorer" : L"Explorer", nullptr);
     const auto& pal = ThemeManager::Colors();
     SendMessageW(tipHwnd_, TTM_SETTIPBKCOLOR, static_cast<WPARAM>(pal.bgSurface), 0);
     SendMessageW(tipHwnd_, TTM_SETTIPTEXTCOLOR, static_cast<WPARAM>(pal.textPrimary), 0);
-    SendMessageW(tipHwnd_, TTM_SETMAXTIPWIDTH, 0, MulDiv(460, static_cast<int>(dpi_), 96));
+    SendMessageW(tipHwnd_, TTM_SETMAXTIPWIDTH, 0, MulDiv(maxWidthDip_, static_cast<int>(dpi_), 96));
+}
+
+void TrackedTooltip::UpdateTipText(const std::wstring& text) {
+    if (!tipHwnd_ || !owner_ || !IsWindow(tipHwnd_)) return;
+    TTTOOLINFOW ti = MakeTrackedToolInfo(owner_, text.c_str());
+    SendMessageW(tipHwnd_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
+void TrackedTooltip::ShowNow(POINT clientPt) {
+    if (!tipHwnd_ || !owner_ || !IsWindow(tipHwnd_) || !IsWindow(owner_) ||
+        !IsWindowVisible(owner_) || IsIconic(owner_) || activeText_.empty()) {
+        Hide();
+        return;
+    }
+
+    HWND root = GetAncestor(owner_, GA_ROOT);
+    if (root && root != owner_ && (!IsWindowVisible(root) || IsIconic(root))) {
+        Hide();
+        return;
+    }
+
+    POINT scrPt = clientPt;
+    ClientToScreen(owner_, &scrPt);
+    int dpi = static_cast<int>(dpi_ ? dpi_ : 96);
+    int x = scrPt.x + MulDiv(12, dpi, 96);
+    int y = scrPt.y + MulDiv(20, dpi, 96);
+
+    HMONITOR hMon = MonitorFromPoint(scrPt, MONITOR_DEFAULTTONULL);
+    if (!hMon) {
+        hMon = MonitorFromWindow(root ? root : owner_, MONITOR_DEFAULTTONULL);
+    }
+    if (hMon) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hMon, &mi)) {
+            int maxX = std::max<int>(mi.rcWork.left, mi.rcWork.right - MulDiv(120, dpi, 96));
+            int maxY = std::max<int>(mi.rcWork.top, mi.rcWork.bottom - MulDiv(40, dpi, 96));
+            x = std::clamp<int>(x, mi.rcWork.left + MulDiv(4, dpi, 96), maxX);
+            y = std::clamp<int>(y, mi.rcWork.top + MulDiv(4, dpi, 96), maxY);
+        }
+    }
+
+    SendMessageW(tipHwnd_, TTM_TRACKPOSITION, 0, MAKELPARAM(x, y));
+    TTTOOLINFOW ti = MakeTrackedToolInfo(owner_, activeText_.c_str());
+    SendMessageW(tipHwnd_, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&ti));
+    trackingActive_ = true;
+}
+
+void TrackedTooltip::ShowDelayedOrUpdate(const std::wstring& text, POINT clientPt) {
+    if (!tipHwnd_ || !owner_ || !IsWindow(tipHwnd_) || text.empty()) {
+        Hide();
+        return;
+    }
+    activeText_ = text;
+    pendingClientPt_ = clientPt;
+    UpdateTipText(activeText_);
+
+    if (trackingActive_) {
+        KillTimer(tipHwnd_, kHoverTimerId);
+        pendingShow_ = false;
+        ShowNow(clientPt);
+    } else {
+        pendingShow_ = true;
+        SetTimer(tipHwnd_, kHoverTimerId, kHoverDelayMs, nullptr);
+    }
+}
+
+void TrackedTooltip::UpdatePendingPos(POINT clientPt) {
+    if (pendingShow_) {
+        pendingClientPt_ = clientPt;
+    }
+}
+
+void TrackedTooltip::Hide() {
+    if (tipHwnd_ && IsWindow(tipHwnd_)) {
+        KillTimer(tipHwnd_, kHoverTimerId);
+        if (trackingActive_ && owner_) {
+            TTTOOLINFOW ti = MakeTrackedToolInfo(owner_, L"");
+            SendMessageW(tipHwnd_, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&ti));
+        }
+    }
+    trackingActive_ = false;
+    pendingShow_ = false;
+    activeText_.clear();
+}
+
+HoverTooltip::~HoverTooltip() {
+    Detach();
+}
+
+void HoverTooltip::Attach(HWND owner, HINSTANCE hInst, UINT dpi) {
+    Detach();
+    if (!owner || !IsWindow(owner)) return;
+    owner_ = owner;
+    tip_.Attach(owner_, hInst, dpi, 460);
+    if (!tip_.IsAttached()) {
+        owner_ = nullptr;
+    }
+}
+
+void HoverTooltip::Detach() {
+    tip_.Detach();
+    owner_ = nullptr;
+    activeRect_ = {};
+    entries_.clear();
+}
+
+void HoverTooltip::ApplyTheme(bool isDark, UINT dpi) {
+    tip_.ApplyTheme(isDark, dpi);
 }
 
 void HoverTooltip::ClearAll() {
@@ -121,45 +241,8 @@ void HoverTooltip::RegisterIfTruncated(HDC hdc, const std::wstring& text, const 
     }
 }
 
-void HoverTooltip::UpdateTipText(const std::wstring& text) {
-    if (!tipHwnd_ || !owner_ || !IsWindow(tipHwnd_)) return;
-    TTTOOLINFOW ti = MakeTrackedToolInfo(owner_, text.c_str());
-    SendMessageW(tipHwnd_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
-}
-
-void HoverTooltip::ShowTracked(POINT clientPt) {
-    if (!tipHwnd_ || !owner_ || !IsWindow(tipHwnd_) || !IsWindow(owner_) ||
-        !IsWindowVisible(owner_) || IsIconic(owner_) || activeText_.empty()) {
-        Hide();
-        return;
-    }
-
-    POINT scrPt = clientPt;
-    ClientToScreen(owner_, &scrPt);
-    int x = scrPt.x + MulDiv(12, static_cast<int>(dpi_), 96);
-    int y = scrPt.y + MulDiv(20, static_cast<int>(dpi_), 96);
-
-    // 仅当宿主窗口位于可见显示器上时钳制到工作区，确保离屏后台窗口永不将提示框弹出至桌面
-    HMONITOR hMon = MonitorFromWindow(owner_, MONITOR_DEFAULTTONULL);
-    if (hMon) {
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(hMon, &mi)) {
-            int maxX = std::max<int>(mi.rcWork.left, mi.rcWork.right - MulDiv(120, static_cast<int>(dpi_), 96));
-            int maxY = std::max<int>(mi.rcWork.top, mi.rcWork.bottom - MulDiv(40, static_cast<int>(dpi_), 96));
-            x = std::clamp<int>(x, mi.rcWork.left + MulDiv(4, static_cast<int>(dpi_), 96), maxX);
-            y = std::clamp<int>(y, mi.rcWork.top + MulDiv(4, static_cast<int>(dpi_), 96), maxY);
-        }
-    }
-
-    SendMessageW(tipHwnd_, TTM_TRACKPOSITION, 0, MAKELPARAM(x, y));
-    TTTOOLINFOW ti = MakeTrackedToolInfo(owner_, activeText_.c_str());
-    SendMessageW(tipHwnd_, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&ti));
-    trackingActive_ = true;
-}
-
 void HoverTooltip::UpdateMouse(HWND owner, POINT clientPt) {
-    if (!tipHwnd_ || !owner_ || owner != owner_ || !IsWindow(tipHwnd_)) return;
+    if (!tip_.IsAttached() || !owner_ || owner != owner_) return;
 
     int found = -1;
     for (int i = static_cast<int>(entries_.size()) - 1; i >= 0; --i) {
@@ -174,42 +257,18 @@ void HoverTooltip::UpdateMouse(HWND owner, POINT clientPt) {
     }
 
     const auto& entry = entries_[static_cast<size_t>(found)];
-    if (EqualRect(&entry.rect, &activeRect_) && entry.text == activeText_ && (trackingActive_ || pendingShow_)) {
-        if (pendingShow_) pendingClientPt_ = clientPt;
+    if (EqualRect(&entry.rect, &activeRect_) && entry.text == tip_.ActiveText() && tip_.IsActiveOrPending()) {
+        tip_.UpdatePendingPos(clientPt);
         return;
     }
 
     activeRect_ = entry.rect;
-    activeText_ = entry.text;
-    pendingClientPt_ = clientPt;
-    UpdateTipText(activeText_);
-
-    if (trackingActive_) {
-        KillTimer(tipHwnd_, kHoverTimerId);
-        pendingShow_ = false;
-        ShowTracked(clientPt);
-    } else {
-        pendingShow_ = true;
-        SetTimer(tipHwnd_, kHoverTimerId, 200, nullptr);
-    }
+    tip_.ShowDelayedOrUpdate(entry.text, clientPt);
 }
 
 void HoverTooltip::Hide() {
-    if (tipHwnd_ && IsWindow(tipHwnd_)) {
-        KillTimer(tipHwnd_, kHoverTimerId);
-        if (trackingActive_ && owner_) {
-            TTTOOLINFOW ti = MakeTrackedToolInfo(owner_, L"");
-            SendMessageW(tipHwnd_, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&ti));
-        }
-    }
-    trackingActive_ = false;
-    pendingShow_ = false;
+    tip_.Hide();
     activeRect_ = {};
-    activeText_.clear();
-}
-
-const std::wstring& HoverTooltip::ActiveText() const {
-    return activeText_;
 }
 
 } // namespace tl

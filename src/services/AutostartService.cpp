@@ -2,6 +2,7 @@
 #include "../core/Logger.h"
 #include <windows.h>
 #include <oleauto.h>
+#include <sddl.h>
 #include <taskschd.h>
 #include <string>
 #include <vector>
@@ -44,7 +45,35 @@ std::wstring GetCurrentExePath() {
     return {};
 }
 
-std::wstring GetCurrentUserQualifiedName() {
+std::wstring StripOuterQuotes(const std::wstring& s) {
+    if (s.size() >= 2 && s.front() == L'"' && s.back() == L'"') {
+        return s.substr(1, s.size() - 2);
+    }
+    return s;
+}
+
+std::wstring QuoteIfNeeded(const std::wstring& path) {
+    if (path.empty()) return {};
+    if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"') {
+        return path;
+    }
+    if (path.find(L' ') != std::wstring::npos || path.find(L'\t') != std::wstring::npos) {
+        return L"\"" + path + L"\"";
+    }
+    return path;
+}
+
+std::wstring ExtractParentDirectory(const std::wstring& path) {
+    std::wstring unquoted = StripOuterQuotes(path);
+    size_t slash = unquoted.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return {};
+    if (slash == 2 && unquoted.size() >= 3 && unquoted[1] == L':') {
+        return unquoted.substr(0, 3);
+    }
+    return unquoted.substr(0, slash);
+}
+
+std::wstring GetCurrentUserIdentifier() {
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return {};
     DWORD needed = 0;
@@ -54,13 +83,19 @@ std::wstring GetCurrentUserQualifiedName() {
         std::vector<uint8_t> buf(needed);
         if (GetTokenInformation(token, TokenUser, buf.data(), needed, &needed)) {
             auto* tu = reinterpret_cast<const TOKEN_USER*>(buf.data());
-            wchar_t name[256]{};
-            wchar_t dom[256]{};
-            DWORD nLen = 256, dLen = 256;
-            SID_NAME_USE use = SidTypeUnknown;
-            if (LookupAccountSidW(nullptr, tu->User.Sid, name, &nLen, dom, &dLen, &use)) {
-                if (dLen > 0) result = std::wstring(dom, dLen) + L"\\" + std::wstring(name, nLen);
-                else result = std::wstring(name, nLen);
+            LPWSTR sidStr = nullptr;
+            if (ConvertSidToStringSidW(tu->User.Sid, &sidStr) && sidStr) {
+                result.assign(sidStr);
+                LocalFree(sidStr);
+            } else {
+                wchar_t name[256]{};
+                wchar_t dom[256]{};
+                DWORD nLen = 256, dLen = 256;
+                SID_NAME_USE use = SidTypeUnknown;
+                if (LookupAccountSidW(nullptr, tu->User.Sid, name, &nLen, dom, &dLen, &use)) {
+                    if (dLen > 0) result = std::wstring(dom, dLen) + L"\\" + std::wstring(name, nLen);
+                    else result = std::wstring(name, nLen);
+                }
             }
         }
     }
@@ -112,73 +147,92 @@ bool ConfigureScheduledTask(bool create, const std::wstring& exePath) {
 
     ComPtr<ITaskFolder> rootFolder;
     BstrGuard rootPath(L"\\");
-    if (FAILED(svc->GetFolder(rootPath, &rootFolder))) {
+    if (!rootPath || FAILED(svc->GetFolder(rootPath, &rootFolder)) || !rootFolder) {
         return false;
     }
 
     BstrGuard taskName(kTaskName);
+    if (!taskName) return false;
     if (!create) {
+        ComPtr<IRegisteredTask> existing;
+        HRESULT getHr = rootFolder->GetTask(taskName, &existing);
+        if (getHr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
+            getHr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) {
+            return true;
+        }
         HRESULT hr = rootFolder->DeleteTask(taskName, 0);
-        return SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        if (SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) {
+            return true;
+        }
+        if (hr == E_ACCESSDENIED) {
+            Logger::Warn("AutostartService", "DeleteTask failed with E_ACCESSDENIED (requires Administrator privilege).");
+        }
+        return false;
     }
 
     ComPtr<ITaskDefinition> task;
-    if (FAILED(svc->NewTask(0, &task))) return false;
+    if (FAILED(svc->NewTask(0, &task)) || !task) return false;
 
     ComPtr<IRegistrationInfo> regInfo;
-    if (SUCCEEDED(task->get_RegistrationInfo(&regInfo))) {
+    if (FAILED(task->get_RegistrationInfo(&regInfo)) || !regInfo) return false;
+    {
         BstrGuard author(L"TrafficLens");
-        regInfo->put_Author(author);
+        if (!author || FAILED(regInfo->put_Author(author))) return false;
     }
 
-    std::wstring currentUser = GetCurrentUserQualifiedName();
+    std::wstring currentUser = GetCurrentUserIdentifier();
     ComPtr<IPrincipal> principal;
-    if (SUCCEEDED(task->get_Principal(&principal))) {
-        if (!currentUser.empty()) {
-            BstrGuard userB(currentUser.c_str());
-            principal->put_UserId(userB);
-        }
-        principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN);
-        principal->put_RunLevel(TASK_RUNLEVEL_HIGHEST);
+    if (FAILED(task->get_Principal(&principal)) || !principal) return false;
+    if (!currentUser.empty()) {
+        BstrGuard userB(currentUser.c_str());
+        if (!userB || FAILED(principal->put_UserId(userB))) return false;
     }
+    if (FAILED(principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN))) return false;
+    if (FAILED(principal->put_RunLevel(TASK_RUNLEVEL_HIGHEST))) return false;
 
     ComPtr<ITaskSettings> settings;
-    if (SUCCEEDED(task->get_Settings(&settings))) {
-        settings->put_StartWhenAvailable(VARIANT_TRUE);
-        settings->put_DisallowStartIfOnBatteries(VARIANT_FALSE);
-        settings->put_StopIfGoingOnBatteries(VARIANT_FALSE);
+    if (FAILED(task->get_Settings(&settings)) || !settings) return false;
+    if (FAILED(settings->put_StartWhenAvailable(VARIANT_TRUE))) return false;
+    if (FAILED(settings->put_DisallowStartIfOnBatteries(VARIANT_FALSE))) return false;
+    if (FAILED(settings->put_StopIfGoingOnBatteries(VARIANT_FALSE))) return false;
+    {
         BstrGuard noLimit(L"PT0S");
-        settings->put_ExecutionTimeLimit(noLimit);
-        settings->put_MultipleInstances(TASK_INSTANCES_IGNORE_NEW);
+        if (!noLimit || FAILED(settings->put_ExecutionTimeLimit(noLimit))) return false;
     }
+    if (FAILED(settings->put_MultipleInstances(TASK_INSTANCES_IGNORE_NEW))) return false;
 
     ComPtr<ITriggerCollection> triggers;
-    if (SUCCEEDED(task->get_Triggers(&triggers))) {
-        ComPtr<ITrigger> trigger;
-        if (SUCCEEDED(triggers->Create(TASK_TRIGGER_LOGON, &trigger))) {
-            ComPtr<ILogonTrigger> logonTrig;
-            if (SUCCEEDED(trigger->QueryInterface(IID_ILogonTrigger, reinterpret_cast<void**>(&logonTrig)))) {
-                if (!currentUser.empty()) {
-                    BstrGuard userB(currentUser.c_str());
-                    logonTrig->put_UserId(userB);
-                }
-                BstrGuard delay(L"PT5S");
-                logonTrig->put_Delay(delay);
-            }
-        }
+    if (FAILED(task->get_Triggers(&triggers)) || !triggers) return false;
+    ComPtr<ITrigger> trigger;
+    if (FAILED(triggers->Create(TASK_TRIGGER_LOGON, &trigger)) || !trigger) return false;
+    ComPtr<ILogonTrigger> logonTrig;
+    if (FAILED(trigger->QueryInterface(IID_ILogonTrigger, reinterpret_cast<void**>(&logonTrig))) || !logonTrig) return false;
+    if (!currentUser.empty()) {
+        BstrGuard userB(currentUser.c_str());
+        if (!userB || FAILED(logonTrig->put_UserId(userB))) return false;
+    }
+    {
+        BstrGuard delay(L"PT5S");
+        if (!delay || FAILED(logonTrig->put_Delay(delay))) return false;
     }
 
     ComPtr<IActionCollection> actions;
-    if (SUCCEEDED(task->get_Actions(&actions))) {
-        ComPtr<IAction> action;
-        if (SUCCEEDED(actions->Create(TASK_ACTION_EXEC, &action))) {
-            ComPtr<IExecAction> exec;
-            if (SUCCEEDED(action->QueryInterface(IID_IExecAction, reinterpret_cast<void**>(&exec)))) {
-                BstrGuard pathB(exePath.c_str());
-                BstrGuard argsB(L"--minimized");
-                exec->put_Path(pathB);
-                exec->put_Arguments(argsB);
-            }
+    if (FAILED(task->get_Actions(&actions)) || !actions) return false;
+    ComPtr<IAction> action;
+    if (FAILED(actions->Create(TASK_ACTION_EXEC, &action)) || !action) return false;
+    ComPtr<IExecAction> exec;
+    if (FAILED(action->QueryInterface(IID_IExecAction, reinterpret_cast<void**>(&exec))) || !exec) return false;
+    {
+        std::wstring quotedPath = QuoteIfNeeded(exePath);
+        std::wstring workDir = ExtractParentDirectory(exePath);
+        BstrGuard pathB(quotedPath.c_str());
+        BstrGuard argsB(L"--minimized");
+        if (!pathB || !argsB) return false;
+        if (FAILED(exec->put_Path(pathB))) return false;
+        if (FAILED(exec->put_Arguments(argsB))) return false;
+        if (!workDir.empty()) {
+            BstrGuard workDirB(workDir.c_str());
+            if (!workDirB || FAILED(exec->put_WorkingDirectory(workDirB))) return false;
         }
     }
 
@@ -249,14 +303,17 @@ bool AutostartService::IsElevatedTaskEnabled() {
     return QueryElevatedTaskInfo(enabled, path) && enabled;
 }
 
-bool AutostartService::IsEnabled() {
-    return IsElevatedTaskEnabled() || IsRunKeyEnabled();
+void AutostartService::QueryState(bool& outEnabled, bool& outElevated) {
+    bool taskEnabled = false;
+    std::wstring path;
+    outElevated = QueryElevatedTaskInfo(taskEnabled, path) && taskEnabled;
+    outEnabled = outElevated || IsRunKeyEnabled();
 }
 
 bool AutostartService::SetEnabled(bool enabled, bool elevatedTask) {
     if (!enabled) {
-        bool runOk = SetRunKey(false);
         bool taskOk = ConfigureScheduledTask(false, {});
+        bool runOk = SetRunKey(false);
         return runOk && taskOk;
     }
 
@@ -284,7 +341,8 @@ void AutostartService::SyncExecutablePathIfEnabled() {
     bool taskEnabled = false;
     std::wstring taskExePath;
     if (QueryElevatedTaskInfo(taskEnabled, taskExePath) && taskEnabled) {
-        if (_wcsicmp(taskExePath.c_str(), exe.c_str()) != 0) {
+        std::wstring normalizedTaskExe = StripOuterQuotes(taskExePath);
+        if (_wcsicmp(normalizedTaskExe.c_str(), exe.c_str()) != 0) {
             ConfigureScheduledTask(true, exe);
         }
     }
