@@ -27,7 +27,7 @@ TrafficLens breaks traffic back down by process, destination address, proxy vers
 - Live Traffic combines a unified Logs view (aggregating live core logs and historical connection traces with log-level filtering) and active connections (with manual termination); Traffic Audit provides multi-dimensional statistics across normal connections, sub-second ephemeral flows, rule rejections, and dial or relay failures, supporting stacked multi-keyword search with highlighting, proportional proxy-to-direct bars, and a second-level Connection Timeline in the detail pane.
 - Allows watch rules on specific ports, subnets, or applications with daily quota or live rate thresholds that trigger system notifications when exceeded.
 - Generates copy-ready routing rules for Clash / Mihomo, sing-box, Surge / Loon, or V2Ray / Xray directly from audit records when misrouted targets are spotted.
-- Keeps all data local with anonymized export, backup, and scheduled cleanup, along with light/dark themes and system tray residency; closing to the tray releases UI resources to reduce background memory usage.
+- Keeps all data local with anonymized export, backup, and scheduled cleanup, along with light/dark themes, UI scaling, and system tray residency; closing to the tray releases UI resources to reduce background memory usage.
 
 ## Process Proxy
 
