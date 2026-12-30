@@ -54,7 +54,15 @@ struct AppConfig {
     int schemaVersion = 2;
     std::string language = "zh-CN";
     ThemeMode themeMode = ThemeMode::System;
+    int uiScalePercent = 100; // 90, 100, 110, 125
     ProbeMode probeMode = ProbeMode::ProxyOnly;
+
+    static int NormalizeUiScalePercent(int pct) {
+        if (pct <= 95) return 90;
+        if (pct <= 105) return 100;
+        if (pct <= 117) return 110;
+        return 125;
+    }
     ProxyEndpointMode proxyEndpointMode = ProxyEndpointMode::AutoNamedPipe;
     std::string manualHost = "127.0.0.1";
     int manualPort = 9097;

@@ -24,6 +24,9 @@ const char* kCatKeys[4] = {
     "Settings.Cat.Diagnostics"
 };
 
+constexpr int kUiScaleValues[4] = { 90, 100, 110, 125 };
+const wchar_t* kUiScaleLabels[4] = { L"90%", L"100%", L"110%", L"125%" };
+
 constexpr int kAutoPruneDays[6] = { 0, 7, 30, 90, 180, 365 };
 const char* kAutoPruneKeys[6] = {
     "Settings.AutoPrune.OffShort",
@@ -459,62 +462,62 @@ void SettingsView::Layout(const RECT& rc) {
     if (W <= 0 || H <= 0) return;
 
     // 1. 顶部水平下划线标签条
-    int tabH = res.S(40);
+    int tabH = res.S(36);
     rcTabBar_ = { rc.left, rc.top, rc.right, rc.top + tabH };
     int tx = rc.left;
     HDC hdc = GetDC(host_.hwnd);
     HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontMedium) : nullptr;
     auto measureMedW = [&](const std::wstring& lbl, int minW, int padTotal) {
-        SIZE sz{ minW, res.S(20) };
+        SIZE sz{ minW, res.S(18) };
         if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
         return std::max<int>(minW, static_cast<int>(sz.cx) + padTotal);
     };
     for (int i = 0; i < 4; ++i) {
-        int tw = measureMedW(Localization::TW(kCatKeys[i]), res.S(84), res.S(28));
+        int tw = measureMedW(Localization::TW(kCatKeys[i]), res.S(76), res.S(24));
         rcCatBtns_[i] = { tx, rc.top, tx + tw, rc.top + tabH };
         tx += tw + res.S(6);
     }
 
-    rcPanel_ = { rc.left, rcTabBar_.bottom + res.S(12), rc.right, rc.bottom };
+    rcPanel_ = { rc.left, rcTabBar_.bottom + res.S(10), rc.right, rc.bottom };
     int activeCat = std::clamp(host_.state->settingsCategory, 0, 3);
     int panelH = std::max(0, static_cast<int>(rcPanel_.bottom - rcPanel_.top));
 
-    int pad = res.S(20);
+    int pad = res.S(18);
     int sbMargin = res.S(8);
     int px = rcPanel_.left + pad;
     int pr = rcPanel_.right - pad - sbMargin;
-    int labelW = res.S(195);
+    int labelW = std::min<int>(res.S(170), std::max<int>(res.S(110), (pr - px) * 30 / 100));
     int ctlX = px + labelW;
-    int gap = res.S(12);
+    int gap = res.S(10);
 
     // 预计算当前激活分类的自然内容高度并夹紧 scrollY_
-    int cat0H = res.S(152) + gap + res.S(220) + gap + res.S(98);
-    int cat1H = res.S(54) + res.S(50) + res.S(50) + res.S(46) + res.S(48) + res.S(38) + res.S(38) + res.S(42) + res.S(52) + res.S(36) + res.S(20);
+    int cat0H = res.S(178) + gap + res.S(190) + gap + res.S(88);
+    int cat1H = res.S(48) + res.S(42) + res.S(42) + res.S(40) + res.S(42) + res.S(34) + res.S(34) + res.S(38) + res.S(46) + res.S(34) + res.S(16);
 
     // 预计算 Cat 2 自然高度（含自动换行药丸与 6 枚操作按钮）
     int cat2PillW[6]{};
-    int cat2Y = res.S(54) + res.S(84) + res.S(20);
+    int cat2Y = res.S(48) + res.S(74) + res.S(16);
     {
-        int pH = res.S(34);
+        int pH = res.S(30);
         int pX = ctlX;
         int pY = cat2Y;
         for (int i = 0; i < 6; ++i) {
-            cat2PillW[i] = std::max<int>(res.S(76), measureMedW(Localization::TW(kAutoPruneKeys[i]), res.S(64), res.S(24)));
+            cat2PillW[i] = std::max<int>(res.S(64), measureMedW(Localization::TW(kAutoPruneKeys[i]), res.S(56), res.S(20)));
             if (pX > ctlX && pX + cat2PillW[i] > pr) {
                 pX = ctlX;
-                pY += pH + res.S(8);
+                pY += pH + res.S(6);
             }
             pX += cat2PillW[i] + res.S(6);
         }
-        cat2Y = pY + pH + res.S(20) + res.S(58);
+        cat2Y = pY + pH + res.S(16) + res.S(50);
         int bx = px;
-        int bH = res.S(36);
-        int bWidths[6] = { res.S(136), res.S(136), res.S(134), res.S(134), res.S(152), res.S(136) };
+        int bH = res.S(32);
+        int bWidths[6] = { res.S(120), res.S(120), res.S(118), res.S(118), res.S(134), res.S(120) };
         for (int bw : bWidths) {
-            if (bx > px && bx + bw > pr) { bx = px; cat2Y += bH + res.S(10); }
-            bx += bw + res.S(10);
+            if (bx > px && bx + bw > pr) { bx = px; cat2Y += bH + res.S(8); }
+            bx += bw + res.S(8);
         }
-        cat2Y += bH + res.S(20);
+        cat2Y += bH + res.S(18);
     }
     int cat2H = cat2Y;
 
@@ -529,41 +532,53 @@ void SettingsView::Layout(const RECT& rc) {
     int cat2Off = (activeCat == 2) ? -scrollY_ : 0;
     int cardRightCat0 = (activeCat == 0 && contentH_ > panelH) ? (rcPanel_.right - res.S(14)) : rcPanel_.right;
 
-    // ===== Cat 0: 3 张分组规格卡片（支持垂直滚动，无大片空白与裁切） =====
+    // ===== Cat 0: 3 张分组规格卡片（语言 / 主题 / 界面缩放 + 行为开关 + 权限） =====
     {
         int y = rcPanel_.top + cat0Off;
-        int c1H = res.S(152);
+        int c1H = res.S(178);
         rcCardDisplay_ = { rcPanel_.left, y, cardRightCat0, y + c1H };
-        int pillH = res.S(34);
-        int pillW = std::max<int>(res.S(106), std::max(measureMedW(L"简体中文", res.S(80), res.S(28)), measureMedW(L"English", res.S(80), res.S(28))));
-        int ry = y + res.S(50);
+        int pillH = res.S(30);
+        int pillW = std::max<int>(res.S(94), std::max(measureMedW(L"简体中文", res.S(72), res.S(24)), measureMedW(L"English", res.S(72), res.S(24))));
+        int ry = y + res.S(44);
         rcLangBtns_[0] = { ctlX, ry, ctlX + pillW, ry + pillH };
         rcLangBtns_[1] = { ctlX + pillW + res.S(8), ry, ctlX + pillW * 2 + res.S(8), ry + pillH };
-        ry += res.S(48);
-        int tW = std::max<int>(res.S(100), std::max({
-            measureMedW(Localization::TW("Settings.Theme.System"), res.S(80), res.S(28)),
-            measureMedW(Localization::TW("Settings.Theme.Light"), res.S(80), res.S(28)),
-            measureMedW(Localization::TW("Settings.Theme.Dark"), res.S(80), res.S(28))
+        ry += res.S(42);
+        int tW = std::max<int>(res.S(88), std::max({
+            measureMedW(Localization::TW("Settings.Theme.System"), res.S(72), res.S(24)),
+            measureMedW(Localization::TW("Settings.Theme.Light"), res.S(72), res.S(24)),
+            measureMedW(Localization::TW("Settings.Theme.Dark"), res.S(72), res.S(24))
         }));
         for (int i = 0; i < 3; ++i) {
             rcThemeBtns_[i] = { ctlX + i * (tW + res.S(8)), ry, ctlX + i * (tW + res.S(8)) + tW, ry + pillH };
         }
+        ry += res.S(42);
+        int sW = res.S(74);
+        for (int i = 0; i < 4; ++i) {
+            sW = std::max<int>(sW, measureMedW(kUiScaleLabels[i], res.S(64), res.S(22)));
+        }
+        int maxRowW = std::max<int>(res.S(180), cardRightCat0 - pad - ctlX);
+        if (sW * 4 + res.S(24) > maxRowW) {
+            sW = std::max<int>(res.S(46), (maxRowW - res.S(24)) / 4);
+        }
+        for (int i = 0; i < 4; ++i) {
+            rcScaleBtns_[i] = { ctlX + i * (sW + res.S(8)), ry, ctlX + i * (sW + res.S(8)) + sW, ry + pillH };
+        }
 
         y = rcCardDisplay_.bottom + gap;
-        int c2H = res.S(220);
+        int c2H = res.S(190);
         rcCardBehavior_ = { rcPanel_.left, y, cardRightCat0, y + c2H };
-        int ty = y + res.S(50);
-        int tglW = res.S(40);
-        int tglH = res.S(22);
-        rcTglMinTray_  = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(40);
-        rcTglRemWin_   = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(40);
-        rcTglAuto_     = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH }; ty += res.S(40);
-        rcTglElevAuto_ = { px, ty + res.S(4), px + tglW, ty + res.S(4) + tglH };
+        int ty = y + res.S(44);
+        int tglW = res.S(36);
+        int tglH = res.S(20);
+        rcTglMinTray_  = { px, ty + res.S(3), px + tglW, ty + res.S(3) + tglH }; ty += res.S(34);
+        rcTglRemWin_   = { px, ty + res.S(3), px + tglW, ty + res.S(3) + tglH }; ty += res.S(34);
+        rcTglAuto_     = { px, ty + res.S(3), px + tglW, ty + res.S(3) + tglH }; ty += res.S(34);
+        rcTglElevAuto_ = { px, ty + res.S(3), px + tglW, ty + res.S(3) + tglH };
 
         y = rcCardBehavior_.bottom + gap;
-        int c3H = res.S(98);
+        int c3H = res.S(88);
         rcCardPrivilege_ = { rcPanel_.left, y, cardRightCat0, y + c3H };
-        rcBtnElevate_ = { ctlX + res.S(156), y + res.S(48), ctlX + res.S(156) + res.S(152), y + res.S(48) + res.S(34) };
+        rcBtnElevate_ = { ctlX + res.S(142), y + res.S(44), ctlX + res.S(142) + res.S(136), y + res.S(44) + res.S(30) };
         UpdateScrollChildVisibility(btnElevate_, rcBtnElevate_.left, rcBtnElevate_.top,
             rcBtnElevate_.right - rcBtnElevate_.left, rcBtnElevate_.bottom - rcBtnElevate_.top,
             visible_ && activeCat == 0 && !host_.isAdmin);
@@ -572,60 +587,62 @@ void SettingsView::Layout(const RECT& rc) {
     // ===== Cat 1: Probes & Dedup =====
     {
         bool cat1Vis = visible_ && (activeCat == 1);
-        int y = rcPanel_.top + res.S(54) + cat1Off;
-        int pillH = res.S(34);
-        int pW = std::max<int>(res.S(104), std::max({
-            measureMedW(Localization::TW("Settings.Probe.ProxyShort"), res.S(80), res.S(28)),
-            measureMedW(Localization::TW("Settings.Probe.EtwShort"), res.S(80), res.S(28)),
-            measureMedW(Localization::TW("Settings.Probe.DualShort"), res.S(80), res.S(28))
+        int y = rcPanel_.top + res.S(48) + cat1Off;
+        int pillH = res.S(30);
+        int pW = std::max<int>(res.S(92), std::max({
+            measureMedW(Localization::TW("Settings.Probe.ProxyShort"), res.S(72), res.S(24)),
+            measureMedW(Localization::TW("Settings.Probe.EtwShort"), res.S(72), res.S(24)),
+            measureMedW(Localization::TW("Settings.Probe.DualShort"), res.S(72), res.S(24))
         }));
         for (int i = 0; i < 3; ++i) {
             rcProbeBtns_[i] = { ctlX + i * (pW + res.S(8)), y, ctlX + i * (pW + res.S(8)) + pW, y + pillH };
         }
 
-        y += res.S(50);
-        int eW0 = measureMedW(Localization::TW("Settings.AutoPipe"), res.S(142), res.S(28));
-        int eW1 = measureMedW(Localization::TW("Settings.ManualTcp"), res.S(142), res.S(28));
-        int eW = std::max<int>(res.S(168), std::max(eW0, eW1));
+        y += res.S(42);
+        int eW0 = measureMedW(Localization::TW("Settings.AutoPipe"), res.S(124), res.S(24));
+        int eW1 = measureMedW(Localization::TW("Settings.ManualTcp"), res.S(124), res.S(24));
+        int maxPairW = std::max<int>(res.S(200), pr - ctlX - res.S(8));
+        int eW = std::min<int>(maxPairW / 2, std::max<int>(res.S(144), std::max(eW0, eW1)));
         rcEndpointBtns_[0] = { ctlX, y, ctlX + eW, y + pillH };
         rcEndpointBtns_[1] = { ctlX + eW + res.S(8), y, ctlX + eW * 2 + res.S(8), y + pillH };
 
-        y += res.S(50);
-        int hostW = res.S(190);
-        int portW = res.S(92);
-        int secW = std::clamp<int>(static_cast<int>(pr - (ctlX + hostW + portW + res.S(16))), res.S(160), res.S(250));
+        y += res.S(42);
+        int rowAvail = std::max<int>(res.S(220), pr - ctlX - res.S(16));
+        int hostW = std::min<int>(res.S(172), rowAvail * 38 / 100);
+        int portW = std::min<int>(res.S(84),  std::max<int>(res.S(58), rowAvail * 20 / 100));
+        int secW  = std::min<int>(res.S(230), std::max<int>(res.S(96), rowAvail - hostW - portW));
         rcHostBox_ = { ctlX, y, ctlX + hostW, y + pillH };
         rcPortBox_ = { rcHostBox_.right + res.S(8), y, rcHostBox_.right + res.S(8) + portW, y + pillH };
-        rcSecretBox_ = { rcPortBox_.right + res.S(8), y, rcPortBox_.right + res.S(8) + secW, y + pillH };
-        rcSecretEye_ = { rcSecretBox_.right - res.S(28), y + res.S(5), rcSecretBox_.right - res.S(4), y + pillH - res.S(5) };
+        rcSecretBox_ = { rcPortBox_.right + res.S(8), y, std::min<int>(pr, rcPortBox_.right + res.S(8) + secW), y + pillH };
+        rcSecretEye_ = { rcSecretBox_.right - res.S(26), y + res.S(4), rcSecretBox_.right - res.S(4), y + pillH - res.S(4) };
 
-        int editH = res.S(24);
+        int editH = res.S(20);
         int editOff = (pillH - editH) / 2;
-        UpdateScrollChildVisibility(editHost_, rcHostBox_.left + res.S(10), y + editOff, hostW - res.S(20), editH, cat1Vis);
-        UpdateScrollChildVisibility(editPort_, rcPortBox_.left + res.S(10), y + editOff, portW - res.S(20), editH, cat1Vis);
-        UpdateScrollChildVisibility(editSecret_, rcSecretBox_.left + res.S(10), y + editOff, std::max<int>(40, secW - res.S(42)), editH, cat1Vis);
+        UpdateScrollChildVisibility(editHost_, rcHostBox_.left + res.S(8), y + editOff, std::max<int>(24, hostW - res.S(16)), editH, cat1Vis);
+        UpdateScrollChildVisibility(editPort_, rcPortBox_.left + res.S(8), y + editOff, std::max<int>(24, portW - res.S(16)), editH, cat1Vis);
+        UpdateScrollChildVisibility(editSecret_, rcSecretBox_.left + res.S(8), y + editOff, std::max<int>(32, static_cast<int>(rcSecretBox_.right - rcSecretBox_.left) - res.S(36)), editH, cat1Vis);
 
-        y += res.S(46);
-        rcBtnTestConn_ = { ctlX, y, ctlX + res.S(134), y + res.S(34) };
+        y += res.S(40);
+        rcBtnTestConn_ = { ctlX, y, ctlX + res.S(120), y + res.S(30) };
         UpdateScrollChildVisibility(btnTestConn_, rcBtnTestConn_.left, rcBtnTestConn_.top,
             rcBtnTestConn_.right - rcBtnTestConn_.left, rcBtnTestConn_.bottom - rcBtnTestConn_.top, cat1Vis);
 
-        y += res.S(48);
-        int tglW = res.S(40);
-        int tglH = res.S(22);
-        rcTglWs_        = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(38);
-        rcTglDedup_     = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(38);
-        rcTglIgnoreLan_ = { ctlX, y + res.S(4), ctlX + tglW, y + res.S(4) + tglH }; y += res.S(42);
+        y += res.S(42);
+        int tglW = res.S(36);
+        int tglH = res.S(20);
+        rcTglWs_        = { ctlX, y + res.S(3), ctlX + tglW, y + res.S(3) + tglH }; y += res.S(34);
+        rcTglDedup_     = { ctlX, y + res.S(3), ctlX + tglW, y + res.S(3) + tglH }; y += res.S(34);
+        rcTglIgnoreLan_ = { ctlX, y + res.S(3), ctlX + tglW, y + res.S(3) + tglH }; y += res.S(38);
 
-        int ppW = res.S(100);
-        for (int i = 0; i < 3; ++i) ppW = std::max<int>(ppW, measureMedW(kPollPresets[i].label, res.S(84), res.S(26)));
+        int ppW = res.S(88);
+        for (int i = 0; i < 3; ++i) ppW = std::max<int>(ppW, measureMedW(kPollPresets[i].label, res.S(76), res.S(22)));
         for (int i = 0; i < 3; ++i) {
             rcPollBtns_[i] = { ctlX + i * (ppW + res.S(8)), y, ctlX + i * (ppW + res.S(8)) + ppW, y + pillH };
         }
 
-        y += res.S(52);
-        rcBtnSaveProbes_ = { ctlX, y, ctlX + res.S(134), y + res.S(36) };
-        rcBtnReconnect_  = { rcBtnSaveProbes_.right + res.S(10), y, rcBtnSaveProbes_.right + res.S(10) + res.S(150), y + res.S(36) };
+        y += res.S(46);
+        rcBtnSaveProbes_ = { ctlX, y, ctlX + res.S(120), y + res.S(32) };
+        rcBtnReconnect_  = { rcBtnSaveProbes_.right + res.S(8), y, rcBtnSaveProbes_.right + res.S(8) + res.S(136), y + res.S(32) };
         UpdateScrollChildVisibility(btnSaveProbes_, rcBtnSaveProbes_.left, rcBtnSaveProbes_.top,
             rcBtnSaveProbes_.right - rcBtnSaveProbes_.left, rcBtnSaveProbes_.bottom - rcBtnSaveProbes_.top, cat1Vis);
         UpdateScrollChildVisibility(btnReconnect_, rcBtnReconnect_.left, rcBtnReconnect_.top,
@@ -635,18 +652,18 @@ void SettingsView::Layout(const RECT& rc) {
     // ===== Cat 2: Storage & Data =====
     {
         bool cat2Vis = visible_ && (activeCat == 2);
-        int y = rcPanel_.top + res.S(54) + cat2Off;
-        rcDbStatsBox_ = { px, y, pr, y + res.S(84) };
-        y = rcDbStatsBox_.bottom + res.S(20);
+        int y = rcPanel_.top + res.S(48) + cat2Off;
+        rcDbStatsBox_ = { px, y, pr, y + res.S(74) };
+        y = rcDbStatsBox_.bottom + res.S(16);
 
-        int pH = res.S(34);
+        int pH = res.S(30);
         int pX = ctlX;
         int pY = y;
         for (int i = 0; i < 6; ++i) {
             int pW = cat2PillW[i];
             if (pX > ctlX && pX + pW > pr) {
                 pX = ctlX;
-                pY += pH + res.S(8);
+                pY += pH + res.S(6);
             }
             rcPrunePills_[i] = { pX, pY, std::min<int>(pr, pX + pW), pY + pH };
             pX += pW + res.S(6);
@@ -656,35 +673,35 @@ void SettingsView::Layout(const RECT& rc) {
             ReleaseDC(host_.hwnd, hdc);
         }
 
-        y = pY + pH + res.S(20);
-        rcPruneDateBox_ = { ctlX, y, ctlX + res.S(162), y + pH };
-        UpdateScrollChildVisibility(btnPruneNow_, rcPruneDateBox_.right + res.S(10), y, res.S(126), pH, cat2Vis);
+        y = pY + pH + res.S(16);
+        rcPruneDateBox_ = { ctlX, y, ctlX + res.S(146), y + pH };
+        UpdateScrollChildVisibility(btnPruneNow_, rcPruneDateBox_.right + res.S(8), y, res.S(114), pH, cat2Vis);
 
-        y += res.S(58);
+        y += res.S(50);
         int bx = px;
-        int bH = res.S(36);
+        int bH = res.S(32);
         auto place = [&](HWND b, int w) {
-            if (bx > px && bx + w > pr) { bx = px; y += bH + res.S(10); }
+            if (bx > px && bx + w > pr) { bx = px; y += bH + res.S(8); }
             UpdateScrollChildVisibility(b, bx, y, w, bH, cat2Vis);
-            bx += w + res.S(10);
+            bx += w + res.S(8);
         };
-        place(btnBackupDb_, res.S(136));
-        place(btnRestoreDb_, res.S(136));
-        place(btnExportCfg_, res.S(134));
-        place(btnImportCfg_, res.S(134));
-        place(btnOpenDir_, res.S(152));
-        place(btnClearDb_, res.S(136));
+        place(btnBackupDb_, res.S(120));
+        place(btnRestoreDb_, res.S(120));
+        place(btnExportCfg_, res.S(118));
+        place(btnImportCfg_, res.S(118));
+        place(btnOpenDir_, res.S(134));
+        place(btnClearDb_, res.S(120));
     }
 
     // ===== Cat 3: Diagnostics & Logs =====
     {
-        int y = rcPanel_.top + res.S(54);
-        rcDiagSummaryBox_ = { px, y, rcPanel_.right - pad, y + res.S(136) };
-        int btnY = rcDiagSummaryBox_.bottom + res.S(12);
-        if (btnDiagReconnect_) VirtualListView::SetChildRect(btnDiagReconnect_, px, btnY, res.S(150), res.S(36));
-        if (btnExportDiag_) VirtualListView::SetChildRect(btnExportDiag_, px + res.S(160), btnY, res.S(158), res.S(36));
+        int y = rcPanel_.top + res.S(46);
+        rcDiagSummaryBox_ = { px, y, rcPanel_.right - pad, y + res.S(118) };
+        int btnY = rcDiagSummaryBox_.bottom + res.S(10);
+        if (btnDiagReconnect_) VirtualListView::SetChildRect(btnDiagReconnect_, px, btnY, res.S(136), res.S(32));
+        if (btnExportDiag_) VirtualListView::SetChildRect(btnExportDiag_, px + res.S(146), btnY, res.S(144), res.S(32));
 
-        int lvTop = btnY + res.S(46);
+        int lvTop = btnY + res.S(42);
         if (lvLogs_) {
             int lvW = std::max<int>(10, static_cast<int>(rcPanel_.right - rcPanel_.left - res.S(2)));
             VirtualListView::SetChildRect(lvLogs_,
@@ -693,28 +710,29 @@ void SettingsView::Layout(const RECT& rc) {
                 lvW,
                 std::max<int>(10, static_cast<int>(rcPanel_.bottom - lvTop - res.S(2))));
             VirtualListView::FitColumnsToWidth(lvLogs_, {
-                { 0.00, res.S(152), res.S(152) },
-                { 0.00, res.S(70),  res.S(70) },
-                { 0.00, res.S(116), res.S(116) },
-                { 1.00, res.S(320), 0 }
+                { 0.00, res.S(134), res.S(134) },
+                { 0.00, res.S(60),  res.S(60) },
+                { 0.00, res.S(100), res.S(100) },
+                { 1.00, res.S(260), 0 }
             }, lvW, res.dpi);
         }
     }
     SyncTooltips();
 }
 
-void SettingsView::SaveGeneralInstant(bool langChanged, bool themeChanged, bool autostartChanged) {
+void SettingsView::SaveGeneralInstant(bool langChanged, bool themeChanged, bool autostartChanged, bool scaleChanged) {
     AppConfig cur = host_.coordinator->GetConfig();
     bool prevAuto = cur.autostartEnabled;
     bool prevElev = cur.elevatedAutostart;
 
     cur.language = draft_.language;
     cur.themeMode = draft_.themeMode;
+    cur.uiScalePercent = AppConfig::NormalizeUiScalePercent(draft_.uiScalePercent);
     cur.minimizeToTrayOnClose = draft_.minimizeToTrayOnClose;
     cur.rememberWindowPlacement = draft_.rememberWindowPlacement;
 
     host_.coordinator->UpdateConfig(cur);
-    if (langChanged || themeChanged) host_.onAppearanceChanged(langChanged, themeChanged);
+    if (langChanged || themeChanged || scaleChanged) host_.onAppearanceChanged(langChanged, themeChanged);
     host_.onConfigUpdated();
     if (visible_) InvalidateRect(host_.hwnd, &bounds_, FALSE);
 
@@ -989,9 +1007,10 @@ void SettingsView::RunImportConfig() {
     }
     bool langChanged = (prev.language != imported.language);
     bool themeChanged = (prev.themeMode != imported.themeMode);
+    bool scaleChanged = (prev.uiScalePercent != imported.uiScalePercent);
     host_.coordinator->UpdateConfig(imported);
     LoadFromConfig();
-    if (langChanged || themeChanged) host_.onAppearanceChanged(langChanged, themeChanged);
+    if (langChanged || themeChanged || scaleChanged) host_.onAppearanceChanged(langChanged, themeChanged);
     host_.onConfigUpdated();
     host_.onShowToast(Localization::TW("Settings.ConfigImportDone"), false);
 }
@@ -1109,16 +1128,16 @@ void SettingsView::PaintGeneralPanel(HDC hdc, Gdiplus::Graphics& g) {
     auto& res = *host_.res;
     const auto& pal = ThemeManager::Colors();
     const auto& acc = ThemeManager::Accent();
-    int pad = res.S(20);
+    int pad = res.S(18);
     int px = rcPanel_.left + pad;
-    int labelW = res.S(185);
+    int labelW = std::max<int>(res.S(80), static_cast<int>(rcLangBtns_[0].left - px - res.S(8)));
     SetBkMode(hdc, TRANSPARENT);
 
     auto drawCardHeader = [&](const RECT& card, const char* key) {
         DrawElevatedCard(g, card, res.Sf(6.0f));
         HGDIOBJ f = SelectObject(hdc, res.fontSection);
         SetTextColor(hdc, pal.textPrimary);
-        RECT hdr = { card.left + pad, card.top + res.S(12), card.right - pad, card.top + res.S(40) };
+        RECT hdr = { card.left + pad, card.top + res.S(10), card.right - pad, card.top + res.S(36) };
         DrawTextW(hdc, Localization::TW(key).c_str(), -1, &hdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         SelectObject(hdc, f);
     };
@@ -1126,8 +1145,8 @@ void SettingsView::PaintGeneralPanel(HDC hdc, Gdiplus::Graphics& g) {
     auto drawLabel = [&](int y, const char* key) {
         HGDIOBJ f = SelectObject(hdc, res.fontRegular);
         SetTextColor(hdc, pal.textSecondary);
-        RECT lr = { px, y, px + labelW, y + res.S(34) };
-        DrawTextW(hdc, Localization::TW(key).c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT lr = { px, y, px + labelW, y + res.S(30) };
+        DrawTextW(hdc, Localization::TW(key).c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(hdc, f);
     };
 
@@ -1138,13 +1157,13 @@ void SettingsView::PaintGeneralPanel(HDC hdc, Gdiplus::Graphics& g) {
         DrawRoundRectAA(g, r, res.Sf(6.0f), bg, ToGpColor(bd), 1.0f);
         HGDIOBJ f = SelectObject(hdc, active ? res.fontMedium : res.fontRegular);
         SetTextColor(hdc, active ? acc.base : pal.textBody);
-        RECT tr{ r.left + res.S(6), r.top, r.right - res.S(6), r.bottom };
+        RECT tr{ r.left + res.S(4), r.top, r.right - res.S(4), r.bottom };
         DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, txt, tr);
         SelectObject(hdc, f);
     };
 
-    // 卡片 1：语言与主题
+    // 卡片 1：显示与外观
     drawCardHeader(rcCardDisplay_, "Settings.CardDisplay");
     drawLabel(rcLangBtns_[0].top, "Settings.LanguageLabel");
     drawOption(rcLangBtns_[0], L"简体中文", draft_.language != "en-US", 0);
@@ -1155,13 +1174,19 @@ void SettingsView::PaintGeneralPanel(HDC hdc, Gdiplus::Graphics& g) {
     drawOption(rcThemeBtns_[1], Localization::TW("Settings.Theme.Light"), draft_.themeMode == ThemeMode::Light, 3);
     drawOption(rcThemeBtns_[2], Localization::TW("Settings.Theme.Dark"), draft_.themeMode == ThemeMode::Dark, 4);
 
+    drawLabel(rcScaleBtns_[0].top, "Settings.UiScaleLabel");
+    int curScale = AppConfig::NormalizeUiScalePercent(draft_.uiScalePercent);
+    for (int i = 0; i < 4; ++i) {
+        drawOption(rcScaleBtns_[i], kUiScaleLabels[i], curScale == kUiScaleValues[i], 5 + i);
+    }
+
     // 卡片 2：窗口与开机常驻
     drawCardHeader(rcCardBehavior_, "Settings.CardBehavior");
     auto drawToggleRow = [&](const RECT& trc, bool checked, int tid, const char* key) {
         DrawFluentToggleAA(g, trc, checked, hoveredToggle_ == tid, res.dpi);
         HGDIOBJ f = SelectObject(hdc, res.fontRegular);
         SetTextColor(hdc, pal.textBody);
-        RECT txtRc = { trc.right + res.S(12), trc.top - res.S(4), rcPanel_.right - pad, trc.bottom + res.S(4) };
+        RECT txtRc = { trc.right + res.S(10), trc.top - res.S(4), rcPanel_.right - pad, trc.bottom + res.S(4) };
         std::wstring lbl = Localization::TW(key);
         DrawTextW(hdc, lbl.c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, lbl, txtRc);
@@ -1177,7 +1202,7 @@ void SettingsView::PaintGeneralPanel(HDC hdc, Gdiplus::Graphics& g) {
     int py = rcBtnElevate_.top;
     drawLabel(py, "Settings.PrivilegeLabel");
     int ctlX = rcLangBtns_[0].left;
-    RECT badgeRc = { ctlX, py + res.S(2), ctlX + res.S(142), py + res.S(32) };
+    RECT badgeRc = { ctlX, py + res.S(1), ctlX + res.S(130), py + res.S(29) };
     DrawRoundRectAA(g, badgeRc, res.Sf(4.0f),
         Gdiplus::Color(0, 0, 0, 0),
         ToGpColor(host_.isAdmin ? pal.borderStrong : pal.borderSubtle), 1.0f);
@@ -1590,6 +1615,7 @@ bool SettingsView::HandleMouseMove(POINT pt) {
             if (PtIn(rcLangBtns_[0], pt)) np = 0;
             else if (PtIn(rcLangBtns_[1], pt)) np = 1;
             for (int i = 0; i < 3; ++i) if (PtIn(rcThemeBtns_[i], pt)) np = 2 + i;
+            for (int i = 0; i < 4; ++i) if (PtIn(rcScaleBtns_[i], pt)) np = 5 + i;
             if (PtIn(rcTglMinTray_, pt)) nt = 0;
             else if (PtIn(rcTglRemWin_, pt)) nt = 1;
             else if (PtIn(rcTglAuto_, pt)) nt = 2;
@@ -1725,7 +1751,17 @@ bool SettingsView::HandleLButtonDown(POINT pt) {
         for (int i = 0; i < 3; ++i) {
             if (PtIn(rcThemeBtns_[i], pt)) {
                 ThemeMode next = static_cast<ThemeMode>(i);
-                if (draft_.themeMode != next) { draft_.themeMode = next; SaveGeneralInstant(false, true, false); }
+                if (draft_.themeMode != next) { draft_.themeMode = next; SaveGeneralInstant(false, true, false, false); }
+                return true;
+            }
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (PtIn(rcScaleBtns_[i], pt)) {
+                int nextScale = kUiScaleValues[i];
+                if (AppConfig::NormalizeUiScalePercent(draft_.uiScalePercent) != nextScale) {
+                    draft_.uiScalePercent = nextScale;
+                    SaveGeneralInstant(false, false, false, true);
+                }
                 return true;
             }
         }
@@ -1833,6 +1869,7 @@ bool SettingsView::HandleSetCursor(POINT clientPt) {
     if (cat == 0) {
         if (PtIn(rcLangBtns_[0], clientPt) || PtIn(rcLangBtns_[1], clientPt)
             || PtIn(rcThemeBtns_[0], clientPt) || PtIn(rcThemeBtns_[1], clientPt) || PtIn(rcThemeBtns_[2], clientPt)
+            || PtIn(rcScaleBtns_[0], clientPt) || PtIn(rcScaleBtns_[1], clientPt) || PtIn(rcScaleBtns_[2], clientPt) || PtIn(rcScaleBtns_[3], clientPt)
             || PtIn(rcTglMinTray_, clientPt) || PtIn(rcTglRemWin_, clientPt) || PtIn(rcTglAuto_, clientPt) || PtIn(rcTglElevAuto_, clientPt)) {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
             return true;

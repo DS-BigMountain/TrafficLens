@@ -125,7 +125,9 @@ void KpiScopeStrip::Paint(HDC hdc, Gdiplus::Graphics& g, const UiResources& res,
                 static_cast<float>(s.rect.left), static_cast<float>(s.rect.bottom - res.S(16)));
         }
 
-        int pad = res.S(14);
+        int slotH = std::max<int>(1, static_cast<int>(s.rect.bottom - s.rect.top));
+        bool compactSlot = (slotH < res.S(94));
+        int pad = res.S(compactSlot ? 10 : 12);
         int innerW = std::max<int>(0, static_cast<int>(s.rect.right - s.rect.left) - pad * 2);
 
         bool showDown = (s.downBytes >= 0);
@@ -148,16 +150,16 @@ void KpiScopeStrip::Paint(HDC hdc, Gdiplus::Graphics& g, const UiResources& res,
             upW = static_cast<int>(upCalc.right - upCalc.left);
         }
 
-        bool singleLineSub = !(showDown && showUp) || (dnW + res.S(8) + upW <= innerW);
+        bool singleLineSub = compactSlot || !(showDown && showUp) || (dnW + res.S(8) + upW <= innerW);
 
         SelectObject(hdc, res.fontBadge);
         std::wstring pctTxt = FormatSharePercentW(s.sharePct);
         RECT pctCalc{ 0, 0, 0, 0 };
         DrawTextW(hdc, pctTxt.c_str(), -1, &pctCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        int pctReserve = std::min<int>(res.S(64), std::max<int>(res.S(42), static_cast<int>(pctCalc.right - pctCalc.left) + res.S(6)));
+        int pctReserve = std::min<int>(res.S(58), std::max<int>(res.S(38), static_cast<int>(pctCalc.right - pctCalc.left) + res.S(6)));
 
-        int hdrTop = s.rect.top + res.S(singleLineSub ? 14 : 10);
-        int hdrBot = s.rect.top + res.S(singleLineSub ? 38 : 30);
+        int hdrTop = s.rect.top + res.S(compactSlot ? 7 : (singleLineSub ? 10 : 7));
+        int hdrBot = s.rect.top + res.S(compactSlot ? 24 : (singleLineSub ? 28 : 24));
 
         SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, active ? accentCol : pal.textSecondary);
@@ -173,13 +175,15 @@ void KpiScopeStrip::Paint(HDC hdc, Gdiplus::Graphics& g, const UiResources& res,
         SelectObject(hdc, res.fontKpiSm);
         SetTextColor(hdc, pal.textPrimary);
         std::wstring valTxt = FormatBytesW(s.totalBytes);
-        RECT vr = { s.rect.left + pad, s.rect.top + res.S(singleLineSub ? 42 : 32), s.rect.right - pad, s.rect.top + res.S(singleLineSub ? 84 : 68) };
+        int valTop = s.rect.top + res.S(compactSlot ? 26 : (singleLineSub ? 32 : 25));
+        int valBot = s.rect.top + res.S(compactSlot ? 56 : (singleLineSub ? 66 : 56));
+        RECT vr = { s.rect.left + pad, valTop, s.rect.right - pad, valBot };
         DrawTextW(hdc, valTxt.c_str(), -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (tooltip) tooltip->RegisterIfTruncated(hdc, valTxt, vr);
 
         if (singleLineSub) {
-            int subY1 = s.rect.bottom - res.S(34);
-            int subY2 = s.rect.bottom - res.S(12);
+            int subY1 = s.rect.bottom - res.S(compactSlot ? 23 : 28);
+            int subY2 = s.rect.bottom - res.S(compactSlot ? 5 : 8);
             if (showDown && showUp) {
                 SelectObject(hdc, res.fontSmallBold);
                 int dnEnd = std::min<int>(s.rect.left + pad + dnW + res.S(2), s.rect.right - pad);
@@ -209,10 +213,10 @@ void KpiScopeStrip::Paint(HDC hdc, Gdiplus::Graphics& g, const UiResources& res,
                 if (tooltip) tooltip->RegisterIfTruncated(hdc, upStr, ur);
             }
         } else {
-            int dnTop = s.rect.top + res.S(74);
-            int dnBot = s.rect.top + res.S(96);
-            int upTop = s.rect.top + res.S(96);
-            int upBot = s.rect.bottom - res.S(10);
+            int dnTop = s.rect.top + res.S(60);
+            int dnBot = s.rect.top + res.S(78);
+            int upTop = s.rect.top + res.S(78);
+            int upBot = s.rect.bottom - res.S(6);
 
             SelectObject(hdc, res.fontSmallBold);
             RECT dr = { s.rect.left + pad, dnTop, s.rect.right - pad, dnBot };

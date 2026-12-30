@@ -138,10 +138,10 @@ struct RowActionTarget {
 
 // 共享顶部双联遥测带（实时带宽）与流量审计右栏宽度计算，保证两栏竖向中缝像素级严格对齐
 inline int ComputeSplitRightWidth(int totalW, int gap, const UiResources& res) {
-    int maxRight = std::max<int>(res.S(260), totalW - gap - res.S(320));
-    int minRight = std::min<int>(res.S(348), maxRight);
-    int capRight = std::min<int>(res.S(520), maxRight);
-    return std::clamp<int>((totalW - gap) * 33 / 100, minRight, std::max(minRight, capRight));
+    int maxRight = std::max<int>(res.S(240), totalW - gap - res.S(280));
+    int minRight = std::min<int>(res.S(300), maxRight);
+    int capRight = std::min<int>(res.S(460), maxRight);
+    return std::clamp<int>((totalW - gap) * 32 / 100, minRight, std::max(minRight, capRight));
 }
 
 // 生命周期隔离的跨线程 UI 派发桥：由 MainWindow 持有 shared_ptr，后台任务仅捕获 shared_ptr，

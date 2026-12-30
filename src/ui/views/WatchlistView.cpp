@@ -37,10 +37,10 @@ WatchlistView::~WatchlistView() {
 
 void WatchlistView::SaveColumnWidths() const {
     if (lvRules_ && host_.onSaveColumnWidths && VirtualListView::HasUserCustomizedColumns(lvRules_)) {
-        host_.onSaveColumnWidths("watch_rules_v4", lvRules_);
+        host_.onSaveColumnWidths("watch_rules_v5", lvRules_);
     }
     if (lvDetail_ && host_.onSaveColumnWidths && VirtualListView::HasUserCustomizedColumns(lvDetail_)) {
-        host_.onSaveColumnWidths("watch_detail_v4", lvDetail_);
+        host_.onSaveColumnWidths("watch_detail_v5", lvDetail_);
     }
 }
 
@@ -61,8 +61,8 @@ void WatchlistView::CreateControls() {
         { Localization::TW("Col.Upload"), res.S(90), LVCFMT_RIGHT }
     });
     auto savedCfg = host_.coordinator->GetConfig();
-    if (savedCfg.columnWidths.count("watch_rules_v4") > 0 && host_.onApplySavedColumnWidths) {
-        host_.onApplySavedColumnWidths("watch_rules_v4", lvRules_);
+    if (savedCfg.columnWidths.count("watch_rules_v5") > 0 && host_.onApplySavedColumnWidths) {
+        host_.onApplySavedColumnWidths("watch_rules_v5", lvRules_);
         VirtualListView::MarkUserCustomizedColumns(lvRules_, true);
     }
     VirtualListView::UpdateSortArrows(lvRules_, host_.state->watchSort);
@@ -100,8 +100,8 @@ void WatchlistView::CreateControls() {
         { Localization::TW("Col.Download"), res.S(96), LVCFMT_RIGHT },
         { Localization::TW("Col.Upload"), res.S(90), LVCFMT_RIGHT }
     });
-    if (savedCfg.columnWidths.count("watch_detail_v4") > 0 && host_.onApplySavedColumnWidths) {
-        host_.onApplySavedColumnWidths("watch_detail_v4", lvDetail_);
+    if (savedCfg.columnWidths.count("watch_detail_v5") > 0 && host_.onApplySavedColumnWidths) {
+        host_.onApplySavedColumnWidths("watch_detail_v5", lvDetail_);
         VirtualListView::MarkUserCustomizedColumns(lvDetail_, true);
     }
     VirtualListView::UpdateSortArrows(lvDetail_, host_.state->watchDetailSort);
@@ -268,12 +268,12 @@ void WatchlistView::Layout(const RECT& rc) {
     int H = rc.bottom - rc.top;
     if (W <= 0 || H <= 0) return;
 
-    int gap = res.S(12);
-    int pad = res.S(14);
-    int hdrH = res.S(54);
+    int gap = res.S(10);
+    int pad = res.S(12);
+    int hdrH = res.S(44);
 
     int availH = std::max<int>(0, H - gap);
-    int minCardH = res.S(140);
+    int minCardH = res.S(110);
     int topH = 0;
     if (availH >= minCardH * 2) {
         topH = std::clamp<int>(availH * 46 / 100, minCardH, availH - minCardH);
@@ -286,20 +286,20 @@ void WatchlistView::Layout(const RECT& rc) {
     rcDetailCard_ = { rc.left, detailTop, rc.right, rc.bottom };
 
     // 顶部规则卡右侧按钮排布
-    int btnH = res.S(34);
+    int btnH = res.S(30);
     int btnY = rcRulesCard_.top + (hdrH - btnH) / 2;
     int rx = rcRulesCard_.right - pad;
     auto placeBtnRight = [&](HWND b, int w) -> RECT {
         rx -= w;
         RECT r{ rx, btnY, rx + w, btnY + btnH };
         if (b) VirtualListView::SetChildRect(b, r.left, r.top, w, btnH);
-        rx -= res.S(8);
+        rx -= res.S(6);
         return r;
     };
-    placeBtnRight(btnReset_, res.S(118));
-    placeBtnRight(btnDelete_, res.S(88));
-    placeBtnRight(btnEdit_, res.S(88));
-    rcBtnAdd_ = placeBtnRight(btnAdd_, res.S(116));
+    placeBtnRight(btnReset_, res.S(98));
+    placeBtnRight(btnDelete_, res.S(74));
+    placeBtnRight(btnEdit_, res.S(74));
+    rcBtnAdd_ = placeBtnRight(btnAdd_, res.S(98));
 
     if (lvRules_) {
         int lvW = std::max(10, W - res.S(2));
@@ -309,45 +309,45 @@ void WatchlistView::Layout(const RECT& rc) {
             lvW,
             std::max(0, static_cast<int>(rcRulesCard_.bottom - rcRulesCard_.top - hdrH - res.S(2))));
         VirtualListView::FitColumnsToWidth(lvRules_, {
-            { 0.00, res.S(40),  res.S(40) },  // Checkbox (fixed)
-            { 0.22, res.S(120), 0 },          // Rule Name
-            { 0.24, res.S(130), 0 },          // Condition
-            { 0.08, res.S(84),  res.S(144) }, // Alert
-            { 0.00, res.S(58),  res.S(58) },  // Active count (fixed)
-            { 0.09, res.S(92),  res.S(136) }, // Down Rate
-            { 0.09, res.S(92),  res.S(134) }, // Up Rate
-            { 0.10, res.S(94),  res.S(138) }, // Period Total
-            { 0.00, res.S(70),  res.S(70) },  // Share % (fixed)
-            { 0.09, res.S(92),  res.S(134) }, // Download
-            { 0.09, res.S(92),  res.S(130) }  // Upload
+            { 0.00, res.S(34),  res.S(34) },  // Checkbox (fixed)
+            { 0.22, res.S(102), 0 },          // Rule Name
+            { 0.24, res.S(112), 0 },          // Condition
+            { 0.08, res.S(72),  res.S(130) }, // Alert
+            { 0.00, res.S(46),  res.S(46) },  // Active count (fixed)
+            { 0.09, res.S(80),  res.S(120) }, // Down Rate
+            { 0.09, res.S(80),  res.S(118) }, // Up Rate
+            { 0.10, res.S(82),  res.S(124) }, // Period Total
+            { 0.00, res.S(56),  res.S(56) },  // Share % (fixed)
+            { 0.09, res.S(78),  res.S(118) }, // Download
+            { 0.09, res.S(78),  res.S(114) }  // Upload
         }, lvW, res.dpi);
     }
 
     // 底部命中明细卡头部：[历史明细 | 实时活跃] + 搜索框
-    int searchW = std::clamp(W / 4, res.S(190), res.S(280));
-    int ctlH = res.S(34);
+    int searchW = std::clamp(W / 4, res.S(168), res.S(250));
+    int ctlH = res.S(30);
     int dy = rcDetailCard_.top + (hdrH - ctlH) / 2;
     rcDetailSearchBox_ = { rcDetailCard_.right - pad - searchW, dy, rcDetailCard_.right - pad, dy + ctlH };
-    int clrSz = res.S(20);
+    int clrSz = res.S(18);
     rcDetailSearchClear_ = { rcDetailSearchBox_.right - res.S(6) - clrSz, dy + (ctlH - clrSz) / 2, rcDetailSearchBox_.right - res.S(6), dy + (ctlH + clrSz) / 2 };
 
-    int modeW = res.S(96);
+    int modeW = res.S(84);
     {
         HDC hdc = GetDC(host_.hwnd);
         HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontSmallBold ? res.fontSmallBold : res.fontSmall) : nullptr;
         auto measureModeW = [&](const char* key) {
             std::wstring txt = Localization::TW(key);
-            SIZE sz{ res.S(72), res.S(16) };
+            SIZE sz{ res.S(64), res.S(14) };
             if (hdc) GetTextExtentPoint32W(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
-            return static_cast<int>(sz.cx) + res.S(24);
+            return static_cast<int>(sz.cx) + res.S(20);
         };
-        modeW = std::max<int>(res.S(86), std::max(measureModeW("Watch.DetailHistory"), measureModeW("Watch.DetailLive")));
+        modeW = std::max<int>(res.S(74), std::max(measureModeW("Watch.DetailHistory"), measureModeW("Watch.DetailLive")));
         if (hdc) {
             if (oldF) SelectObject(hdc, oldF);
             ReleaseDC(host_.hwnd, hdc);
         }
     }
-    rcModeLive_ = { rcDetailSearchBox_.left - res.S(10) - modeW, dy, rcDetailSearchBox_.left - res.S(10), dy + ctlH };
+    rcModeLive_ = { rcDetailSearchBox_.left - res.S(8) - modeW, dy, rcDetailSearchBox_.left - res.S(8), dy + ctlH };
     rcModeHist_ = { rcModeLive_.left - res.S(3) - modeW, dy, rcModeLive_.left - res.S(3), dy + ctlH };
 
     UpdateDetailSearchEditRect();
@@ -360,16 +360,16 @@ void WatchlistView::Layout(const RECT& rc) {
             lvW,
             std::max(0, static_cast<int>(rcDetailCard_.bottom - rcDetailCard_.top - hdrH - res.S(2))));
         VirtualListView::FitColumnsToWidth(lvDetail_, {
-            { 0.00, res.S(80),  res.S(80) },  // Type (fixed)
-            { 0.14, res.S(116), res.S(220) }, // Process
-            { 0.22, res.S(140), 0 },          // Host
-            { 0.16, res.S(120), 0 },          // Endpoint
-            { 0.00, res.S(56),  res.S(56) },  // Proto (fixed)
-            { 0.13, res.S(100), 0 },          // Rule
-            { 0.11, res.S(96),  res.S(200) }, // Outbound
-            { 0.08, res.S(94),  res.S(136) }, // Total / DownRate
-            { 0.08, res.S(94),  res.S(134) }, // Download / UpRate
-            { 0.08, res.S(92),  res.S(130) }  // Upload / Total
+            { 0.00, res.S(64),  res.S(64) },  // Type (fixed)
+            { 0.14, res.S(96),  res.S(196) }, // Process
+            { 0.22, res.S(116), 0 },          // Host
+            { 0.16, res.S(98),  0 },          // Endpoint
+            { 0.00, res.S(44),  res.S(44) },  // Proto (fixed)
+            { 0.13, res.S(82),  0 },          // Rule
+            { 0.11, res.S(78),  res.S(176) }, // Outbound
+            { 0.08, res.S(80),  res.S(120) }, // Total / DownRate
+            { 0.08, res.S(80),  res.S(118) }, // Download / UpRate
+            { 0.08, res.S(78),  res.S(114) }  // Upload / Total
         }, lvW, res.dpi);
     }
 }
@@ -378,8 +378,8 @@ void WatchlistView::UpdateDetailSearchEditRect() {
     if (!editDetailSearch_ || rcDetailSearchBox_.right <= rcDetailSearchBox_.left) return;
     auto& res = *host_.res;
     int ctlH = rcDetailSearchBox_.bottom - rcDetailSearchBox_.top;
-    int editH = res.S(24);
-    int editLeft = rcDetailSearchBox_.left + res.S(26);
+    int editH = res.S(20);
+    int editLeft = rcDetailSearchBox_.left + res.S(24);
     int editRight = host_.state->watchDetailSearch.empty()
         ? (rcDetailSearchBox_.right - res.S(10))
         : (rcDetailSearchClear_.left - res.S(4));
@@ -835,8 +835,8 @@ void WatchlistView::Paint(HDC hdc, Gdiplus::Graphics& g) {
     const auto& pal = ThemeManager::Colors();
     const auto& acc = ThemeManager::Accent();
     SetBkMode(hdc, TRANSPARENT);
-    int pad = res.S(14);
-    int hdrH = res.S(54);
+    int pad = res.S(12);
+    int hdrH = res.S(44);
 
     // 规则卡片头部（严格锚定 Layout 产出的 rcBtnAdd_.left）
     DrawElevatedCard(g, rcRulesCard_, res.Sf(6.0f));

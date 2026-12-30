@@ -114,6 +114,9 @@ bool ConfigStore::ParseConfigJson(const std::string& text, AppConfig& cfg, bool&
         int m = static_cast<int>(v->AsInt64(0));
         if (m >= 0 && m <= 2) cfg.themeMode = static_cast<ThemeMode>(m);
     }
+    if (auto* v = root.Find("UiScalePercent", true)) {
+        cfg.uiScalePercent = AppConfig::NormalizeUiScalePercent(static_cast<int>(v->AsInt64(100)));
+    }
     if (auto* v = root.Find("ProbeMode", true)) {
         int m = static_cast<int>(v->AsInt64(0));
         if (m >= 0 && m <= 2) cfg.probeMode = static_cast<ProbeMode>(m);
@@ -336,6 +339,7 @@ std::string ConfigStore::SerializeConfigJson(const AppConfig& config, bool inclu
     root.Set("SchemaVersion", 2);
     root.Set("Language", config.language);
     root.Set("ThemeMode", static_cast<int>(config.themeMode));
+    root.Set("UiScalePercent", AppConfig::NormalizeUiScalePercent(config.uiScalePercent));
     root.Set("ProbeMode", static_cast<int>(config.probeMode));
     root.Set("ProxyEndpointMode", static_cast<int>(config.proxyEndpointMode));
     root.Set("ManualHost", config.manualHost);

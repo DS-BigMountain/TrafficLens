@@ -466,7 +466,7 @@ void DrawStackedUsageBarCellAA(
         DrawTextW(hdc, valueText.c_str(), -1, &calcRc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(hdc, of);
         int desiredTextW = static_cast<int>(calcRc.right - calcRc.left) + MulDiv(6, static_cast<int>(dpi), 96);
-        int baselineW = std::max<int>(MulDiv(84, static_cast<int>(dpi), 96), desiredTextW);
+        int baselineW = std::max<int>(MulDiv(72, static_cast<int>(dpi), 96), desiredTextW);
         if (baselineW + gap + minBarW <= availW) {
             textReserve = baselineW;
         } else if (desiredTextW + gap + minBarW <= availW) {
@@ -1058,7 +1058,7 @@ LRESULT CALLBACK ModernHeaderSubclassProc(
         LRESULT r = DefSubclassProc(hwnd, msg, wParam, lParam);
         auto* hdl = reinterpret_cast<HDLAYOUT*>(lParam);
         if (hdl && hdl->pwpos && hdl->prc) {
-            int hdrH = MulDiv(40, static_cast<int>(ctx->dpi), 96);
+            int hdrH = MulDiv(34, static_cast<int>(ctx->dpi), 96);
             hdl->pwpos->cy = hdrH;
             hdl->prc->top = hdrH;
         }

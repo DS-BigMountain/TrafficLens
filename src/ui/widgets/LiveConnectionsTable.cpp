@@ -204,31 +204,31 @@ void LiveConnectionsTable::FitColumns(
     if (!lv) return;
     if (compact) {
         VirtualListView::FitColumnsToWidth(lv, {
-            { 0.00, res.S(80),  res.S(80) },
-            { 0.12, res.S(102), res.S(186) },
-            { 0.13, res.S(106), res.S(210) },
-            { 0.22, res.S(134), 0 },
-            { 0.00, res.S(54),  res.S(54) },
-            { 0.13, res.S(96),  res.S(180) },
-            { 0.14, res.S(98),  res.S(196) },
-            { 0.00, res.S(76),  res.S(76) },
-            { 0.09, res.S(84),  res.S(120) },
-            { 0.09, res.S(84),  res.S(120) },
-            { 0.08, res.S(80),  res.S(116) }
+            { 0.00, res.S(66),  res.S(66) },
+            { 0.12, res.S(86),  res.S(168) },
+            { 0.13, res.S(90),  res.S(186) },
+            { 0.22, res.S(110), 0 },
+            { 0.00, res.S(44),  res.S(44) },
+            { 0.13, res.S(74),  res.S(160) },
+            { 0.14, res.S(78),  res.S(172) },
+            { 0.00, res.S(56),  res.S(56) },
+            { 0.09, res.S(80),  res.S(114) },
+            { 0.09, res.S(80),  res.S(114) },
+            { 0.08, res.S(74),  res.S(108) }
         }, availWidth, res.dpi);
     } else {
         VirtualListView::FitColumnsToWidth(lv, {
-            { 0.00, res.S(80),  res.S(80) },
-            { 0.12, res.S(108), res.S(196) },
-            { 0.13, res.S(108), res.S(220) },
-            { 0.22, res.S(136), 0 },
-            { 0.00, res.S(56),  res.S(56) },
-            { 0.14, res.S(92),  0 },
-            { 0.14, res.S(96),  0 },
-            { 0.00, res.S(76),  res.S(76) },
-            { 0.09, res.S(94),  res.S(134) },
-            { 0.08, res.S(94),  res.S(130) },
-            { 0.08, res.S(92),  res.S(126) }
+            { 0.00, res.S(66),  res.S(66) },
+            { 0.12, res.S(88),  res.S(176) },
+            { 0.13, res.S(92),  res.S(196) },
+            { 0.22, res.S(112), 0 },
+            { 0.00, res.S(44),  res.S(44) },
+            { 0.14, res.S(76),  0 },
+            { 0.14, res.S(80),  0 },
+            { 0.00, res.S(58),  res.S(58) },
+            { 0.09, res.S(82),  res.S(120) },
+            { 0.08, res.S(82),  res.S(118) },
+            { 0.08, res.S(76),  res.S(114) }
         }, availWidth, res.dpi);
     }
 }

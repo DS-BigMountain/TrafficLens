@@ -194,6 +194,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     Localization::SetLanguage(initialConfig.language);
     ThemeManager::SetMode(initialConfig.themeMode);
+    UiResources::SetGlobalScalePercent(initialConfig.uiScalePercent);
 
     {
         GdiplusGuard gdiplusGuard;

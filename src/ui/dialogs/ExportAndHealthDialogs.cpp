@@ -90,14 +90,16 @@ struct ExpDlgState {
         return s;
     }
 
-    int DesiredW() const { return res.S(590); }
-    int DesiredH() const { return res.S(opts.range.preset == 4 ? 350 : 304); }
+    int DesiredW() const { return res.S(536); }
+    int DesiredH() const { return res.S(opts.range.preset == 4 ? 314 : 272); }
 
     void SyncHeight() {
         if (!hwnd || !IsWindow(hwnd)) return;
         constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
         constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
-        SIZE sz = dialogs::CalcWndSizeForClient(DesiredW(), DesiredH(), style, exStyle, res.rawDpi);
+        int cw = DesiredW();
+        int ch = DesiredH();
+        SIZE sz = dialogs::CalcClampedDialogSize(hwnd, cw, ch, style, exStyle, res.rawDpi);
         RECT wr{}; GetWindowRect(hwnd, &wr);
         RECT wa = dialogs::GetWorkAreaForWnd(hwnd);
         int x = std::clamp<int>(wr.left, wa.left, std::max<int>(wa.left, wa.right - sz.cx));
@@ -111,16 +113,16 @@ struct ExpDlgState {
     void BuildLayout(int cw, int ch) {
         auto S = [&](int px) { return res.S(px); };
         hits.clear();
-        int pad = S(20), cp = S(16), segPad = S(3);
+        int pad = S(16), cp = S(14), segPad = S(3);
         bool custom = (opts.range.preset == 4);
-        rcCard = { pad, S(46), cw - pad, S(custom ? 284 : 238) };
+        rcCard = { pad, S(40), cw - pad, S(custom ? 256 : 214) };
 
-        int lblW = S(108);
+        int lblW = S(96);
         int dockL = rcCard.left + cp + lblW;
         int dockR = rcCard.right - cp;
-        int dockW = std::max(S(200), dockR - dockL);
+        int dockW = std::max(S(180), dockR - dockL);
 
-        rcModeDock = { dockL, rcCard.top + S(16), dockR, rcCard.top + S(48) };
+        rcModeDock = { dockL, rcCard.top + S(14), dockR, rcCard.top + S(42) };
         int mSegW = (dockW - segPad * 2) / 4;
         for (int i = 0; i < 4; ++i) {
             int sx = dockL + segPad + i * mSegW;
@@ -128,7 +130,7 @@ struct ExpDlgState {
             hits.push_back({ { sx, rcModeDock.top + segPad, ex, rcModeDock.bottom - segPad }, 1, i, {} });
         }
 
-        rcScopeDock = { dockL, rcCard.top + S(60), dockR, rcCard.top + S(92) };
+        rcScopeDock = { dockL, rcCard.top + S(52), dockR, rcCard.top + S(80) };
         auto scopes = AvailableScopes();
         int scCnt = static_cast<int>(scopes.size());
         int scSegW = (dockW - segPad * 2) / std::max(1, scCnt);
@@ -138,7 +140,7 @@ struct ExpDlgState {
             hits.push_back({ { sx, rcScopeDock.top + segPad, ex, rcScopeDock.bottom - segPad }, 2, i, scopes[static_cast<size_t>(i)] });
         }
 
-        rcRangeDock = { dockL, rcCard.top + S(104), dockR, rcCard.top + S(136) };
+        rcRangeDock = { dockL, rcCard.top + S(90), dockR, rcCard.top + S(118) };
         int rgSegW = (dockW - segPad * 2) / 5;
         for (int i = 0; i < 5; ++i) {
             int sx = dockL + segPad + i * rgSegW;
@@ -146,27 +148,27 @@ struct ExpDlgState {
             hits.push_back({ { sx, rcRangeDock.top + segPad, ex, rcRangeDock.bottom - segPad }, 3, i, {} });
         }
 
-        int nextY = rcRangeDock.bottom + S(12);
+        int nextY = rcRangeDock.bottom + S(10);
         rcStartBox = {}; rcEndBox = {};
         if (custom) {
-            int rowH = S(34), sepW = S(28);
+            int rowH = S(30), sepW = S(24);
             int boxW = (dockW - sepW) / 2;
             rcStartBox = { dockL, nextY, dockL + boxW, nextY + rowH };
             rcEndBox   = { dockR - boxW, nextY, dockR, nextY + rowH };
             hits.push_back({ rcStartBox, 4, 0, {} });
             hits.push_back({ rcEndBox,   5, 1, {} });
-            nextY += rowH + S(12);
+            nextY += rowH + S(10);
         }
 
-        int swW = S(38), swH = S(20), rowH = S(30);
+        int swW = S(36), swH = S(18), rowH = S(28);
         rcAnonRow = { rcCard.left + cp - S(4), nextY, dockR + S(4), nextY + rowH };
         rcAnonToggle = { dockR - swW, nextY + (rowH - swH) / 2, dockR, nextY + (rowH + swH) / 2 };
         hits.push_back({ rcAnonRow, 6, 0, {} });
 
-        int btnH = S(34), btnY = std::max<int>(rcCard.bottom + S(16), ch - S(18) - btnH);
-        int expW = S(164), canW = S(88);
+        int btnH = S(30), btnY = std::min<int>(ch - S(14) - btnH, std::max<int>(rcCard.bottom + S(12), ch - S(14) - btnH));
+        int expW = S(148), canW = S(80);
         if (btnExport) MoveWindow(btnExport, cw - pad - expW, btnY, expW, btnH, TRUE);
-        if (btnCancel) MoveWindow(btnCancel, cw - pad - expW - S(10) - canW, btnY, canW, btnH, TRUE);
+        if (btnCancel) MoveWindow(btnCancel, cw - pad - expW - S(8) - canW, btnY, canW, btnH, TRUE);
     }
 
     void Paint(HDC hdc, int cw, int ch) {
@@ -186,11 +188,11 @@ struct ExpDlgState {
             g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
             g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
 
-            int pad = S(20);
-            DrawVectorIcon(g, VectorIconId::Export, static_cast<float>(pad), static_cast<float>(S(16)), 18.0f * sf, th.textPrimary, 1.65f * sf);
+            int pad = S(16);
+            DrawVectorIcon(g, VectorIconId::Export, static_cast<float>(pad), static_cast<float>(S(12)), 16.0f * sf, th.textPrimary, 1.55f * sf);
             HGDIOBJ of = SelectObject(memDc, res.fontSection);
             SetTextColor(memDc, th.textPrimary);
-            RECT tRc{ pad + S(26), S(13), cw - pad, S(35) };
+            RECT tRc{ pad + S(24), S(10), cw - pad, S(32) };
             DrawTextW(memDc, Localization::TW("ExportDlg.Title").c_str(), -1, &tRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
             DrawElevatedCard(g, rcCard, 8.0f * sf);
@@ -470,11 +472,11 @@ struct HealthPopState {
     void BuildButtons(int cw, int ch) {
         auto S = [&](int px) { return res.S(px); };
         btns.clear();
-        int pad = S(14);
-        int btnH = S(30);
+        int pad = S(12);
+        int btnH = S(28);
         int y = ch - pad - btnH;
         int count = isAdmin ? 2 : 3;
-        int gap = S(8);
+        int gap = S(6);
         int w = (cw - pad * 2 - gap * (count - 1)) / count;
         int x = pad;
         btns.push_back({ { x, y, x + w, y + btnH }, HealthPopupAction::Reconnect, Localization::TW("Settings.Reconnect") });
@@ -503,26 +505,26 @@ struct HealthPopState {
             g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
             DrawRoundRectAA(g, rc, 8.0f * sf, ToGpColor(th.bgSurface), ToGpColor(th.borderStrong), 1.0f);
 
-            int pad = S(14);
+            int pad = S(12);
             HGDIOBJ of = SelectObject(memDc, res.fontHeader);
             SetTextColor(memDc, th.textPrimary);
-            RECT hdrRc{ pad, S(10), cw - pad, S(30) };
+            RECT hdrRc{ pad, S(8), cw - pad, S(28) };
             DrawTextW(memDc, Localization::TW("Settings.DiagSection").c_str(), -1, &hdrRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
             auto drawProbeRow = [&](int y, VectorIconId icon, const std::wstring& title, bool enabled, bool connected, const std::wstring& status, const std::wstring& sub) {
-                RECT card{ pad, y, cw - pad, y + S(52) };
+                RECT card{ pad, y, cw - pad, y + S(46) };
                 DrawRoundRectAA(g, card, 4.0f * sf, ToGpColor(th.bgSurfaceAlt), ToGpColor(th.borderSubtle), 1.0f);
                 COLORREF icCol = !enabled ? th.textMuted : (connected ? th.textPrimary : th.dangerFg);
-                DrawVectorIcon(g, icon, static_cast<float>(card.left + S(10)), static_cast<float>(card.top + S(11)), 13.0f * sf, icCol, 1.5f * sf);
+                DrawVectorIcon(g, icon, static_cast<float>(card.left + S(9)), static_cast<float>(card.top + S(10)), 12.5f * sf, icCol, 1.5f * sf);
 
-                RECT t1{ card.left + S(30), card.top + S(6), card.right - S(10), card.top + S(26) };
+                RECT t1{ card.left + S(28), card.top + S(4), card.right - S(8), card.top + S(23) };
                 SelectObject(memDc, res.fontMedium);
                 SetTextColor(memDc, (!enabled || connected) ? th.textPrimary : th.dangerFg);
                 std::wstring line1 = title + L"  ·  " + status;
                 DrawTextW(memDc, line1.c_str(), -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 tooltip.RegisterIfTruncated(memDc, line1, t1);
 
-                RECT t2{ card.left + S(30), card.top + S(26), card.right - S(10), card.bottom - S(6) };
+                RECT t2{ card.left + S(28), card.top + S(23), card.right - S(8), card.bottom - S(4) };
                 SelectObject(memDc, res.fontSmall);
                 SetTextColor(memDc, th.textSecondary);
                 DrawTextW(memDc, sub.c_str(), -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -533,11 +535,11 @@ struct HealthPopState {
             if (!summary.proxyHealth.kernelVersion.empty()) {
                 pSub += L"  ·  " + Localization::TW("Diag.Core") + L" " + Utf8ToWide(summary.proxyHealth.kernelVersion);
             }
-            drawProbeRow(S(38), VectorIconId::Plug, Localization::TW("Status.Proxy"), summary.proxyEnabled, summary.proxyConnected, Utf8ToWide(summary.proxyStatus), pSub);
+            drawProbeRow(S(34), VectorIconId::Plug, Localization::TW("Status.Proxy"), summary.proxyEnabled, summary.proxyConnected, Utf8ToWide(summary.proxyStatus), pSub);
 
             std::wstring eSub = Localization::TW("Diag.Dropped") + L": " + std::to_wstring(summary.etwHealth.droppedEvents) +
                                 L"  ·  " + Localization::TW("Diag.DedupExcluded") + L": " + FormatBytesW(summary.totalExcludedEtwBytes);
-            drawProbeRow(S(98), VectorIconId::Activity, Localization::TW("Status.Etw"), summary.etwEnabled, summary.etwConnected, Utf8ToWide(summary.etwStatus), eSub);
+            drawProbeRow(S(86), VectorIconId::Activity, Localization::TW("Status.Etw"), summary.etwEnabled, summary.etwConnected, Utf8ToWide(summary.etwStatus), eSub);
 
             for (size_t i = 0; i < btns.size(); ++i) {
                 bool hov = (static_cast<int>(i) == hoveredBtn);
@@ -640,7 +642,9 @@ bool ShowExportDialog(HINSTANCE hInst, HWND owner, ProbeMode probeMode, const Ex
 
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
-    SIZE wndSz = dialogs::CalcWndSizeForClient(st.DesiredW(), st.DesiredH(), style, exStyle, dpi);
+    int cw = st.DesiredW();
+    int ch = st.DesiredH();
+    SIZE wndSz = dialogs::CalcClampedDialogSize(owner, cw, ch, style, exStyle, dpi);
 
     HWND dlg = CreateWindowExW(exStyle, L"TrafficLensExportDlgV2",
         Localization::TW("ExportDlg.Title").c_str(), style, 0, 0, wndSz.cx, wndSz.cy, owner, nullptr, hInst, &st);
@@ -648,9 +652,9 @@ bool ShowExportDialog(HINSTANCE hInst, HWND owner, ProbeMode probeMode, const Ex
     dialogs::ApplyDialogDarkChrome(dlg);
 
     st.btnCancel = dialogs::CreateDlgControl(dlg, hInst, st.res, L"BUTTON", Localization::TW("ExportDlg.Cancel").c_str(),
-        WS_TABSTOP | BS_OWNERDRAW, 0, 0, st.res.S(88), st.res.S(34), IDC_EXP_CANCEL);
+        WS_TABSTOP | BS_OWNERDRAW, 0, 0, st.res.S(80), st.res.S(30), IDC_EXP_CANCEL);
     st.btnExport = dialogs::CreateDlgControl(dlg, hInst, st.res, L"BUTTON", Localization::TW("ExportDlg.Confirm").c_str(),
-        WS_TABSTOP | BS_OWNERDRAW, 0, 0, st.res.S(164), st.res.S(34), IDC_EXP_CONFIRM);
+        WS_TABSTOP | BS_OWNERDRAW, 0, 0, st.res.S(148), st.res.S(30), IDC_EXP_CONFIRM);
 
     st.tooltip.Attach(dlg, hInst, st.res.dpi);
     RECT crc{}; GetClientRect(dlg, &crc);
@@ -673,9 +677,11 @@ HealthPopupAction ShowProbeHealthPopup(HINSTANCE hInst, HWND owner, const RECT& 
     const auto& th = ThemeManager::Colors();
     st.res.Init(dpi, th.bgCanvas, th.bgSurface, th.bgSurfaceAlt, th.bgMuted);
 
-    int popW = st.res.S(392);
-    int popH = st.res.S(204);
+    int popW = st.res.S(360);
+    int popH = st.res.S(182);
     RECT wa = dialogs::GetWorkAreaForWnd(owner);
+    popW = std::min<int>(popW, std::max<int>(240, static_cast<int>(wa.right - wa.left) - st.res.S(16)));
+    popH = std::min<int>(popH, std::max<int>(160, static_cast<int>(wa.bottom - wa.top) - st.res.S(16)));
     int x = std::clamp<int>(anchorScreenRect.left, wa.left + st.res.S(8), std::max<int>(wa.left + st.res.S(8), wa.right - popW - st.res.S(8)));
     int y = anchorScreenRect.bottom + st.res.S(4);
     if (y + popH > wa.bottom) y = anchorScreenRect.top - popH - st.res.S(4);

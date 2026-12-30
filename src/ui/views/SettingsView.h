@@ -92,6 +92,7 @@ private:
     RECT rcBtnElevate_{};
     RECT rcLangBtns_[2]{};
     RECT rcThemeBtns_[3]{};
+    RECT rcScaleBtns_[4]{};
     RECT rcTglMinTray_{};
     RECT rcTglRemWin_{};
     RECT rcTglAuto_{};
@@ -160,7 +161,7 @@ private:
     void InitTooltip();
     void SyncTooltips();
     void UpdateManualEditEnableState();
-    void SaveGeneralInstant(bool langChanged, bool themeChanged, bool autostartChanged = false);
+    void SaveGeneralInstant(bool langChanged, bool themeChanged, bool autostartChanged = false, bool scaleChanged = false);
     void SaveProbeSettings();
     void RunTestConnectionAsync();
     void RunManualPruneAsync();

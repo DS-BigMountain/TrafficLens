@@ -71,31 +71,31 @@ struct UnifiedCalState {
     void BuildHits(int cw, int ch) {
         auto S = [&](int px) { return res.S(px); };
         hits.clear();
-        int pad = S(14);
+        int pad = S(12);
         int innerW = cw - pad * 2;
         int hdrTop = pad;
 
         if (rangeMode) {
-            int fieldTop = S(34);
-            int fieldH = S(42);
-            int midGap = S(22);
+            int fieldTop = S(30);
+            int fieldH = S(38);
+            int midGap = S(18);
             int fieldW = (innerW - midGap) / 2;
             rcStartField = { pad, fieldTop, pad + fieldW, fieldTop + fieldH };
             rcEndField   = { cw - pad - fieldW, fieldTop, cw - pad, fieldTop + fieldH };
             hits.push_back({ rcStartField, 1, 0 });
             hits.push_back({ rcEndField,   2, 1 });
-            hdrTop = rcStartField.bottom + S(12);
+            hdrTop = rcStartField.bottom + S(10);
         }
 
-        int hdrH = S(28);
+        int hdrH = S(26);
         rcCalHdr = { pad, hdrTop, cw - pad, hdrTop + hdrH };
-        int navSz = S(26);
+        int navSz = S(24);
         hits.push_back({ { pad, hdrTop + S(1), pad + navSz, hdrTop + S(1) + navSz }, 3, 0 });
         hits.push_back({ { cw - pad - navSz, hdrTop + S(1), cw - pad, hdrTop + S(1) + navSz }, 4, 0 });
 
-        gridTop = rcCalHdr.bottom + S(24);
+        gridTop = rcCalHdr.bottom + S(22);
         int cellW = innerW / 7;
-        int cellH = S(27);
+        int cellH = S(24);
         int firstDow = FirstDayOfWeek(viewYear, viewMonth);
         int days = DaysInMonth(viewYear, viewMonth);
         for (int d = 1; d <= days; ++d) {
@@ -108,27 +108,27 @@ struct UnifiedCalState {
         }
 
         if (rangeMode) {
-            presetY = ch - pad - S(68);
-            int pGap = S(6);
+            presetY = ch - pad - S(60);
+            int pGap = S(5);
             int pw = (innerW - pGap * 3) / 4;
             for (int i = 0; i < 4; ++i) {
                 int px = pad + i * (pw + pGap);
                 int ex = (i == 3) ? (cw - pad) : (px + pw);
-                hits.push_back({ { px, presetY, ex, presetY + S(26) }, 6, i });
+                hits.push_back({ { px, presetY, ex, presetY + S(24) }, 6, i });
             }
-            footY = ch - pad - S(30);
-            int applyW = S(76);
-            int cancelW = S(68);
-            hits.push_back({ { cw - pad - applyW - S(8) - cancelW, footY, cw - pad - applyW - S(8), footY + S(30) }, 7, 0 });
-            hits.push_back({ { cw - pad - applyW, footY, cw - pad, footY + S(30) }, 8, 0 });
+            footY = ch - pad - S(28);
+            int applyW = S(70);
+            int cancelW = S(64);
+            hits.push_back({ { cw - pad - applyW - S(6) - cancelW, footY, cw - pad - applyW - S(6), footY + S(28) }, 7, 0 });
+            hits.push_back({ { cw - pad - applyW, footY, cw - pad, footY + S(28) }, 8, 0 });
         } else {
-            presetY = ch - pad - S(26);
-            int pGap = S(6);
+            presetY = ch - pad - S(24);
+            int pGap = S(5);
             int pw = (innerW - pGap * 2) / 3;
             for (int i = 0; i < 3; ++i) {
                 int px = pad + i * (pw + pGap);
                 int ex = (i == 2) ? (cw - pad) : (px + pw);
-                hits.push_back({ { px, presetY, ex, presetY + S(26) }, 6, i });
+                hits.push_back({ { px, presetY, ex, presetY + S(24) }, 6, i });
             }
         }
     }
@@ -154,11 +154,11 @@ struct UnifiedCalState {
 
             DrawRoundRectAA(g, rc, 8.0f * sf, ToGpColor(th.bgSurface), ToGpColor(th.borderStrong), 1.0f);
 
-            int pad = S(14);
+            int pad = S(12);
             HGDIOBJ of = SelectObject(memDc, res.fontHeader);
 
             if (rangeMode) {
-                RECT tRc{ pad, S(10), cw - pad, S(28) };
+                RECT tRc{ pad, S(8), cw - pad, S(26) };
                 SetTextColor(memDc, th.textPrimary);
                 DrawTextW(memDc, Localization::TW("RangePopup.Title").c_str(), -1, &tRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
@@ -167,12 +167,12 @@ struct UnifiedCalState {
                     COLORREF fill = active ? th.bgSurface : (hover ? th.bgHover : th.bgSurfaceAlt);
                     DrawRoundRectAA(g, fRc, 6.0f * sf, ToGpColor(fill), ToGpColor(border), active ? 1.5f : 1.0f);
 
-                    RECT lRc{ fRc.left + S(10), fRc.top + S(3), fRc.right - S(8), fRc.top + S(18) };
+                    RECT lRc{ fRc.left + S(9), fRc.top + S(2), fRc.right - S(8), fRc.top + S(16) };
                     SelectObject(memDc, res.fontBadge);
                     SetTextColor(memDc, th.textSecondary);
                     DrawTextW(memDc, Localization::TW(lblKey).c_str(), -1, &lRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-                    RECT vRc{ fRc.left + S(10), fRc.top + S(18), fRc.right - S(8), fRc.bottom - S(3) };
+                    RECT vRc{ fRc.left + S(9), fRc.top + S(16), fRc.right - S(8), fRc.bottom - S(2) };
                     SelectObject(memDc, res.fontMedium);
                     SetTextColor(memDc, th.textPrimary);
                     std::wstring ds = FormatIsoDateW(dt);
@@ -470,6 +470,8 @@ bool RunPopup(HINSTANCE hInst, HWND owner, const RECT& anchor, UnifiedCalState& 
     int popH = st.res.S(baseH);
 
     RECT wa = GetWorkAreaForRect(anchor);
+    popW = std::min<int>(popW, std::max<int>(200, static_cast<int>(wa.right - wa.left) - st.res.S(16)));
+    popH = std::min<int>(popH, std::max<int>(200, static_cast<int>(wa.bottom - wa.top) - st.res.S(16)));
     int x = alignRight ? (anchor.right - popW) : anchor.left;
     int y = anchor.bottom + st.res.S(4);
     if (y + popH > wa.bottom) y = anchor.top - popH - st.res.S(4);
@@ -525,7 +527,7 @@ bool CalendarPopup::ShowSingleDate(HINSTANCE hInst, HWND owner, const RECT& anch
     st.endDate = st.startDate;
     st.viewYear = std::clamp<int>(st.startDate.wYear, 2000, 2100);
     st.viewMonth = std::clamp<int>(st.startDate.wMonth, 1, 12);
-    if (RunPopup(hInst, owner, anchorScreenRect, st, 268, 294, false)) {
+    if (RunPopup(hInst, owner, anchorScreenRect, st, 248, 268, false)) {
         inOutDate = st.startDate;
         return true;
     }
@@ -545,7 +547,7 @@ bool CalendarPopup::ShowDateRange(HINSTANCE hInst, HWND owner, const RECT& ancho
     }
     st.viewYear = std::clamp<int>(st.startDate.wYear, 2000, 2100);
     st.viewMonth = std::clamp<int>(st.startDate.wMonth, 1, 12);
-    if (RunPopup(hInst, owner, anchorScreenRect, st, 316, 404, true)) {
+    if (RunPopup(hInst, owner, anchorScreenRect, st, 292, 362, true)) {
         inOutStart = st.startDate;
         inOutEnd = st.endDate;
         return true;

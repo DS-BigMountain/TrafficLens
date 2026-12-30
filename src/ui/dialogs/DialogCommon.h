@@ -69,8 +69,31 @@ inline SIZE CalcWndSizeForClient(int clientW, int clientH, DWORD style, DWORD ex
     return { adj.right - adj.left, adj.bottom - adj.top };
 }
 
+inline SIZE CalcClampedDialogSize(HWND owner, int& clientW, int& clientH, DWORD style, DWORD exStyle, UINT rawDpi) {
+    SIZE wndSz = CalcWndSizeForClient(clientW, clientH, style, exStyle, rawDpi);
+    RECT wa = GetWorkAreaForWnd(owner);
+    int pad = MulDiv(16, static_cast<int>(rawDpi ? rawDpi : 96), 96);
+    int maxW = std::max<int>(320, static_cast<int>(wa.right - wa.left) - pad);
+    int maxH = std::max<int>(240, static_cast<int>(wa.bottom - wa.top) - pad);
+    int frameW = std::max<int>(0, static_cast<int>(wndSz.cx) - clientW);
+    int frameH = std::max<int>(0, static_cast<int>(wndSz.cy) - clientH);
+    if (wndSz.cx > maxW) {
+        wndSz.cx = maxW;
+        clientW = std::max<int>(240, maxW - frameW);
+    }
+    if (wndSz.cy > maxH) {
+        wndSz.cy = maxH;
+        clientH = std::max<int>(180, maxH - frameH);
+    }
+    return wndSz;
+}
+
 inline void CenterOnOwner(HWND dlg, HWND owner, int w, int h) {
     RECT wa = GetWorkAreaForWnd(owner);
+    int waW = std::max<int>(240, static_cast<int>(wa.right - wa.left));
+    int waH = std::max<int>(180, static_cast<int>(wa.bottom - wa.top));
+    w = std::min(w, waW);
+    h = std::min(h, waH);
     RECT rcOwner = wa;
     if (owner && IsWindow(owner)) GetWindowRect(owner, &rcOwner);
     int x = rcOwner.left + ((rcOwner.right - rcOwner.left) - w) / 2;

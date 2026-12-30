@@ -342,7 +342,7 @@ AnalyticsView::~AnalyticsView() {
 
 void AnalyticsView::SaveColumnWidths() const {
     if (lv_ && host_.onSaveColumnWidths && VirtualListView::HasUserCustomizedColumns(lv_)) {
-        host_.onSaveColumnWidths("analytics_v4", lv_);
+        host_.onSaveColumnWidths("analytics_v5", lv_);
     }
 }
 
@@ -514,8 +514,8 @@ void AnalyticsView::CreateControls() {
         { Localization::TW("Col.Download"), res.S(86), LVCFMT_RIGHT },
         { Localization::TW("Col.Upload"), res.S(84), LVCFMT_RIGHT }
     });
-    if (host_.coordinator && host_.coordinator->GetConfig().columnWidths.count("analytics_v4") > 0 && host_.onApplySavedColumnWidths) {
-        host_.onApplySavedColumnWidths("analytics_v4", lv_);
+    if (host_.coordinator && host_.coordinator->GetConfig().columnWidths.count("analytics_v5") > 0 && host_.onApplySavedColumnWidths) {
+        host_.onApplySavedColumnWidths("analytics_v5", lv_);
         VirtualListView::MarkUserCustomizedColumns(lv_, true);
     }
     if (host_.state->analyticsSort.column > 5 || host_.state->analyticsSort.column < -1) {
@@ -816,15 +816,15 @@ void AnalyticsView::RelayoutAndRepaintMaster(bool forceEditRedraw, bool forceHea
 
 int AnalyticsView::ComputeInspectorCardHeight(HDC hdc, int cardW, int availH) const {
     auto& res = *host_.res;
-    int maxInspH = std::min<int>(res.S(310), std::max<int>(res.S(144), availH - res.S(150)));
-    if (maxInspH > availH - res.S(110)) {
-        maxInspH = std::max<int>(res.S(100), availH * 44 / 100);
+    int maxInspH = std::min<int>(res.S(264), std::max<int>(res.S(126), availH - res.S(136)));
+    if (maxInspH > availH - res.S(96)) {
+        maxInspH = std::max<int>(res.S(96), availH * 42 / 100);
     }
     if (!inspector_.valid) {
-        return std::min<int>(res.S(196), std::max<int>(res.S(144), std::min<int>(maxInspH, availH * 40 / 100)));
+        return std::min<int>(res.S(168), std::max<int>(res.S(120), std::min<int>(maxInspH, availH * 38 / 100)));
     }
 
-    int padX = res.S(14);
+    int padX = res.S(12);
     int textW = std::max<int>(res.S(80), cardW - padX * 2);
 
     HGDIOBJ savedFont = nullptr;
@@ -834,13 +834,13 @@ int AnalyticsView::ComputeInspectorCardHeight(HDC hdc, int cardW, int availH) co
             savedFont = SelectObject(hdc, res.fontBadge);
             SIZE dsz{};
             GetTextExtentPoint32W(hdc, inspector_.dimLabel.c_str(), static_cast<int>(inspector_.dimLabel.size()), &dsz);
-            dimReserve = std::min<int>(res.S(96), static_cast<int>(dsz.cx) + res.S(10));
+            dimReserve = std::min<int>(res.S(88), static_cast<int>(dsz.cx) + res.S(10));
         } else {
-            dimReserve = res.S(64);
+            dimReserve = res.S(58);
         }
     }
 
-    int iconReserve = inspector_.iconProcess.empty() ? 0 : (res.S(18) + res.S(7));
+    int iconReserve = inspector_.iconProcess.empty() ? 0 : (res.S(16) + res.S(6));
     int titleMaxW = std::max<int>(res.S(60), textW - iconReserve - dimReserve);
     if (hdc) {
         HGDIOBJ prev = SelectObject(hdc, res.fontSection);
@@ -889,9 +889,9 @@ int AnalyticsView::ComputeInspectorCardHeight(HDC hdc, int cardW, int availH) co
     if (inspector_.connCount > 0 || inspector_.failCount > 0) {
         h += res.S(18);
     }
-    h += res.S(12); // bottom pad
+    h += res.S(10); // bottom pad
 
-    int minInspH = std::min<int>(res.S(156), maxInspH);
+    int minInspH = std::min<int>(res.S(132), maxInspH);
     return std::clamp<int>(h, minInspH, maxInspH);
 }
 
@@ -913,7 +913,7 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
         return std::max<int>(minW, static_cast<int>(sz.cx) + extraPad);
     };
 
-    int gap = res.S(12);
+    int gap = res.S(10);
     int inspW = ComputeSplitRightWidth(W, gap, res);
     rcMasterCard_ = { rc.left, rc.top, rc.right - inspW - gap, rc.bottom };
 
@@ -929,15 +929,15 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
     int rlvW = 0;
     int rightTab = CurrentRightTab();
     {
-        int rPad = res.S(12);
+        int rPad = res.S(10);
         rcRightTabDock_ = {
             rcRouteCard_.left + rPad,
-            rcRouteCard_.top + res.S(40),
+            rcRouteCard_.top + res.S(34),
             rcRouteCard_.right - rPad,
-            rcRouteCard_.top + res.S(74)
+            rcRouteCard_.top + res.S(64)
         };
         int rDockPad = res.S(3);
-        int rTabGap = res.S(3);
+        int rTabGap = res.S(2);
         int innerL = rcRightTabDock_.left + rDockPad;
         int innerR = rcRightTabDock_.right - rDockPad;
         int innerW = std::max<int>(40, innerR - innerL - rTabGap * 3);
@@ -950,7 +950,7 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
         int natW[4]{};
         int natSum = 0;
         for (int i = 0; i < 4; ++i) {
-            natW[i] = measurePillW(tabLabels[i], res.S(46), res.S(12));
+            natW[i] = measurePillW(tabLabels[i], res.S(40), res.S(10));
             natSum += natW[i];
         }
         int tabW[4]{};
@@ -964,10 +964,10 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
         } else {
             int usedW = 0;
             for (int i = 0; i < 4; ++i) {
-                tabW[i] = std::max<int>(res.S(24), static_cast<int>(std::llround(static_cast<double>(natW[i]) * innerW / std::max(1, natSum))));
+                tabW[i] = std::max<int>(res.S(22), static_cast<int>(std::llround(static_cast<double>(natW[i]) * innerW / std::max(1, natSum))));
                 usedW += tabW[i];
             }
-            tabW[3] = std::max<int>(res.S(20), tabW[3] + (innerW - usedW));
+            tabW[3] = std::max<int>(res.S(18), tabW[3] + (innerW - usedW));
         }
         int tx = innerL;
         for (int i = 0; i < 4; ++i) {
@@ -976,7 +976,7 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
             tx = ex + rTabGap;
         }
 
-        int routeContentTop = rcRouteCard_.top + res.S(82);
+        int routeContentTop = rcRouteCard_.top + res.S(70);
         rlvW = std::max<int>(10, static_cast<int>(rcRouteCard_.right - rcRouteCard_.left - res.S(2)));
         int rlvH = std::max<int>(10, static_cast<int>(rcRouteCard_.bottom - routeContentTop - res.S(2)));
         if (rightTab == 3) {
@@ -1002,23 +1002,23 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
         }
     }
 
-    int pad = res.S(14);
-    int topY = rcMasterCard_.top + res.S(12);
-    int ctlH = res.S(36);
-    int rowGap = res.S(8);
-    int groupGap = res.S(10);
+    int pad = res.S(12);
+    int topY = rcMasterCard_.top + res.S(10);
+    int ctlH = res.S(32);
+    int rowGap = res.S(6);
+    int groupGap = res.S(8);
     int leftX = rcMasterCard_.left + pad;
     int rightX = rcMasterCard_.right - pad;
     int availW = std::max<int>(res.S(120), rightX - leftX);
 
     // Master 工具行：7 维度分段槽（进程/来源设备/域名/目标IP/端口/规则/节点）
     int dockPad = res.S(3);
-    int segGap = res.S(3);
+    int segGap = res.S(2);
     int dimWs[kDimBtnCount]{};
     int dimSum = 0;
     for (int i = 0; i < kDimBtnCount; ++i) {
         int dimId = kDimBtnOrder[i];
-        dimWs[i] = measurePillW(Localization::TW(kDimLocKeys[dimId]), res.S(46), res.S(20));
+        dimWs[i] = measurePillW(Localization::TW(kDimLocKeys[dimId]), res.S(40), res.S(16));
         dimSum += dimWs[i];
     }
     int dockOverhead = dockPad * 2 + segGap * (kDimBtnCount - 1);
@@ -1113,17 +1113,17 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
         }
     }
 
-    int listTop = rcSearchBox_.bottom + res.S(12);
+    int listTop = rcSearchBox_.bottom + res.S(10);
 
     // 搜索框内部排布：[放大镜图标] [输入框] [×清除按钮(有输入时)] [搜索按钮]
-    int submitPad = res.S(4);
+    int submitPad = res.S(3);
     rcSearchSubmit_ = {
         rcSearchBox_.right - submitPad - submitBtnW,
         rcSearchBox_.top + submitPad,
         rcSearchBox_.right - submitPad,
         rcSearchBox_.bottom - submitPad
     };
-    int clearSz = res.S(20);
+    int clearSz = res.S(18);
     rcSearchClear_ = {
         rcSearchSubmit_.left - res.S(4) - clearSz,
         rcSearchBox_.top + (ctlH - clearSz) / 2,
@@ -1132,8 +1132,8 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
     };
 
     if (editSearch_) {
-        int editH = res.S(24);
-        int editLeft = rcSearchBox_.left + res.S(28);
+        int editH = res.S(20);
+        int editLeft = rcSearchBox_.left + res.S(26);
         int editRight = host_.state->analyticsSearch.empty() ? (rcSearchSubmit_.left - res.S(6)) : (rcSearchClear_.left - res.S(4));
         int editY = rcSearchBox_.top + (ctlH - editH) / 2;
         int editW = std::max<int>(1, editRight - editLeft);
@@ -1144,16 +1144,16 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
     }
 
     if (HasActiveFilterBar()) {
-        rcBreadcrumbBar_ = { rcMasterCard_.left + pad, listTop, rcMasterCard_.right - pad, listTop + res.S(36) };
+        rcBreadcrumbBar_ = { rcMasterCard_.left + pad, listTop, rcMasterCard_.right - pad, listTop + res.S(30) };
         if (hdc) RebuildBreadcrumbChips(hdc);
-        listTop = rcBreadcrumbBar_.bottom + res.S(10);
+        listTop = rcBreadcrumbBar_.bottom + res.S(8);
     } else {
         rcBreadcrumbBar_ = {};
         chips_.clear();
     }
 
     // 底部选中项快捷操作栏
-    int actionBarH = res.S(54);
+    int actionBarH = res.S(44);
     rcActionBar_ = {
         rcMasterCard_.left + res.S(1),
         std::max<int>(listTop + res.S(40), static_cast<int>(rcMasterCard_.bottom - actionBarH - res.S(1))),
@@ -1167,7 +1167,7 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
         "Inspector.BtnWatch",
         "Inspector.BtnFolder"
     };
-    int bH = res.S(36);
+    int bH = res.S(30);
     int bY = rcActionBar_.top + (rcActionBar_.bottom - rcActionBar_.top - bH) / 2;
     int bGap = res.S(8);
     int btnWs[4]{};
@@ -1218,19 +1218,19 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
 
     if (lvRoute_ && rightTab != 3 && rlvW > 0) {
         VirtualListView::FitColumnsToWidth(lvRoute_, {
-            { 0.48, res.S(106), 0 },
-            { 0.52, res.S(146), 0 },
-            { 0.00, res.S(70),  res.S(70) }
+            { 0.48, res.S(90),  0 },
+            { 0.52, res.S(122), 0 },
+            { 0.00, res.S(56),  res.S(56) }
         }, rlvW, res.dpi);
     }
     if (lv_) {
         VirtualListView::FitColumnsToWidth(lv_, {
-            { 0.26, res.S(132), 0 },          // Entity name
-            { 0.20, res.S(110), res.S(220) }, // Route / Direct vs Proxy
-            { 0.26, res.S(146), 0 },          // Stacked usage bar + total
-            { 0.00, res.S(70),  res.S(70) },  // Share % (fixed)
-            { 0.14, res.S(92),  res.S(132) }, // Download
-            { 0.14, res.S(90),  res.S(126) }  // Upload
+            { 0.26, res.S(114), 0 },          // Entity name
+            { 0.20, res.S(94),  res.S(196) }, // Route / Direct vs Proxy
+            { 0.26, res.S(126), 0 },          // Stacked usage bar + total
+            { 0.00, res.S(54),  res.S(54) },  // Share % (fixed)
+            { 0.14, res.S(76),  res.S(118) }, // Download
+            { 0.14, res.S(74),  res.S(114) }  // Upload
         }, lvW, res.dpi);
     }
     if (rightTab == 3) {
@@ -1249,11 +1249,11 @@ void AnalyticsView::RebuildBreadcrumbChips(HDC hdc) {
     int clearW = static_cast<int>(clrSz.cx) + res.S(22);
 
     int x = rcBreadcrumbBar_.left;
-    int ch = res.S(32);
-    int rowGap = res.S(6);
+    int ch = res.S(26);
+    int rowGap = res.S(5);
     int y = rcBreadcrumbBar_.top + res.S(2);
-    int gap = res.S(8);
-    int closeSz = res.S(22);
+    int gap = res.S(6);
+    int closeSz = res.S(18);
     int closePadR = res.S(5);
     int firstRowRight = std::max<int>(rcBreadcrumbBar_.left + res.S(60), rcBreadcrumbBar_.right - clearW - res.S(10));
     int maxRight = rcBreadcrumbBar_.right;
@@ -2632,8 +2632,8 @@ void AnalyticsView::PaintRouteCard(HDC hdc, Gdiplus::Graphics& g) {
     DrawElevatedCard(g, rcRouteCard_, res.Sf(6.0f));
     SetBkMode(hdc, TRANSPARENT);
 
-    int pad = res.S(12);
-    int titleH = res.S(40);
+    int pad = res.S(10);
+    int titleH = res.S(34);
     int maxHdrR = rcRouteCard_.right - pad;
     HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
     SetTextColor(hdc, pal.textPrimary);
@@ -2969,8 +2969,8 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
 
     SetBkMode(hdc, TRANSPARENT);
     int cardH = std::max(0, static_cast<int>(rcInspectorCard_.bottom - rcInspectorCard_.top));
-    bool compact = (cardH < res.S(182));
-    int padX = res.S(14);
+    bool compact = (cardH < res.S(164));
+    int padX = res.S(12);
     int x = rcInspectorCard_.left + padX;
     int r = rcInspectorCard_.right - padX;
     int textW = std::max(res.S(60), r - x);

@@ -65,7 +65,7 @@ LiveConnectionsView::~LiveConnectionsView() {
 
 void LiveConnectionsView::SaveColumnWidths() const {
     if (lv_ && host_.onSaveColumnWidths && VirtualListView::HasUserCustomizedColumns(lv_)) {
-        host_.onSaveColumnWidths("live_v5", lv_);
+        host_.onSaveColumnWidths("live_v6", lv_);
     }
 }
 
@@ -134,8 +134,8 @@ void LiveConnectionsView::SwitchTab(int nextTab) {
 void LiveConnectionsView::CreateControls() {
     auto& res = *host_.res;
     lv_ = LiveConnectionsTable::Create(host_.hwnd, host_.hInst, kIdList, res, host_.rowHeightImgList, false);
-    if (host_.coordinator->GetConfig().columnWidths.count("live_v5") > 0 && host_.onApplySavedColumnWidths) {
-        host_.onApplySavedColumnWidths("live_v5", lv_);
+    if (host_.coordinator->GetConfig().columnWidths.count("live_v6") > 0 && host_.onApplySavedColumnWidths) {
+        host_.onApplySavedColumnWidths("live_v6", lv_);
         VirtualListView::MarkUserCustomizedColumns(lv_, true);
     }
     if (host_.state->liveSort.column < -1 || host_.state->liveSort.column > 10) {
@@ -211,13 +211,13 @@ void LiveConnectionsView::Layout(const RECT& rc) {
     if (W <= 0 || H <= 0) return;
 
     rcTableCard_ = rc;
-    int pad = res.S(14);
-    int topY = rcTableCard_.top + res.S(12);
-    int ctlH = res.S(36);
-    int rowGap = res.S(8);
-    int groupGap = res.S(10);
+    int pad = res.S(12);
+    int topY = rcTableCard_.top + res.S(10);
+    int ctlH = res.S(32);
+    int rowGap = res.S(6);
+    int groupGap = res.S(8);
     int dockPad = res.S(3);
-    int segGap = res.S(3);
+    int segGap = res.S(2);
     int leftX = rcTableCard_.left + pad;
     int rightX = rcTableCard_.right - pad;
     int availW = std::max<int>(res.S(120), rightX - leftX);
@@ -322,18 +322,18 @@ void LiveConnectionsView::Layout(const RECT& rc) {
             rcSearchBox_.top + (ctlH + clearSz) / 2
         };
 
-        listTop = rcSearchBox_.bottom + res.S(12);
+        listTop = rcSearchBox_.bottom + res.S(10);
         if (HasActiveLogFilterBar()) {
-            rcBreadcrumbBar_ = { rcTableCard_.left + pad, listTop, rcTableCard_.right - pad, listTop + res.S(36) };
+            rcBreadcrumbBar_ = { rcTableCard_.left + pad, listTop, rcTableCard_.right - pad, listTop + res.S(30) };
             if (hdc) RebuildLogBreadcrumbChips(hdc);
-            listTop = rcBreadcrumbBar_.bottom + res.S(10);
+            listTop = rcBreadcrumbBar_.bottom + res.S(8);
         } else {
             rcBreadcrumbBar_ = {};
             logChips_.clear();
         }
         rcToolbarArea_ = { rcTableCard_.left, rcTableCard_.top, rcTableCard_.right, listTop };
 
-        int actionBarH = res.S(54);
+        int actionBarH = res.S(44);
         rcActionBar_ = {
             rcTableCard_.left + res.S(1),
             std::max<int>(listTop + res.S(40), static_cast<int>(rcTableCard_.bottom - actionBarH - res.S(1))),
@@ -341,7 +341,7 @@ void LiveConnectionsView::Layout(const RECT& rc) {
             rcTableCard_.bottom - res.S(1)
         };
         const char* actionKeys[3] = { "Audit.Logs.CopyLine", "Inspector.BtnRule", "Inspector.BtnWatch" };
-        int bH = res.S(36);
+        int bH = res.S(30);
         int bY = rcActionBar_.top + (rcActionBar_.bottom - rcActionBar_.top - bH) / 2;
         int abGap = res.S(8);
         int btnWs[3]{};
@@ -377,8 +377,8 @@ void LiveConnectionsView::Layout(const RECT& rc) {
         }
 
         if (editSearch_) {
-            int editH = res.S(24);
-            int editLeft = rcSearchBox_.left + res.S(28);
+            int editH = res.S(20);
+            int editLeft = rcSearchBox_.left + res.S(26);
             int editRight = host_.state->liveLogSearch.empty() ? (rcSearchSubmit_.left - res.S(6)) : (rcSearchClear_.left - res.S(4));
             VirtualListView::SetChildRect(editSearch_,
                 editLeft,
@@ -471,8 +471,8 @@ void LiveConnectionsView::Layout(const RECT& rc) {
         };
 
         if (editSearch_) {
-            int editH = res.S(24);
-            int editLeft = rcSearchBox_.left + res.S(28);
+            int editH = res.S(20);
+            int editLeft = rcSearchBox_.left + res.S(26);
             int editRight = host_.state->liveSearch.empty() ? (rcSearchBox_.right - res.S(10)) : (rcSearchClear_.left - res.S(4));
             VirtualListView::SetChildRect(editSearch_,
                 editLeft,

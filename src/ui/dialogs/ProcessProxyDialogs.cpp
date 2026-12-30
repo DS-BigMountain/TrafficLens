@@ -465,11 +465,11 @@ bool ShowRunningProcessPickerDialog(
     st.res.Init(dpi, th.bgCanvas, th.bgSurface, th.bgSurfaceAlt, th.bgMuted);
     auto S = [&](int px) { return st.res.S(px); };
 
-    int clientW = S(680);
-    int clientH = S(460);
+    int clientW = S(620);
+    int clientH = S(408);
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
-    SIZE wndSz = dialogs::CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
+    SIZE wndSz = dialogs::CalcClampedDialogSize(owner, clientW, clientH, style, exStyle, dpi);
 
     HWND dlg = CreateWindowExW(exStyle, L"TrafficLensRunningProcPickerDlgV1",
         Localization::TW("ProcPickerDlg.Title").c_str(), style, 0, 0, wndSz.cx, wndSz.cy, owner, nullptr, hInst, &st);
@@ -480,15 +480,15 @@ bool ShowRunningProcessPickerDialog(
         return dialogs::CreateDlgControl(dlg, hInst, st.res, cls, txt, cStyle, x, y, w, h, id);
     };
 
-    int pad = S(18);
-    int refW = S(82);
-    st.edtSearch = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, L"", ES_AUTOHSCROLL | WS_TABSTOP, pad, pad, clientW - pad * 2 - refW - S(8), S(30), IDC_RP_SEARCH);
+    int pad = S(16);
+    int refW = S(74);
+    st.edtSearch = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, L"", ES_AUTOHSCROLL | WS_TABSTOP, pad, pad, clientW - pad * 2 - refW - S(8), S(28), IDC_RP_SEARCH);
     SendMessageW(st.edtSearch, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("ProcPickerDlg.FilterCue").c_str()));
-    st.btnRefresh = mkCtrl(L"BUTTON", Localization::TW("ProcPickerDlg.Refresh").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - refW, pad, refW, S(30), IDC_RP_REFRESH);
+    st.btnRefresh = mkCtrl(L"BUTTON", Localization::TW("ProcPickerDlg.Refresh").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - refW, pad, refW, S(28), IDC_RP_REFRESH);
 
-    int listTop = pad + S(40);
-    int btnH = S(32);
-    int listH = clientH - listTop - btnH - S(28);
+    int listTop = pad + S(36);
+    int btnH = S(30);
+    int listH = std::max(S(100), clientH - listTop - btnH - S(24));
     st.rcListFrame = { pad, listTop, clientW - pad, listTop + listH };
     st.lvProcs = CreateWindowExW(0, WC_LISTVIEWW, L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
@@ -775,11 +775,11 @@ bool ShowProcessProxyGroupDialog(
         : std::wstring{};
     bool wrapListeners = hasListeners && (listenersLineW.size() > 44);
     int listenersExtraH = wrapListeners ? 16 : 0;
-    int clientW = S(548);
-    int clientH = S((hasListeners ? 302 : 278) + listenersExtraH);
+    int clientW = S(512);
+    int clientH = S((hasListeners ? 276 : 254) + listenersExtraH);
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
-    SIZE wndSz = dialogs::CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
+    SIZE wndSz = dialogs::CalcClampedDialogSize(owner, clientW, clientH, style, exStyle, dpi);
 
     HWND dlg = CreateWindowExW(exStyle, L"TrafficLensProcessProxyGroupDlgV1",
         Localization::TW("RedirectGroupDlg.Title").c_str(), style, 0, 0, wndSz.cx, wndSz.cy, owner, nullptr, hInst, &st);
@@ -790,26 +790,26 @@ bool ShowProcessProxyGroupDialog(
         return dialogs::CreateDlgControl(dlg, hInst, st.res, cls, txt, cStyle, x, y, w, h, id, font);
     };
 
-    int pad = S(22), lblW = S(124), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, y = S(20);
+    int pad = S(18), lblW = S(112), ctrlX = pad + lblW + S(8), ctrlW = clientW - ctrlX - pad, y = S(16);
 
     std::wstring initName = (initialGroup.name.empty() && initialGroup.id == ProcessProxyConfig::kDefaultGroupId)
         ? Localization::TW("Redirect.DefaultGroup")
         : Utf8ToWide(initialGroup.name);
-    mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.Name").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(30), 0);
-    st.edtName = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, initName.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(30), IDC_PPG_NAME);
+    mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.Name").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(28), 0);
+    st.edtName = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, initName.c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(28), IDC_PPG_NAME);
     SendMessageW(st.edtName, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("RedirectGroupDlg.NameCue").c_str()));
-    y += S(40);
+    y += S(36);
 
     std::wstring initPort = (initialGroup.socksPort >= 1 && initialGroup.socksPort <= 65535)
         ? std::to_wstring(initialGroup.socksPort)
         : std::wstring{};
-    mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.SocksPort").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(30), 0);
-    st.edtPort = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, initPort.c_str(), ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP, ctrlX, y, ctrlW, S(30), IDC_PPG_PORT);
+    mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.SocksPort").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(28), 0);
+    st.edtPort = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, initPort.c_str(), ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP, ctrlX, y, ctrlW, S(28), IDC_PPG_PORT);
     SendMessageW(st.edtPort, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Localization::TW("RedirectGroupDlg.SocksPortCue").c_str()));
-    y += S(40);
+    y += S(36);
 
-    mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.ClashGroup").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
-    st.cmbClashGroup = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(160), IDC_PPG_CLASH_GROUP);
+    mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.ClashGroup").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(24), 0);
+    st.cmbClashGroup = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(150), IDC_PPG_CLASH_GROUP);
     std::set<std::string> addedGrps;
     for (const auto& cg : clashProxyGroups) {
         if (!cg.empty() && addedGrps.insert(cg).second) {
@@ -823,27 +823,29 @@ bool ShowProcessProxyGroupDialog(
     if (!initialClashProxyGroup.empty()) {
         SetWindowTextW(st.cmbClashGroup, Utf8ToWide(initialClashProxyGroup).c_str());
     }
-    y += S(36);
+    y += S(32);
 
     if (hasListeners) {
-        int lh = S(wrapListeners ? 36 : 20);
+        int lh = S(wrapListeners ? 32 : 18);
         st.lblListeners = mkCtrl(L"STATIC",
             listenersLineW.c_str(),
             SS_LEFT | SS_NOPREFIX | (wrapListeners ? 0 : SS_CENTERIMAGE), ctrlX, y, ctrlW, lh, 0, st.res.fontSmall);
         y += lh + S(4);
     }
 
-    st.chkEnabled = mkCtrl(L"BUTTON", Localization::TW("RedirectGroupDlg.Enabled").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, ctrlW, S(24), IDC_PPG_ENABLED);
+    st.chkEnabled = mkCtrl(L"BUTTON", Localization::TW("RedirectGroupDlg.Enabled").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, ctrlW, S(22), IDC_PPG_ENABLED);
     SendMessageW(st.chkEnabled, BM_SETCHECK, initialGroup.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    y += S(32);
+    y += S(28);
 
-    mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.Note").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(30), 0);
-    st.edtNote = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(initialGroup.note).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(30), IDC_PPG_NOTE);
-    y += S(44);
+    mkCtrl(L"STATIC", Localization::TW("RedirectGroupDlg.Note").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(28), 0);
+    st.edtNote = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(initialGroup.note).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(28), IDC_PPG_NOTE);
+    y += S(38);
 
-    st.btnCopyYaml = mkCtrl(L"BUTTON", Localization::TW("RedirectGroupDlg.CopyYaml").c_str(), BS_OWNERDRAW | WS_TABSTOP, pad, y, S(132), S(34), IDC_PPG_COPY_YAML);
-    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Cancel").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(194), y, S(92), S(34), IDC_PPG_CANCEL);
-    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Save").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(92), y, S(92), S(34), IDC_PPG_SAVE);
+    int btnH = S(30);
+    int footY = std::min(y, clientH - pad - btnH);
+    st.btnCopyYaml = mkCtrl(L"BUTTON", Localization::TW("RedirectGroupDlg.CopyYaml").c_str(), BS_OWNERDRAW | WS_TABSTOP, pad, footY, S(120), btnH, IDC_PPG_COPY_YAML);
+    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Cancel").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(176), footY, S(84), btnH, IDC_PPG_CANCEL);
+    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Save").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(84), footY, S(84), btnH, IDC_PPG_SAVE);
 
     SetFocus(st.edtName);
     SendMessageW(st.edtName, EM_SETSEL, 0, -1);
@@ -877,11 +879,11 @@ bool ShowProcessProxyRuleDialog(
     auto S = [&](int px) { return st.res.S(px); };
 
     bool showGroupRow = !st.groups.empty();
-    int clientW = S(612);
-    int clientH = S(showGroupRow ? 434 : 396);
+    int clientW = S(564);
+    int clientH = S(showGroupRow ? 344 : 310);
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
-    SIZE wndSz = dialogs::CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
+    SIZE wndSz = dialogs::CalcClampedDialogSize(owner, clientW, clientH, style, exStyle, dpi);
 
     HWND dlg = CreateWindowExW(exStyle, L"TrafficLensProcessProxyRuleDlgV1",
         Localization::TW("RedirectDlg.Title").c_str(), style, 0, 0, wndSz.cx, wndSz.cy, owner, nullptr, hInst, &st);
@@ -892,11 +894,11 @@ bool ShowProcessProxyRuleDialog(
         return dialogs::CreateDlgControl(dlg, hInst, st.res, cls, txt, cStyle, x, y, w, h, id, font);
     };
 
-    int pad = S(22), lblW = S(124), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, y = S(18);
+    int pad = S(18), lblW = S(112), ctrlX = pad + lblW + S(8), ctrlW = clientW - ctrlX - pad, y = S(16);
 
     if (showGroupRow) {
-        mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Group").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
-        st.cmbGroup = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ctrlX, y, S(250), S(180), IDC_PP_GROUP);
+        mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Group").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(24), 0);
+        st.cmbGroup = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ctrlX, y, S(230), S(160), IDC_PP_GROUP);
         int selGrpIdx = 0;
         for (size_t i = 0; i < st.groups.size(); ++i) {
             const auto& g = st.groups[i];
@@ -907,66 +909,66 @@ bool ShowProcessProxyRuleDialog(
             if (g.id == initialRule.groupId) selGrpIdx = static_cast<int>(i);
         }
         SendMessageW(st.cmbGroup, CB_SETCURSEL, selGrpIdx, 0);
-        y += S(38);
+        y += S(34);
     }
 
-    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Action").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
-    st.cmbAction = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ctrlX, y, S(250), S(120), IDC_PP_ACTION);
+    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Action").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(24), 0);
+    st.cmbAction = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ctrlX, y, S(230), S(120), IDC_PP_ACTION);
     SendMessageW(st.cmbAction, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Localization::TW("Redirect.Action.ProxyLong").c_str()));
     SendMessageW(st.cmbAction, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Localization::TW("Redirect.Action.DirectLong").c_str()));
     SendMessageW(st.cmbAction, CB_SETCURSEL, initialRule.action == ProcessProxyRuleAction::Direct ? 1 : 0, 0);
-    y += S(38);
+    y += S(34);
 
-    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Mode").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(26), 0);
-    st.cmbMode = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ctrlX, y, S(250), S(140), IDC_PP_MODE);
+    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Mode").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(24), 0);
+    st.cmbMode = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ctrlX, y, S(230), S(140), IDC_PP_MODE);
     SendMessageW(st.cmbMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Localization::TW("Redirect.Mode.ProcessName").c_str()));
     SendMessageW(st.cmbMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Localization::TW("Redirect.Mode.FullPath").c_str()));
     SendMessageW(st.cmbMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Localization::TW("Redirect.Mode.Directory").c_str()));
     SendMessageW(st.cmbMode, CB_SETCURSEL, std::clamp(static_cast<int>(initialRule.matchMode), 0, 2), 0);
-    y += S(38);
+    y += S(34);
 
-    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Target").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(30), 0);
-    st.edtTarget = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(initialRule.target).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(30), IDC_PP_TARGET);
+    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Target").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(28), 0);
+    st.edtTarget = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(initialRule.target).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(28), IDC_PP_TARGET);
     SendMessageW(st.edtTarget, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"discord.exe  /  C:\\Games\\MyGame"));
-    y += S(36);
+    y += S(33);
 
     int bx = ctrlX;
-    int bExeW = S(106), bDirW = S(114), bRunW = S(148), bGap = S(8);
-    mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.BrowseExe").c_str(), BS_OWNERDRAW | WS_TABSTOP, bx, y, bExeW, S(28), IDC_PP_BROWSE_EXE);
+    int bExeW = S(96), bDirW = S(102), bRunW = S(136), bGap = S(6);
+    mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.BrowseExe").c_str(), BS_OWNERDRAW | WS_TABSTOP, bx, y, bExeW, S(26), IDC_PP_BROWSE_EXE);
     bx += bExeW + bGap;
-    mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.BrowseDir").c_str(), BS_OWNERDRAW | WS_TABSTOP, bx, y, bDirW, S(28), IDC_PP_BROWSE_DIR);
+    mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.BrowseDir").c_str(), BS_OWNERDRAW | WS_TABSTOP, bx, y, bDirW, S(26), IDC_PP_BROWSE_DIR);
     bx += bDirW + bGap;
     if (st.coordinator) {
-        mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.PickRunning").c_str(), BS_OWNERDRAW | WS_TABSTOP, bx, y, bRunW, S(28), IDC_PP_PICK_RUNNING);
+        mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.PickRunning").c_str(), BS_OWNERDRAW | WS_TABSTOP, bx, y, std::min(bRunW, std::max(S(84), clientW - pad - bx)), S(26), IDC_PP_PICK_RUNNING);
     }
-    y += S(38);
+    y += S(34);
 
-    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Protocols").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(24), 0);
-    st.chkTcp = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Tcp").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, ctrlW, S(24), IDC_PP_TCP);
+    // TCP / UDP / DNS 同行水平排布
+    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Protocols").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(22), 0);
+    int thirdW = (ctrlW - S(16)) / 3;
+    st.chkTcp = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Tcp").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, thirdW, S(22), IDC_PP_TCP);
     SendMessageW(st.chkTcp, BM_SETCHECK, initialRule.proxyTcp ? BST_CHECKED : BST_UNCHECKED, 0);
-    y += S(28);
-
-    st.chkUdp = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Udp").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, ctrlW, S(24), IDC_PP_UDP);
+    st.chkUdp = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Udp").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX + thirdW + S(8), y, thirdW, S(22), IDC_PP_UDP);
     SendMessageW(st.chkUdp, BM_SETCHECK, initialRule.proxyUdp ? BST_CHECKED : BST_UNCHECKED, 0);
-    y += S(28);
-
-    st.chkDns = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Dns").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, ctrlW, S(24), IDC_PP_DNS);
+    st.chkDns = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Dns").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX + (thirdW + S(8)) * 2, y, ctrlW - (thirdW + S(8)) * 2, S(22), IDC_PP_DNS);
     SendMessageW(st.chkDns, BM_SETCHECK, initialRule.proxyDns ? BST_CHECKED : BST_UNCHECKED, 0);
     y += S(28);
 
     int halfW = (ctrlW - S(10)) / 2;
-    st.chkChildren = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Children").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, halfW, S(24), IDC_PP_CHILDREN);
+    st.chkChildren = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Children").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, halfW, S(22), IDC_PP_CHILDREN);
     SendMessageW(st.chkChildren, BM_SETCHECK, initialRule.includeChildren ? BST_CHECKED : BST_UNCHECKED, 0);
-    st.chkEnabled = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Enabled").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX + halfW + S(10), y, ctrlW - halfW - S(10), S(24), IDC_PP_ENABLED);
+    st.chkEnabled = mkCtrl(L"BUTTON", Localization::TW("RedirectDlg.Enabled").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX + halfW + S(10), y, ctrlW - halfW - S(10), S(22), IDC_PP_ENABLED);
     SendMessageW(st.chkEnabled, BM_SETCHECK, initialRule.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    y += S(34);
+    y += S(30);
 
-    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Note").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(30), 0);
-    st.edtNote = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(initialRule.note).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(30), IDC_PP_NOTE);
-    y += S(42);
+    mkCtrl(L"STATIC", Localization::TW("RedirectDlg.Note").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(28), 0);
+    st.edtNote = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(initialRule.note).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(28), IDC_PP_NOTE);
+    y += S(38);
 
-    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Cancel").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(194), y, S(92), S(34), IDC_PP_CANCEL);
-    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Save").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(92), y, S(92), S(34), IDC_PP_SAVE);
+    int btnH = S(30);
+    int footY = std::min(y, clientH - pad - btnH);
+    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Cancel").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(176), footY, S(84), btnH, IDC_PP_CANCEL);
+    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Save").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(84), footY, S(84), btnH, IDC_PP_SAVE);
 
     st.SyncActionEnableState();
 

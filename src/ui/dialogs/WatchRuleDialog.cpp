@@ -190,11 +190,11 @@ bool ShowWatchRuleDialog(HINSTANCE hInst, HWND owner, const WatchRule& initialRu
     st.res.Init(dpi, th.bgCanvas, th.bgSurface, th.bgSurfaceAlt, th.bgMuted);
     auto S = [&](int px) { return st.res.S(px); };
 
-    int clientW = S(556);
-    int clientH = S(524);
+    int clientW = S(540);
+    int clientH = S(374);
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
-    SIZE wndSz = dialogs::CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
+    SIZE wndSz = dialogs::CalcClampedDialogSize(owner, clientW, clientH, style, exStyle, dpi);
 
     HWND dlg = CreateWindowExW(exStyle, L"TrafficLensWatchRuleDlgV2",
         Localization::TW("WatchDlg.Title").c_str(), style, 0, 0, wndSz.cx, wndSz.cy, owner, nullptr, hInst, &st);
@@ -205,26 +205,37 @@ bool ShowWatchRuleDialog(HINSTANCE hInst, HWND owner, const WatchRule& initialRu
         return dialogs::CreateDlgControl(dlg, hInst, st.res, cls, txt, cStyle, x, y, w, h, id);
     };
 
-    int pad = S(22), lblW = S(146), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, y = S(16), rowH = S(37);
+    int pad = S(18), lblW = S(116), ctrlX = pad + lblW + S(8), ctrlW = clientW - ctrlX - pad, y = S(14), rowH = S(34), editH = S(28);
     auto addEditRow = [&](const char* lblKey, const std::string& val, const std::wstring& cue, int id) {
-        mkCtrl(L"STATIC", Localization::TW(lblKey).c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(30), 0);
-        HWND e = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(val).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(30), id);
+        mkCtrl(L"STATIC", Localization::TW(lblKey).c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, editH, 0);
+        HWND e = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(val).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, editH, id);
         if (!cue.empty()) SendMessageW(e, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue.c_str()));
         y += rowH;
         return e;
     };
 
-    st.edtName     = addEditRow("WatchDlg.Name",     initialRule.name,                 Localization::TW("WatchDlg.CueName"),     IDC_W_NAME);
-    st.edtIp       = addEditRow("WatchDlg.Ip",       initialRule.ipOrCidr,             L"198.51.100.0/24, 10.0.0.1",             IDC_W_IP);
-    st.edtPort     = addEditRow("WatchDlg.Port",     initialRule.portSpec,             L"443, 8000-9000",                        IDC_W_PORT);
+    st.edtName = addEditRow("WatchDlg.Name", initialRule.name, Localization::TW("WatchDlg.CueName"), IDC_W_NAME);
+    st.edtIp   = addEditRow("WatchDlg.Ip",   initialRule.ipOrCidr, L"198.51.100.0/24, 10.0.0.1", IDC_W_IP);
 
-    mkCtrl(L"STATIC", Localization::TW("WatchDlg.Protocol").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, S(24), 0);
-    st.cmbProto = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ctrlX, y, S(130), S(120), IDC_W_PROTO);
-    SendMessageW(st.cmbProto, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"ALL"));
-    SendMessageW(st.cmbProto, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"TCP"));
-    SendMessageW(st.cmbProto, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"UDP"));
-    SendMessageW(st.cmbProto, CB_SETCURSEL, EqualsIgnoreCase(initialRule.protocol, "TCP") ? 1 : (EqualsIgnoreCase(initialRule.protocol, "UDP") ? 2 : 0), 0);
-    y += rowH;
+    // 端口 + 协议同行排布
+    {
+        int colGap = S(12);
+        int protoLblW = S(58);
+        int protoBoxW = S(96);
+        int portW = std::max(S(110), ctrlW - colGap - protoLblW - S(6) - protoBoxW);
+        mkCtrl(L"STATIC", Localization::TW("WatchDlg.Port").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, editH, 0);
+        st.edtPort = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(initialRule.portSpec).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, portW, editH, IDC_W_PORT);
+        SendMessageW(st.edtPort, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"443, 8000-9000"));
+
+        int px = ctrlX + portW + colGap;
+        mkCtrl(L"STATIC", Localization::TW("WatchDlg.Protocol").c_str(), SS_RIGHT | SS_CENTERIMAGE, px, y, protoLblW, S(24), 0);
+        st.cmbProto = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, px + protoLblW + S(6), y, clientW - pad - (px + protoLblW + S(6)), S(120), IDC_W_PROTO);
+        SendMessageW(st.cmbProto, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"ALL"));
+        SendMessageW(st.cmbProto, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"TCP"));
+        SendMessageW(st.cmbProto, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"UDP"));
+        SendMessageW(st.cmbProto, CB_SETCURSEL, EqualsIgnoreCase(initialRule.protocol, "TCP") ? 1 : (EqualsIgnoreCase(initialRule.protocol, "UDP") ? 2 : 0), 0);
+        y += rowH;
+    }
 
     st.edtProc     = addEditRow("WatchDlg.Process",  initialRule.processFilter,        L"chrome.exe, node.exe",                  IDC_W_PROC);
     st.edtHost     = addEditRow("WatchDlg.Host",     initialRule.hostFilter,           L"github.com, api.example.com",           IDC_W_HOST);
@@ -232,20 +243,35 @@ bool ShowWatchRuleDialog(HINSTANCE hInst, HWND owner, const WatchRule& initialRu
     st.edtExclProc = addEditRow("WatchDlg.ExclProc", initialRule.excludeProcessFilter, Localization::TW("WatchDlg.CueExclProc"), IDC_W_EXCL_PROC);
     st.edtExclHost = addEditRow("WatchDlg.ExclHost", initialRule.excludeHostFilter,    Localization::TW("WatchDlg.CueExclHost"), IDC_W_EXCL_HOST);
 
-    char qBuf[32]{}, rBuf[32]{};
-    if (initialRule.dailyQuotaBytes > 0) std::snprintf(qBuf, sizeof(qBuf), "%.0f", initialRule.dailyQuotaBytes / (1024.0 * 1024.0));
-    if (initialRule.rateAlertBps > 0) std::snprintf(rBuf, sizeof(rBuf), "%.1f", initialRule.rateAlertBps / (1024.0 * 1024.0));
+    // 日配额 + 速率告警同行排布
+    {
+        char qBuf[32]{}, rBuf[32]{};
+        if (initialRule.dailyQuotaBytes > 0) std::snprintf(qBuf, sizeof(qBuf), "%.0f", initialRule.dailyQuotaBytes / (1024.0 * 1024.0));
+        if (initialRule.rateAlertBps > 0) std::snprintf(rBuf, sizeof(rBuf), "%.1f", initialRule.rateAlertBps / (1024.0 * 1024.0));
+        std::wstring cueOff = Localization::TW("WatchDlg.CueOff");
 
-    std::wstring cueOff = Localization::TW("WatchDlg.CueOff");
-    st.edtQuotaMb  = addEditRow("WatchDlg.QuotaMb",  qBuf, cueOff, IDC_W_QUOTA);
-    st.edtRateMbps = addEditRow("WatchDlg.RateMbps", rBuf, cueOff, IDC_W_RATE);
+        int colGap = S(12);
+        int rateLblW = S(104);
+        int halfInpW = std::max(S(76), (ctrlW - colGap - rateLblW - S(6)) / 2);
+        mkCtrl(L"STATIC", Localization::TW("WatchDlg.QuotaMb").c_str(), SS_LEFT | SS_CENTERIMAGE, pad, y, lblW, editH, 0);
+        st.edtQuotaMb = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(qBuf).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, halfInpW, editH, IDC_W_QUOTA);
+        SendMessageW(st.edtQuotaMb, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cueOff.c_str()));
 
-    st.chkEnabled = mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Enabled").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, ctrlX, y, S(190), S(26), IDC_W_ENABLED);
+        int rx = ctrlX + halfInpW + colGap;
+        mkCtrl(L"STATIC", Localization::TW("WatchDlg.RateMbps").c_str(), SS_RIGHT | SS_CENTERIMAGE, rx, y, rateLblW, editH, 0);
+        int rateEdX = rx + rateLblW + S(6);
+        st.edtRateMbps = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, Utf8ToWide(rBuf).c_str(), ES_AUTOHSCROLL | WS_TABSTOP, rateEdX, y, std::max(S(64), clientW - pad - rateEdX), editH, IDC_W_RATE);
+        SendMessageW(st.edtRateMbps, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cueOff.c_str()));
+        y += rowH + S(6);
+    }
+
+    int btnH = S(30);
+    int footY = std::min(y, clientH - pad - btnH);
+    st.chkEnabled = mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Enabled").c_str(), BS_AUTOCHECKBOX | WS_TABSTOP, pad, footY + (btnH - S(22)) / 2, S(180), S(22), IDC_W_ENABLED);
     SendMessageW(st.chkEnabled, BM_SETCHECK, initialRule.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    y += S(38);
 
-    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Cancel").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(194), y, S(92), S(34), IDC_W_CANCEL);
-    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Save").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(92), y, S(92), S(34), IDC_W_SAVE);
+    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Cancel").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(176), footY, S(84), btnH, IDC_W_CANCEL);
+    mkCtrl(L"BUTTON", Localization::TW("WatchDlg.Save").c_str(), BS_OWNERDRAW | WS_TABSTOP, clientW - pad - S(84), footY, S(84), btnH, IDC_W_SAVE);
 
     dialogs::CenterOnOwner(dlg, owner, wndSz.cx, wndSz.cy);
     if (!dialogs::RunModalLoop(owner, dlg, st.done)) return false;

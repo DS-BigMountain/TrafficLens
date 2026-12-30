@@ -247,18 +247,18 @@ void ShowRuleBuilderDialog(
     bool hasRootChip = !st.rootDomain.empty();
     bool hasFullHostChip = !st.rootDomain.empty() && st.rootDomain != ToLowerAscii(TrimAscii(ctx.host));
 
-    int clientW = S(600);
-    int pad = S(22), chipH = S(30), chipGap = S(8), chipRowGap = S(8);
+    int clientW = S(560);
+    int pad = S(18), chipH = S(26), chipGap = S(6), chipRowGap = S(6);
 
     struct ChipSpec { const char* key; int id; int minW; int w = 0; int row = 0; int x = 0; };
     std::vector<ChipSpec> chipSpecs;
-    if (hasRootChip) chipSpecs.push_back({ "RuleDlg.ChipRoot", IDC_R_CHIP_ROOT, S(84) });
-    if (hasFullHostChip) chipSpecs.push_back({ "RuleDlg.ChipHost", IDC_R_CHIP_HOST, S(92) });
-    if (ProxyRuleGenerator::IsUsableValue(ctx.process)) chipSpecs.push_back({ "RuleDlg.ChipProcess", IDC_R_CHIP_PROC, S(82) });
-    if (ProxyRuleGenerator::IsUsableValue(ctx.destIp)) chipSpecs.push_back({ "RuleDlg.ChipIp", IDC_R_CHIP_IP, S(88) });
-    if (ctx.destPort > 0) chipSpecs.push_back({ "RuleDlg.ChipPort", IDC_R_CHIP_PORT, S(72) });
-    if (hasSrcIpChip) chipSpecs.push_back({ "RuleDlg.ChipSrcIp", IDC_R_CHIP_SRCIP, S(82) });
-    if (hasInPortChip) chipSpecs.push_back({ "RuleDlg.ChipInPort", IDC_R_CHIP_INPORT, S(82) });
+    if (hasRootChip) chipSpecs.push_back({ "RuleDlg.ChipRoot", IDC_R_CHIP_ROOT, S(74) });
+    if (hasFullHostChip) chipSpecs.push_back({ "RuleDlg.ChipHost", IDC_R_CHIP_HOST, S(82) });
+    if (ProxyRuleGenerator::IsUsableValue(ctx.process)) chipSpecs.push_back({ "RuleDlg.ChipProcess", IDC_R_CHIP_PROC, S(72) });
+    if (ProxyRuleGenerator::IsUsableValue(ctx.destIp)) chipSpecs.push_back({ "RuleDlg.ChipIp", IDC_R_CHIP_IP, S(78) });
+    if (ctx.destPort > 0) chipSpecs.push_back({ "RuleDlg.ChipPort", IDC_R_CHIP_PORT, S(64) });
+    if (hasSrcIpChip) chipSpecs.push_back({ "RuleDlg.ChipSrcIp", IDC_R_CHIP_SRCIP, S(74) });
+    if (hasInPortChip) chipSpecs.push_back({ "RuleDlg.ChipInPort", IDC_R_CHIP_INPORT, S(74) });
 
     int chipRows = 0;
     if (!chipSpecs.empty()) {
@@ -270,7 +270,7 @@ void ShowRuleBuilderDialog(
             std::wstring lbl = Localization::TW(cs.key);
             SIZE sz{ cs.minW, S(16) };
             if (measDc) GetTextExtentPoint32W(measDc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
-            cs.w = std::max<int>(cs.minW, static_cast<int>(sz.cx) + S(28));
+            cs.w = std::max<int>(cs.minW, static_cast<int>(sz.cx) + S(24));
             if (cx > pad && cx + cs.w > clientW - pad) {
                 ++curRow;
                 cx = pad;
@@ -286,11 +286,11 @@ void ShowRuleBuilderDialog(
         chipRows = curRow + 1;
     }
 
-    int chipsTotalH = chipRows > 0 ? (chipRows * chipH + (chipRows - 1) * chipRowGap + S(14)) : 0;
-    int clientH = S(350) + chipsTotalH;
+    int chipsTotalH = chipRows > 0 ? (chipRows * chipH + (chipRows - 1) * chipRowGap + S(12)) : 0;
+    int clientH = S(308) + chipsTotalH;
     constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME;
-    SIZE wndSz = dialogs::CalcWndSizeForClient(clientW, clientH, style, exStyle, dpi);
+    SIZE wndSz = dialogs::CalcClampedDialogSize(owner, clientW, clientH, style, exStyle, dpi);
 
     HWND dlg = CreateWindowExW(exStyle, L"TrafficLensRuleBuilderDlgV2",
         Localization::TW("RuleDlg.Title").c_str(), style, 0, 0, wndSz.cx, wndSz.cy, owner, nullptr, hInst, &st);
@@ -301,16 +301,16 @@ void ShowRuleBuilderDialog(
         return dialogs::CreateDlgControl(dlg, hInst, st.res, cls, txt, cStyle, x, y, w, h, id, font, cExStyle);
     };
 
-    int y = S(18);
+    int y = S(16);
     for (const auto& cs : chipSpecs) {
         std::wstring lbl = Localization::TW(cs.key);
         mkCtrl(L"BUTTON", lbl.c_str(), BS_OWNERDRAW, 0, cs.x, y + cs.row * (chipH + chipRowGap), cs.w, chipH, cs.id);
     }
     y += chipsTotalH;
 
-    int lblW = S(132), ctrlX = pad + lblW + S(10), ctrlW = clientW - ctrlX - pad, rowH = S(38);
-    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Kernel").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(26), 0);
-    st.cmbKernel = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, ctrlX, y, ctrlW, S(160), IDC_R_KERNEL);
+    int lblW = S(116), ctrlX = pad + lblW + S(8), ctrlW = clientW - ctrlX - pad, rowH = S(34);
+    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Kernel").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(24), 0);
+    st.cmbKernel = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, ctrlX, y, ctrlW, S(150), IDC_R_KERNEL);
     SendMessageW(st.cmbKernel, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Clash / Mihomo (YAML)"));
     SendMessageW(st.cmbKernel, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"sing-box (JSON)"));
     SendMessageW(st.cmbKernel, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Surge / Loon"));
@@ -318,8 +318,8 @@ void ShowRuleBuilderDialog(
     SendMessageW(st.cmbKernel, CB_SETCURSEL, st.preferredKernel, 0);
     y += rowH;
 
-    mkCtrl(L"STATIC", Localization::TW("RuleDlg.MatchType").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(26), 0);
-    st.cmbMatch = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, ctrlX, y, ctrlW, S(220), IDC_R_MATCH);
+    mkCtrl(L"STATIC", Localization::TW("RuleDlg.MatchType").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(24), 0);
+    st.cmbMatch = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, ctrlX, y, ctrlW, S(200), IDC_R_MATCH);
     SendMessageW(st.cmbMatch, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"DOMAIN-SUFFIX"));
     SendMessageW(st.cmbMatch, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"DOMAIN"));
     SendMessageW(st.cmbMatch, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"DOMAIN-KEYWORD"));
@@ -332,21 +332,23 @@ void ShowRuleBuilderDialog(
     y += rowH;
 
     mkCtrl(L"STATIC", Localization::TW("RuleDlg.Value").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(28), 0);
-    st.edtValue = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, L"", ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(30), IDC_R_VALUE);
+    st.edtValue = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, L"", ES_AUTOHSCROLL | WS_TABSTOP, ctrlX, y, ctrlW, S(28), IDC_R_VALUE);
     y += rowH;
 
-    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Target").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(26), 0);
-    st.cmbTarget = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP, 0, ctrlX, y, ctrlW, S(180), IDC_R_TARGET);
-    y += rowH + S(4);
+    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Target").c_str(), SS_LEFT | SS_CENTERIMAGE, 0, pad, y, lblW, S(24), 0);
+    st.cmbTarget = mkCtrl(L"COMBOBOX", L"", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_TABSTOP, 0, ctrlX, y, ctrlW, S(160), IDC_R_TARGET);
+    y += rowH + S(2);
 
-    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Preview").c_str(), SS_LEFT, 0, pad, y, ctrlW, S(22), 0, st.res.fontMedium);
-    y += S(24);
-    st.edtPreview = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, pad, y, clientW - pad * 2, S(72), IDC_R_PREVIEW, st.res.fontMono);
-    y += S(84);
+    mkCtrl(L"STATIC", Localization::TW("RuleDlg.Preview").c_str(), SS_LEFT, 0, pad, y, ctrlW, S(20), 0, st.res.fontMedium);
+    y += S(22);
+    int btnH = S(30);
+    int footY = clientH - pad - btnH;
+    int previewH = std::max(S(46), std::min(S(64), footY - S(10) - y));
+    st.edtPreview = dialogs::CreateModernDlgEdit(dlg, hInst, st.res, st.inputs, L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, pad, y, clientW - pad * 2, previewH, IDC_R_PREVIEW, st.res.fontMono);
 
-    st.lblStatus = mkCtrl(L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 0, pad, y, S(260), S(34), 0);
-    mkCtrl(L"BUTTON", Localization::TW("RuleDlg.Copy").c_str(), BS_OWNERDRAW | WS_TABSTOP, 0, clientW - pad - S(206), y, S(108), S(34), IDC_R_COPY);
-    mkCtrl(L"BUTTON", Localization::TW("RuleDlg.Close").c_str(), BS_OWNERDRAW | WS_TABSTOP, 0, clientW - pad - S(88), y, S(88), S(34), IDC_R_CLOSE);
+    st.lblStatus = mkCtrl(L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, 0, pad, footY, S(230), btnH, 0);
+    mkCtrl(L"BUTTON", Localization::TW("RuleDlg.Copy").c_str(), BS_OWNERDRAW | WS_TABSTOP, 0, clientW - pad - S(184), footY, S(96), btnH, IDC_R_COPY);
+    mkCtrl(L"BUTTON", Localization::TW("RuleDlg.Close").c_str(), BS_OWNERDRAW | WS_TABSTOP, 0, clientW - pad - S(80), footY, S(80), btnH, IDC_R_CLOSE);
 
     auto [defKind, defVal] = ProxyRuleGenerator::InferDefaultRule(ctx, preferredDimension);
     if (defKind == RuleMatchKind::DomainSuffix && !st.rootDomain.empty()) defVal = st.rootDomain;

@@ -4,6 +4,7 @@
 #include <dwmapi.h>
 #include <objidl.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <string>
 #include <utility>
@@ -50,11 +51,26 @@ enum class ModernButtonKind {
 };
 
 struct UiResources {
-    static constexpr int kGlobalUiScaleNum = 5;
-    static constexpr int kGlobalUiScaleDen = 4;
+    static std::atomic<int>& GlobalScalePercentStorage() {
+        static std::atomic<int> scalePct{ 100 };
+        return scalePct;
+    }
+
+    static int GlobalScalePercent() {
+        return GlobalScalePercentStorage().load(std::memory_order_relaxed);
+    }
+
+    static void SetGlobalScalePercent(int pct) {
+        int norm = 100;
+        if (pct <= 95) norm = 90;
+        else if (pct <= 105) norm = 100;
+        else if (pct <= 117) norm = 110;
+        else norm = 125;
+        GlobalScalePercentStorage().store(norm, std::memory_order_relaxed);
+    }
 
     UINT rawDpi = 96;
-    UINT dpi = 120;
+    UINT dpi = 96;
     HFONT fontRegular = nullptr;
     HFONT fontMedium = nullptr;
     HFONT fontSection = nullptr;
@@ -112,7 +128,8 @@ struct UiResources {
     void Init(UINT targetDpi, COLORREF canvas = RGB(243, 243, 243), COLORREF surface = RGB(255, 255, 255), COLORREF surfaceAlt = RGB(249, 249, 249), COLORREF muted = RGB(240, 240, 240)) {
         Destroy();
         rawDpi = targetDpi ? targetDpi : 96;
-        dpi = static_cast<UINT>(MulDiv(static_cast<int>(rawDpi), kGlobalUiScaleNum, kGlobalUiScaleDen));
+        int scalePct = GlobalScalePercent();
+        dpi = static_cast<UINT>(std::max(72, MulDiv(static_cast<int>(rawDpi), scalePct, 100)));
 
         auto hasFontFamily = [](const wchar_t* face) -> bool {
             bool found = false;
@@ -141,17 +158,16 @@ struct UiResources {
                 CLEARTYPE_NATURAL_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
         };
 
-        // Windows 11 现代字阶体系：适度放大全局字阶并保持清晰层级（自动链接至 Microsoft YaHei UI）
-        fontRegular  = mkFontHalfPt(23, FW_NORMAL,   uiTextFace); // 11.5pt 正文与表格数据
-        fontMedium   = mkFontHalfPt(23, FW_SEMIBOLD, uiTextFace); // 11.5pt 选中项与主实体的半粗强调
-        fontSection  = mkFontHalfPt(25, FW_SEMIBOLD, uiTextFace); // 12.5pt 卡片区块标题
-        fontTitle    = mkFontHalfPt(35, FW_SEMIBOLD, uiDispFace); // 17.5pt 页面主标题
-        fontKpiSm    = mkFontHalfPt(32, FW_SEMIBOLD, uiDispFace); // 16.0pt KPI 卡片主读数
-        fontSmall     = mkFontHalfPt(21, FW_NORMAL,   uiTextFace); // 10.5pt 次级标签与坐标轴
-        fontSmallBold = mkFontHalfPt(21, FW_SEMIBOLD, uiTextFace); // 10.5pt 分段控件选中态（与常规态等字号不跳动）
-        fontHeader    = mkFontHalfPt(21, FW_NORMAL,   uiTextFace); // 10.5pt 表头（清爽常规字重）
-        fontBadge    = mkFontHalfPt(19, FW_SEMIBOLD, uiTextFace); // 9.5pt  紧凑类型徽标
-        fontMono     = mkFontHalfPt(21, FW_NORMAL,   monoFace);   // 10.5pt 等宽代码与时间戳
+        fontRegular   = mkFontHalfPt(20, FW_NORMAL,   uiTextFace); // 10.0pt
+        fontMedium    = mkFontHalfPt(20, FW_SEMIBOLD, uiTextFace); // 10.0pt
+        fontSection   = mkFontHalfPt(22, FW_SEMIBOLD, uiTextFace); // 11.0pt
+        fontTitle     = mkFontHalfPt(32, FW_SEMIBOLD, uiDispFace); // 16.0pt
+        fontKpiSm     = mkFontHalfPt(29, FW_SEMIBOLD, uiDispFace); // 14.5pt
+        fontSmall     = mkFontHalfPt(18, FW_NORMAL,   uiTextFace); // 9.0pt
+        fontSmallBold = mkFontHalfPt(18, FW_SEMIBOLD, uiTextFace); // 9.0pt
+        fontHeader    = mkFontHalfPt(18, FW_NORMAL,   uiTextFace); // 9.0pt
+        fontBadge     = mkFontHalfPt(17, FW_SEMIBOLD, uiTextFace); // 8.5pt
+        fontMono      = mkFontHalfPt(19, FW_NORMAL,   monoFace);   // 9.5pt
 
         RefreshBrushes(canvas, surface, surfaceAlt, muted);
     }

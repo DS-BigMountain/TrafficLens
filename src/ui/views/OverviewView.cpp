@@ -150,21 +150,21 @@ void OverviewView::FitAllTableColumns() {
         RECT r{};
         GetClientRect(lvTopProc_, &r);
         VirtualListView::FitColumnsToWidth(lvTopProc_, {
-            { 0.30, res.S(134), 0 },
-            { 0.38, res.S(168), 0 },
-            { 0.00, res.S(70),  res.S(70) },
-            { 0.16, res.S(92),  res.S(130) },
-            { 0.16, res.S(88),  res.S(126) }
+            { 0.30, res.S(116), 0 },
+            { 0.38, res.S(140), 0 },
+            { 0.00, res.S(56),  res.S(56) },
+            { 0.16, res.S(78),  res.S(118) },
+            { 0.16, res.S(76),  res.S(114) }
         }, r.right - r.left, res.dpi);
     }
     if (lvLive_) {
         RECT r{};
         GetClientRect(lvLive_, &r);
         VirtualListView::FitColumnsToWidth(lvLive_, {
-            { 0.24, res.S(108), res.S(190) },
-            { 0.34, res.S(126), 0 },
-            { 0.18, res.S(96),  res.S(132) },
-            { 0.24, res.S(108), res.S(200) }
+            { 0.23, res.S(94),  res.S(168) },
+            { 0.33, res.S(112), 0 },
+            { 0.22, res.S(98),  res.S(136) },
+            { 0.22, res.S(86),  res.S(168) }
         }, r.right - r.left, res.dpi);
     }
 }
@@ -176,29 +176,30 @@ void OverviewView::Layout(const RECT& rc) {
     int H = rc.bottom - rc.top;
     if (W <= 0 || H <= 0) return;
 
-    int gap = res.S(12);
+    int gap = res.S(10);
 
     // 1. 上半区：历史流量时序趋势柱状图（紧接 MainWindow 共享顶部双联遥测带下方）
-    int trendH = std::clamp<int>((H - gap) * 28 / 100, res.S(152), res.S(216));
+    int minTrendH = (H < res.S(420)) ? res.S(104) : res.S(128);
+    int trendH = std::clamp<int>((H - gap) * 26 / 100, minTrendH, res.S(188));
     rcTrendCard_ = { rc.left, rc.top, rc.right, rc.top + trendH };
     rcTrendPlot_ = {
-        rcTrendCard_.left + res.S(14),
-        rcTrendCard_.top + res.S(44),
-        rcTrendCard_.right - res.S(14),
-        rcTrendCard_.bottom - res.S(10)
+        rcTrendCard_.left + res.S(12),
+        rcTrendCard_.top + res.S(36),
+        rcTrendCard_.right - res.S(12),
+        rcTrendCard_.bottom - res.S(8)
     };
 
     // 2. 下半区全高双栏：左 55% 应用流量排行（Top 100） | 右 45% 实时活跃连接（全高铺满，严格不超出 rc.bottom）
     int botY = rcTrendCard_.bottom + gap;
-    int botH = std::max<int>(res.S(120), static_cast<int>(rc.bottom - botY));
-    int leftW = std::clamp<int>((W - gap) * 55 / 100, res.S(360), std::max<int>(res.S(360), W - gap - res.S(300)));
+    int botH = std::max<int>(res.S(100), static_cast<int>(rc.bottom - botY));
+    int leftW = std::clamp<int>((W - gap) * 55 / 100, res.S(300), std::max<int>(res.S(300), W - gap - res.S(260)));
     rcProcCard_     = { rc.left, botY, rc.left + leftW, botY + botH };
     rcLiveListCard_ = { rcProcCard_.right + gap, botY, rc.right, botY + botH };
 
-    int hdrH = res.S(48);
-    int pad = res.S(14);
-    int btnW = res.S(112);
-    int btnH = res.S(32);
+    int hdrH = res.S(42);
+    int pad = res.S(12);
+    int btnW = res.S(98);
+    int btnH = res.S(28);
 
     rcBtnViewAllProc_ = { rcProcCard_.right - pad - btnW, rcProcCard_.top + (hdrH - btnH) / 2, rcProcCard_.right - pad, rcProcCard_.top + (hdrH - btnH) / 2 + btnH };
     if (btnViewAllProc_) {
@@ -298,7 +299,7 @@ void OverviewView::RefreshLive() {
 
     SyncLiveList();
     if (visible_) {
-        RECT liveHdr{ rcLiveListCard_.left, rcLiveListCard_.top, rcLiveListCard_.right, rcLiveListCard_.top + host_.res->S(48) };
+        RECT liveHdr{ rcLiveListCard_.left, rcLiveListCard_.top, rcLiveListCard_.right, rcLiveListCard_.top + host_.res->S(42) };
         InvalidateRect(host_.hwnd, &liveHdr, FALSE);
     }
 }
@@ -336,20 +337,20 @@ void OverviewView::PaintTrendCard(HDC hdc, Gdiplus::Graphics& g) {
     DrawElevatedCard(g, rcTrendCard_, res.Sf(6.0f));
     SetBkMode(hdc, TRANSPARENT);
 
-    int pad = res.S(14);
+    int pad = res.S(12);
     HGDIOBJ oldF = SelectObject(hdc, res.fontSection);
     SetTextColor(hdc, pal.textPrimary);
     std::wstring title = Localization::TW("Overview.TrendTitle");
     SIZE tsz{};
     GetTextExtentPoint32W(hdc, title.c_str(), static_cast<int>(title.size()), &tsz);
-    RECT tr = { rcTrendCard_.left + pad, rcTrendCard_.top + res.S(10), rcTrendCard_.left + pad + tsz.cx + res.S(8), rcTrendCard_.top + res.S(36) };
+    RECT tr = { rcTrendCard_.left + pad, rcTrendCard_.top + res.S(8), rcTrendCard_.left + pad + tsz.cx + res.S(8), rcTrendCard_.top + res.S(30) };
     DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(hdc, res.fontSmall);
     std::wstring meta = Localization::TW(trendHourly_ ? "Overview.TrendHourly" : "Overview.TrendDaily");
     SetTextColor(hdc, pal.textMuted);
-    RECT hr = { tr.right + res.S(4), rcTrendCard_.top + res.S(11), rcTrendCard_.right - res.S(250), rcTrendCard_.top + res.S(35) };
-    if (hr.right > hr.left + res.S(40)) {
+    RECT hr = { tr.right + res.S(4), rcTrendCard_.top + res.S(9), rcTrendCard_.right - res.S(210), rcTrendCard_.top + res.S(29) };
+    if (hr.right > hr.left + res.S(36)) {
         DrawTextW(hdc, meta.c_str(), -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, meta, hr);
     }
@@ -365,14 +366,14 @@ void OverviewView::PaintTrendCard(HDC hdc, Gdiplus::Graphics& g) {
         SIZE lsz{};
         GetTextExtentPoint32W(hdc, legends[i].label.c_str(), static_cast<int>(legends[i].label.size()), &lsz);
         int textL = lx - lsz.cx;
-        RECT lr = { textL, rcTrendCard_.top + res.S(11), lx, rcTrendCard_.top + res.S(35) };
+        RECT lr = { textL, rcTrendCard_.top + res.S(9), lx, rcTrendCard_.top + res.S(29) };
         SetTextColor(hdc, pal.textSecondary);
         DrawTextW(hdc, legends[i].label.c_str(), -1, &lr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         Gdiplus::SolidBrush swBr(ToGpColor(legends[i].color));
         Gdiplus::GraphicsPath sp;
-        AddRoundRectPath(sp, static_cast<float>(textL - res.S(16)), static_cast<float>(rcTrendCard_.top + res.S(21)), res.Sf(11.0f), res.Sf(4.5f), res.Sf(2.2f));
+        AddRoundRectPath(sp, static_cast<float>(textL - res.S(14)), static_cast<float>(rcTrendCard_.top + res.S(17)), res.Sf(10.0f), res.Sf(4.0f), res.Sf(2.0f));
         g.FillPath(&swBr, &sp);
-        lx = textL - res.S(26);
+        lx = textL - res.S(22);
     }
     SelectObject(hdc, oldF);
 
@@ -383,8 +384,8 @@ void OverviewView::PaintBottomHeaders(HDC hdc, Gdiplus::Graphics& g) {
     auto& res = *host_.res;
     const auto& pal = ThemeManager::Colors();
     const auto& acc = ThemeManager::Accent();
-    int pad = res.S(14);
-    int hdrH = res.S(48);
+    int pad = res.S(12);
+    int hdrH = res.S(42);
     SetBkMode(hdc, TRANSPARENT);
 
     // 1. 左侧应用流量排行卡片头（严格锚定 Layout 产出的 rcBtnViewAllProc_.left）

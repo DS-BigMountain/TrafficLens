@@ -217,11 +217,12 @@ const std::unordered_map<std::string_view, LangPair>& GetTable() {
         TL_LOC("Settings.Cat.Storage", "存储与维护", "Storage & Data"),
         TL_LOC("Settings.Cat.Diagnostics", "诊断与日志", "Diagnostics"),
 
-        TL_LOC("Settings.CardDisplay", "语言与主题", "Language & Theme"),
+        TL_LOC("Settings.CardDisplay", "显示与外观", "Display & Appearance"),
         TL_LOC("Settings.CardBehavior", "窗口与开机常驻", "Window & Startup"),
         TL_LOC("Settings.CardPrivilege", "采集权限", "Capture Privileges"),
         TL_LOC("Settings.LanguageLabel", "显示语言", "Display Language"),
         TL_LOC("Settings.ThemeLabel", "外观主题", "Appearance Theme"),
+        TL_LOC("Settings.UiScaleLabel", "界面缩放", "UI Scale"),
         TL_LOC("Settings.Theme.System", "跟随系统", "System"),
         TL_LOC("Settings.Theme.Light", "浅色", "Light"),
         TL_LOC("Settings.Theme.Dark", "深色", "Dark"),

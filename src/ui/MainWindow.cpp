@@ -189,7 +189,7 @@ void MainWindow::RebuildRowHeightImageList() {
         ImageList_Destroy(rowHeightImgList_);
         rowHeightImgList_ = nullptr;
     }
-    rowHeightImgList_ = ImageList_Create(1, res_.S(42), ILC_COLOR32, 1, 1);
+    rowHeightImgList_ = ImageList_Create(1, res_.S(34), ILC_COLOR32, 1, 1);
 }
 
 bool MainWindow::CreateAndShow(bool backgroundSmoke) {
@@ -213,6 +213,7 @@ bool MainWindow::CreateAndShow(bool backgroundSmoke) {
     state_.scope = NormalizeScope(state_.scope, cachedProbeMode_);
     kpiStrip_.SetStats(state_.cachedOverviewStats, cachedProbeMode_);
     ThemeManager::SetMode(cfg.themeMode);
+    UiResources::SetGlobalScalePercent(cfg.uiScalePercent);
     const auto& pal = ThemeManager::Colors();
 
     UINT initDpi = 96;
@@ -243,10 +244,12 @@ bool MainWindow::CreateAndShow(bool backgroundSmoke) {
         int workW = std::max<int>(1, static_cast<int>(wa.right - wa.left));
         int workH = std::max<int>(1, static_cast<int>(wa.bottom - wa.top));
 
-        int desiredW = std::clamp(std::max(sc(1520), workW * 80 / 100), sc(1520), sc(1840));
-        int desiredH = std::clamp(std::max(sc(940),  workH * 84 / 100), sc(940),  sc(1120));
-        int maxW = std::max(sc(980), workW - sc(28));
-        int maxH = std::max(sc(640), workH - sc(28));
+        int minW = std::min(sc(880), workW);
+        int minH = std::min(sc(560), workH);
+        int desiredW = std::clamp(std::max(sc(1380), workW * 80 / 100), sc(1380), sc(1680));
+        int desiredH = std::clamp(std::max(sc(860),  workH * 84 / 100), sc(860),  sc(1040));
+        int maxW = std::min(workW, std::max(minW, workW - sc(24)));
+        int maxH = std::min(workH, std::max(minH, workH - sc(24)));
         int rw = std::min(desiredW, maxW);
         int rh = std::min(desiredH, maxH);
         int rx = wa.left + std::max(0, (workW - rw) / 2);
@@ -293,8 +296,8 @@ bool MainWindow::CreateAndShow(bool backgroundSmoke) {
         }
         int workW = std::max<int>(1, static_cast<int>(wa.right - wa.left));
         int workH = std::max<int>(1, static_cast<int>(wa.bottom - wa.top));
-        int minW = std::min(res_.SRaw(980), workW);
-        int minH = std::min(res_.SRaw(640), workH);
+        int minW = std::min(res_.SRaw(880), workW);
+        int minH = std::min(res_.SRaw(560), workH);
         int framePad = res_.SRaw(16);
 
         w = (cfg.windowPlacement.width > workW + framePad) ? workW : std::max(minW, cfg.windowPlacement.width);
@@ -584,31 +587,37 @@ void MainWindow::LayoutAll() {
     int H = cli.bottom - cli.top;
     if (W <= 0 || H <= 0) return;
 
-    int sideW = res_.S(204);
+    bool narrowWin = (W < res_.S(980));
+    bool compactSide = (H < res_.S(460));
+    int sideW = res_.S(narrowWin ? 164 : 190);
     rcSidebar_ = { 0, 0, sideW, H };
 
     // 左侧导航项：顶部 5 项核心业务导航 + 底部固定系统设置与实时状态脚
-    int navPad = res_.S(10);
-    int itemH = res_.S(42);
+    int navPad = res_.S(8);
+    int itemH = res_.S(compactSide ? 30 : 36);
+    int itemGap = res_.S(compactSide ? 2 : 3);
     int ny = navPad;
     for (int i = 0; i < 5; ++i) {
         rcNavItems_[i] = { navPad, ny, sideW - navPad, ny + itemH };
-        ny += itemH + res_.S(4);
+        ny += itemH + itemGap;
     }
 
-    int probeH = res_.S(64);
-    int liveH = res_.S(64);
-    int footPad = res_.S(10);
+    int probeH = res_.S(compactSide ? 44 : 52);
+    int liveH = res_.S(compactSide ? 44 : 52);
+    int footPad = res_.S(8);
+    int footGap = res_.S(compactSide ? 4 : 6);
+    int setGap = res_.S(compactSide ? 6 : 10);
     rcProbeFooter_ = { footPad, H - footPad - probeH, sideW - footPad, H - footPad };
-    rcLiveFooter_  = { footPad, rcProbeFooter_.top - res_.S(8) - liveH, sideW - footPad, rcProbeFooter_.top - res_.S(8) };
-    rcNavItems_[NavIndex::Settings] = { navPad, rcLiveFooter_.top - res_.S(12) - itemH, sideW - navPad, rcLiveFooter_.top - res_.S(12) };
+    rcLiveFooter_  = { footPad, rcProbeFooter_.top - footGap - liveH, sideW - footPad, rcProbeFooter_.top - footGap };
+    int settingsTop = std::max<int>(ny + res_.S(4), rcLiveFooter_.top - setGap - itemH);
+    rcNavItems_[NavIndex::Settings] = { navPad, settingsTop, sideW - navPad, settingsTop + itemH };
 
     // 右侧上下文页头（只承载本页所需的上下文控制）
-    int hdrH = res_.S(58);
-    int padX = res_.S(16);
+    int hdrH = res_.S(48);
+    int padX = res_.S(14);
     rcHeader_ = { sideW, 0, W, hdrH };
 
-    int toolSz = res_.S(36);
+    int toolSz = res_.S(32);
     int toolY = (hdrH - toolSz) / 2;
     int rx = W - padX;
 
@@ -618,14 +627,14 @@ void MainWindow::LayoutAll() {
 
     if (showExport) {
         rcBtnExport_ = { rx - toolSz, toolY, rx, toolY + toolSz };
-        rx = rcBtnExport_.left - res_.S(8);
+        rx = rcBtnExport_.left - res_.S(6);
     } else {
         rcBtnExport_ = {};
     }
 
     if (showRefresh) {
         rcBtnRefresh_ = { rx - toolSz, toolY, rx, toolY + toolSz };
-        rx = rcBtnRefresh_.left - res_.S(10);
+        rx = rcBtnRefresh_.left - res_.S(8);
     } else {
         rcBtnRefresh_ = {};
     }
@@ -633,8 +642,8 @@ void MainWindow::LayoutAll() {
     HDC hdc = GetDC(hwnd_);
     HGDIOBJ oldF = hdc ? SelectObject(hdc, res_.fontSmall) : nullptr;
 
-    // 测量标题实际宽度以确定右侧分段槽的安全左边界，杜绝 980px 窄窗下标题与分段槽重叠
-    int titleNaturalW = res_.S(100);
+    // 测量标题实际宽度以确定右侧分段槽的安全左边界，杜绝窄窗下标题与分段槽重叠
+    int titleNaturalW = res_.S(90);
     if (hdc) {
         SelectObject(hdc, res_.fontTitle);
         std::wstring titleTxt = Localization::TW(kNavKeys[std::clamp(state_.activeNav, NavIndex::Overview, NavIndex::Settings)]);
@@ -644,15 +653,15 @@ void MainWindow::LayoutAll() {
         }
         SelectObject(hdc, res_.fontSmall);
     }
-    int minDockLeft = rcHeader_.left + padX + std::min<int>(titleNaturalW + res_.S(12), res_.S(136));
-    if (minDockLeft < rcHeader_.left + padX + res_.S(72)) {
-        minDockLeft = rcHeader_.left + padX + res_.S(72);
+    int minDockLeft = rcHeader_.left + padX + std::min<int>(titleNaturalW + res_.S(12), res_.S(128));
+    if (minDockLeft < rcHeader_.left + padX + res_.S(68)) {
+        minDockLeft = rcHeader_.left + padX + res_.S(68);
     }
 
-    int dockH = res_.S(36);
+    int dockH = res_.S(32);
     int dockY = (hdrH - dockH) / 2;
     int dockPad = res_.S(3);
-    int segGap = res_.S(3);
+    int segGap = res_.S(2);
 
     int rangeTextW[5]{};
     int rangeW[5]{};
@@ -664,20 +673,20 @@ void MainWindow::LayoutAll() {
             if (i == 4 && state_.rangeIndex == 4) {
                 lbl = FormatShortDateW(state_.customStart) + L"-" + FormatShortDateW(state_.customEnd);
             }
-            SIZE sz{ res_.S(44), res_.S(18) };
+            SIZE sz{ res_.S(40), res_.S(16) };
             if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
             rangeTextW[i] = static_cast<int>(sz.cx);
-            rangeW[i] = std::max(res_.S(48), rangeTextW[i] + res_.S(22));
+            rangeW[i] = std::max(res_.S(44), rangeTextW[i] + res_.S(18));
             rangeTotalW += rangeW[i] + (i > 0 ? segGap : 0);
         }
 
         int availDocksW = std::max(res_.S(120), rx - minDockLeft);
         if (rangeTotalW > availDocksW) {
             segGap = res_.S(2);
-            int compactPad = res_.S(10);
+            int compactPad = res_.S(8);
             rangeTotalW = dockPad * 2;
             for (int i = 0; i < 5; ++i) {
-                rangeW[i] = std::max(res_.S(34), rangeTextW[i] + compactPad);
+                rangeW[i] = std::max(res_.S(32), rangeTextW[i] + compactPad);
                 rangeTotalW += rangeW[i] + (i > 0 ? segGap : 0);
             }
             if (rangeTotalW > availDocksW && rangeTotalW > 0) {
@@ -686,7 +695,7 @@ void MainWindow::LayoutAll() {
                 int curBtnSum = std::max(1, rangeTotalW - fixedOverhead);
                 rangeTotalW = dockPad * 2;
                 for (int i = 0; i < 5; ++i) {
-                    rangeW[i] = std::max(res_.S(26), MulDiv(rangeW[i], targetBtnSum, curBtnSum));
+                    rangeW[i] = std::max(res_.S(24), MulDiv(rangeW[i], targetBtnSum, curBtnSum));
                     rangeTotalW += rangeW[i] + (i > 0 ? segGap : 0);
                 }
             }
@@ -708,14 +717,15 @@ void MainWindow::LayoutAll() {
         ReleaseDC(hwnd_, hdc);
     }
 
-    // 顶部共享双联遥测带（总览 / 流量审计 / 监控规则一致显示）+ 主内容区
+    // 顶部共享双联遥测带（总览 / 实时流量 / 流量审计 / 监控规则一致显示）+ 主内容区
     int contentLeft = sideW + padX;
     int contentTop = hdrH + res_.S(4);
     int contentRight = W - padX;
-    int contentBottom = H - res_.S(14);
+    int contentBottom = H - res_.S(12);
     if (ShowHeroBand()) {
-        int heroGap = res_.S(12);
-        int heroH = res_.S(130);
+        bool compactHero = (H < res_.S(660));
+        int heroGap = res_.S(compactHero ? 8 : 10);
+        int heroH = res_.S(compactHero ? 82 : 106);
         int bandW = std::max<int>(0, contentRight - contentLeft);
         rcHeroBand_ = { contentLeft, contentTop, contentRight, contentTop + heroH };
 
@@ -725,12 +735,12 @@ void MainWindow::LayoutAll() {
         rcLiveHero_ = { rcKpi.right + heroGap, rcHeroBand_.top, rcHeroBand_.right, rcHeroBand_.bottom };
 
         int actualLiveW = rcLiveHero_.right - rcLiveHero_.left;
-        int rateColW = std::clamp<int>(actualLiveW * 42 / 100, res_.S(116), res_.S(204));
+        int rateColW = std::clamp<int>(actualLiveW * 42 / 100, res_.S(108), res_.S(184));
         rcLiveSpark_ = {
-            rcLiveHero_.left + rateColW + res_.S(12),
-            rcLiveHero_.top + res_.S(38),
-            rcLiveHero_.right - res_.S(12),
-            rcLiveHero_.bottom - res_.S(10)
+            rcLiveHero_.left + rateColW + res_.S(10),
+            rcLiveHero_.top + res_.S(compactHero ? 26 : 32),
+            rcLiveHero_.right - res_.S(10),
+            rcLiveHero_.bottom - res_.S(8)
         };
         rcContent_ = { contentLeft, rcHeroBand_.bottom + heroGap, contentRight, contentBottom };
     } else {
@@ -934,8 +944,23 @@ void MainWindow::RefreshAppearance(bool langChanged, bool themeChanged) {
     if (themeChanged) ThemeManager::SetMode(cfg.themeMode);
     else ThemeManager::RefreshSystemAppearance();
 
+    UiResources::SetGlobalScalePercent(cfg.uiScalePercent);
     const auto& pal = ThemeManager::Colors();
-    res_.RefreshBrushes(pal.bgCanvas, pal.bgSurface, pal.bgSurfaceAlt, pal.bgMuted);
+
+    UINT expectedDpi = static_cast<UINT>(std::max(72, MulDiv(static_cast<int>(res_.rawDpi), UiResources::GlobalScalePercent(), 100)));
+    HIMAGELIST oldImgList = nullptr;
+    if (expectedDpi != res_.dpi) {
+        UiResources nextRes;
+        nextRes.Init(res_.rawDpi, pal.bgCanvas, pal.bgSurface, pal.bgSurfaceAlt, pal.bgMuted);
+        res_.Swap(nextRes);
+        oldImgList = rowHeightImgList_;
+        rowHeightImgList_ = ImageList_Create(1, res_.S(34), ILC_COLOR32, 1, 1);
+        host_.rowHeightImgList = rowHeightImgList_;
+        iconService_.SetIconSizePx(res_.S(16));
+    } else {
+        res_.RefreshBrushes(pal.bgCanvas, pal.bgSurface, pal.bgSurfaceAlt, pal.bgMuted);
+    }
+
     hoverTooltip_.ApplyTheme(ThemeManager::IsDark(), res_.dpi);
     if (hwnd_) ThemeManager::ApplyWindowFrame(hwnd_, false);
 
@@ -947,6 +972,11 @@ void MainWindow::RefreshAppearance(bool langChanged, bool themeChanged) {
     if (settingsView_) settingsView_->ApplyThemeAndLanguage();
     kpiStrip_.SetStats(state_.cachedOverviewStats, cachedProbeMode_);
 
+    if (oldImgList) {
+        ImageList_Destroy(oldImgList);
+    }
+
+    lastLayoutDpi_ = 0;
     for (bool& d : viewLayoutDirty_) d = true;
     LayoutAll();
     InvalidateRect(hwnd_, nullptr, TRUE);
@@ -1105,14 +1135,14 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
     SelectObject(hdc, res_.fontMedium);
     SetTextColor(hdc, pal.textPrimary);
     std::wstring dn = L"↓  " + FormatRateW(liveSummary_.liveDownloadBps);
-    RECT drc = { rcLiveFooter_.left + res_.S(12), rcLiveFooter_.top + res_.S(6), rcLiveFooter_.right - res_.S(12), midLiveY };
+    RECT drc = { rcLiveFooter_.left + res_.S(10), rcLiveFooter_.top + res_.S(4), rcLiveFooter_.right - res_.S(10), midLiveY };
     DrawTextW(hdc, dn.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     hoverTooltip_.RegisterIfTruncated(hdc, dn, drc);
 
     SelectObject(hdc, res_.fontRegular);
     SetTextColor(hdc, pal.textSecondary);
     std::wstring up = L"↑  " + FormatRateW(liveSummary_.liveUploadBps);
-    RECT urc = { rcLiveFooter_.left + res_.S(12), midLiveY, rcLiveFooter_.right - res_.S(12), rcLiveFooter_.bottom - res_.S(6) };
+    RECT urc = { rcLiveFooter_.left + res_.S(10), midLiveY, rcLiveFooter_.right - res_.S(10), rcLiveFooter_.bottom - res_.S(4) };
     DrawTextW(hdc, up.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     hoverTooltip_.RegisterIfTruncated(hdc, up, urc);
 
@@ -1141,12 +1171,12 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
     int midProbeY = (rcProbeFooter_.top + rcProbeFooter_.bottom) / 2;
     SelectObject(hdc, res_.fontSmall);
     SetTextColor(hdc, line1Err ? pal.dangerFg : pal.textPrimary);
-    RECT p1 = { rcProbeFooter_.left + res_.S(12), rcProbeFooter_.top + res_.S(6), rcProbeFooter_.right - res_.S(22), midProbeY };
+    RECT p1 = { rcProbeFooter_.left + res_.S(10), rcProbeFooter_.top + res_.S(4), rcProbeFooter_.right - res_.S(20), midProbeY };
     DrawTextW(hdc, line1.c_str(), -1, &p1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     hoverTooltip_.RegisterIfTruncated(hdc, line1, p1);
 
     SetTextColor(hdc, line2Err ? pal.dangerFg : pal.textSecondary);
-    RECT p2 = { rcProbeFooter_.left + res_.S(12), midProbeY, rcProbeFooter_.right - res_.S(22), rcProbeFooter_.bottom - res_.S(6) };
+    RECT p2 = { rcProbeFooter_.left + res_.S(10), midProbeY, rcProbeFooter_.right - res_.S(20), rcProbeFooter_.bottom - res_.S(4) };
     DrawTextW(hdc, line2.c_str(), -1, &p2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     hoverTooltip_.RegisterIfTruncated(hdc, line2, p2);
 
@@ -1227,42 +1257,48 @@ void MainWindow::PaintLiveHeroCard(HDC hdc, Gdiplus::Graphics& g) {
     SetBkMode(hdc, TRANSPARENT);
 
     DrawElevatedCard(g, rcLiveHero_, res_.Sf(6.0f));
-    int pad = res_.S(14);
-    int splitX = rcLiveSpark_.left - res_.S(10);
+    int cardH = std::max<int>(1, static_cast<int>(rcLiveHero_.bottom - rcLiveHero_.top));
+    bool compact = (cardH < res_.S(94));
+    int pad = res_.S(compact ? 10 : 12);
+    int splitX = rcLiveSpark_.left - res_.S(8);
+    int hdrTop = rcLiveHero_.top + res_.S(compact ? 6 : 8);
+    int hdrBot = rcLiveHero_.top + res_.S(compact ? 24 : 28);
 
     HGDIOBJ oldF = SelectObject(hdc, res_.fontSection);
     SetTextColor(hdc, pal.textPrimary);
     std::wstring title = Localization::TW("Overview.LiveBandwidth");
     SIZE tsz{};
     GetTextExtentPoint32W(hdc, title.c_str(), static_cast<int>(title.size()), &tsz);
-    RECT tr = { rcLiveHero_.left + pad, rcLiveHero_.top + res_.S(10), rcLiveHero_.left + pad + tsz.cx + res_.S(6), rcLiveHero_.top + res_.S(34) };
-    DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT tr = { rcLiveHero_.left + pad, hdrTop, std::min<int>(rcLiveHero_.right - pad, rcLiveHero_.left + pad + tsz.cx + res_.S(6)), hdrBot };
+    DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     SelectObject(hdc, res_.fontSmall);
     SetTextColor(hdc, pal.textMuted);
     std::wstring activeTxt = Localization::F1W("Overview.ActiveBadge", std::to_wstring(liveSummary_.activeConnections));
-    RECT ar = { tr.right + res_.S(6), rcLiveHero_.top + res_.S(11), rcLiveHero_.right - pad, rcLiveHero_.top + res_.S(34) };
-    DrawTextW(hdc, activeTxt.c_str(), -1, &ar, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-    hoverTooltip_.RegisterIfTruncated(hdc, activeTxt, ar);
+    RECT ar = { tr.right + res_.S(6), hdrTop + res_.S(1), rcLiveHero_.right - pad, hdrBot };
+    if (ar.right > ar.left + res_.S(16)) {
+        DrawTextW(hdc, activeTxt.c_str(), -1, &ar, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        hoverTooltip_.RegisterIfTruncated(hdc, activeTxt, ar);
+    }
 
     SelectObject(hdc, res_.fontKpiSm);
     SetTextColor(hdc, pal.textPrimary);
     std::wstring dnTxt = L"↓ " + FormatRateW(liveSummary_.liveDownloadBps);
-    RECT drc = { rcLiveHero_.left + pad, rcLiveHero_.top + res_.S(42), splitX - res_.S(4), rcLiveHero_.top + res_.S(78) };
+    RECT drc = { rcLiveHero_.left + pad, rcLiveHero_.top + res_.S(compact ? 27 : 33), splitX - res_.S(4), rcLiveHero_.top + res_.S(compact ? 55 : 67) };
     DrawTextW(hdc, dnTxt.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     hoverTooltip_.RegisterIfTruncated(hdc, dnTxt, drc);
 
     SelectObject(hdc, res_.fontRegular);
     SetTextColor(hdc, pal.textSecondary);
     std::wstring upTxt = L"↑ " + FormatRateW(liveSummary_.liveUploadBps);
-    RECT urc = { rcLiveHero_.left + pad, rcLiveHero_.top + res_.S(82), splitX - res_.S(4), rcLiveHero_.bottom - res_.S(12) };
+    RECT urc = { rcLiveHero_.left + pad, rcLiveHero_.bottom - res_.S(compact ? 24 : 30), splitX - res_.S(4), rcLiveHero_.bottom - res_.S(compact ? 5 : 8) };
     DrawTextW(hdc, upTxt.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     hoverTooltip_.RegisterIfTruncated(hdc, upTxt, urc);
 
     Gdiplus::Pen divPen(ToGpColor(pal.hairline), 1.0f);
     g.DrawLine(&divPen,
-        static_cast<float>(splitX), static_cast<float>(rcLiveHero_.top + res_.S(40)),
-        static_cast<float>(splitX), static_cast<float>(rcLiveHero_.bottom - res_.S(12)));
+        static_cast<float>(splitX), static_cast<float>(rcLiveHero_.top + res_.S(compact ? 26 : 32)),
+        static_cast<float>(splitX), static_cast<float>(rcLiveHero_.bottom - res_.S(8)));
 
     SelectObject(hdc, oldF);
     SparklineChart::Draw(hdc, g, rcLiveSpark_, rateHistory_, res_, hoveredLiveSpark_);
@@ -1884,9 +1920,9 @@ void MainWindow::ApplySavedColumnWidths(const std::string& tableId, HWND lv) {
     HWND hdr = ListView_GetHeader(lv);
     int colCount = hdr ? Header_GetItemCount(hdr) : 0;
     for (int i = 0; i < colCount && i < static_cast<int>(it->second.size()); ++i) {
-        int w = it->second[i];
-        if (w >= 28 && w <= 1200) {
-            ListView_SetColumnWidth(lv, i, w);
+        int dipW = it->second[i];
+        if (dipW >= 24 && dipW <= 1600) {
+            ListView_SetColumnWidth(lv, i, res_.S(dipW));
         }
     }
 }
@@ -1896,10 +1932,12 @@ void MainWindow::SaveColumnWidths(const std::string& tableId, HWND lv) {
     HWND hdr = ListView_GetHeader(lv);
     int colCount = hdr ? Header_GetItemCount(hdr) : 0;
     if (colCount <= 0) return;
+    int effDpi = std::max(72, static_cast<int>(res_.dpi));
     std::vector<int> widths;
     widths.reserve(colCount);
     for (int i = 0; i < colCount; ++i) {
-        widths.push_back(ListView_GetColumnWidth(lv, i));
+        int px = ListView_GetColumnWidth(lv, i);
+        widths.push_back(std::clamp(MulDiv(px, 96, effDpi), 24, 1600));
     }
     if (batchColSave_) {
         (*batchColSave_)[tableId] = std::move(widths);
@@ -2097,8 +2135,16 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = res_.SRaw(980);
-            mmi->ptMinTrackSize.y = res_.SRaw(640);
+            RECT wa{ 0, 0, 1920, 1040 };
+            HMONITOR hMon = hwnd_ ? MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST) : MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (hMon && GetMonitorInfoW(hMon, &mi)) wa = mi.rcWork;
+            else SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+            int workW = std::max<int>(320, static_cast<int>(wa.right - wa.left));
+            int workH = std::max<int>(240, static_cast<int>(wa.bottom - wa.top));
+            mmi->ptMinTrackSize.x = std::min(res_.SRaw(880), workW);
+            mmi->ptMinTrackSize.y = std::min(res_.SRaw(560), workH);
             return 0;
         }
 
@@ -2310,7 +2356,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             res_.Swap(nextRes);
 
             HIMAGELIST oldImgList = rowHeightImgList_;
-            rowHeightImgList_ = ImageList_Create(1, res_.S(42), ILC_COLOR32, 1, 1);
+            rowHeightImgList_ = ImageList_Create(1, res_.S(34), ILC_COLOR32, 1, 1);
             host_.rowHeightImgList = rowHeightImgList_;
             iconService_.SetIconSizePx(res_.S(16));
 
