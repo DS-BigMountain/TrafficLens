@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(TrafficLens VERSION 1.7.4 LANGUAGES CXX)
+project(TrafficLens VERSION 1.7.5 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,6 +55,7 @@ set(SOURCES
     src/services/TelemetryCoordinator.cpp
     src/services/TrayService.cpp
     src/ui/ThemeManager.cpp
+    src/ui/DirectRender.cpp
     src/ui/VectorGraphics.cpp
     src/ui/widgets/VirtualListView.cpp
     src/ui/widgets/LiveConnectionsTable.cpp
@@ -127,6 +128,8 @@ target_link_libraries(TrafficLens PRIVATE
     uxtheme
     dwmapi
     psapi
+    d2d1
+    dwrite
     gdiplus
     winsqlite3
 )

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DirectRender.h"
 #include <windows.h>
 #include <dwmapi.h>
 #include <objidl.h>
@@ -81,6 +82,8 @@ struct UiResources {
     HFONT fontHeader = nullptr;
     HFONT fontBadge = nullptr;
     HFONT fontMono = nullptr;
+    HFONT fontMonoMedium = nullptr;
+    HFONT fontMonoSmall = nullptr;
 
     HBRUSH brCanvas = nullptr;
     HBRUSH brSurface = nullptr;
@@ -104,6 +107,8 @@ struct UiResources {
         std::swap(fontHeader, other.fontHeader);
         std::swap(fontBadge, other.fontBadge);
         std::swap(fontMono, other.fontMono);
+        std::swap(fontMonoMedium, other.fontMonoMedium);
+        std::swap(fontMonoSmall, other.fontMonoSmall);
         std::swap(brCanvas, other.brCanvas);
         std::swap(brSurface, other.brSurface);
         std::swap(brSurfaceAlt, other.brSurfaceAlt);
@@ -131,64 +136,81 @@ struct UiResources {
         int scalePct = GlobalScalePercent();
         dpi = static_cast<UINT>(std::max(72, MulDiv(static_cast<int>(rawDpi), scalePct, 100)));
 
-        auto hasFontFamily = [](const wchar_t* face) -> bool {
-            bool found = false;
-            HDC dc = GetDC(nullptr);
-            if (!dc) return false;
-            LOGFONTW lf{};
-            lf.lfCharSet = DEFAULT_CHARSET;
-            wcsncpy_s(lf.lfFaceName, face, _TRUNCATE);
-            EnumFontFamiliesExW(dc, &lf, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp) -> int {
-                *reinterpret_cast<bool*>(lp) = true;
-                return 0;
-            }, reinterpret_cast<LPARAM>(&found), 0);
-            ReleaseDC(nullptr, dc);
-            return found;
-        };
+        std::wstring sysFace = L"Segoe UI";
+        NONCLIENTMETRICSW ncm{};
+        ncm.cbSize = sizeof(ncm);
+        if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0) &&
+            ncm.lfMessageFont.lfFaceName[0] != L'\0') {
+            sysFace = ncm.lfMessageFont.lfFaceName;
+        }
+        const wchar_t* face = sysFace.c_str();
 
-        const wchar_t* uiTextFace = hasFontFamily(L"Segoe UI Variable Text") ? L"Segoe UI Variable Text" : L"Segoe UI";
-        const wchar_t* uiDispFace = hasFontFamily(L"Segoe UI Variable Display") ? L"Segoe UI Variable Display" : uiTextFace;
-        const wchar_t* monoFace   = hasFontFamily(L"Cascadia Mono") ? L"Cascadia Mono" : L"Consolas";
-
-        auto mkFontHalfPt = [this](int halfPt, int weight, const wchar_t* face) -> HFONT {
-            return CreateFontW(
-                -MulDiv(halfPt, static_cast<int>(dpi), 144),
-                0, 0, 0, weight, FALSE, FALSE, FALSE,
+        auto mkFont = [this, face](
+            float sizeDip,
+            int gdiWeight,
+            DWRITE_FONT_WEIGHT dwWeight) -> HFONT {
+            float sizePx = sizeDip * static_cast<float>(dpi) / 96.0f;
+            int gdiHeight = -std::max(8, static_cast<int>(std::lround(sizePx)));
+            HFONT hf = CreateFontW(
+                gdiHeight,
+                0, 0, 0, gdiWeight, FALSE, FALSE, FALSE,
                 DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_NATURAL_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
+                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, face);
+            if (hf) {
+                DWriteFontSpec spec;
+                spec.family = face;
+                spec.sizePx = sizePx;
+                spec.weight = dwWeight;
+                spec.tabularNums = true;
+                spec.isMono = false;
+                spec.letterSpacingPx = 0.0f;
+                DirectRender::RegisterFont(hf, spec);
+            }
+            return hf;
         };
 
-        fontRegular   = mkFontHalfPt(20, FW_NORMAL,   uiTextFace); // 10.0pt
-        fontMedium    = mkFontHalfPt(20, FW_SEMIBOLD, uiTextFace); // 10.0pt
-        fontSection   = mkFontHalfPt(22, FW_SEMIBOLD, uiTextFace); // 11.0pt
-        fontTitle     = mkFontHalfPt(32, FW_SEMIBOLD, uiDispFace); // 16.0pt
-        fontKpiSm     = mkFontHalfPt(29, FW_SEMIBOLD, uiDispFace); // 14.5pt
-        fontSmall     = mkFontHalfPt(18, FW_NORMAL,   uiTextFace); // 9.0pt
-        fontSmallBold = mkFontHalfPt(18, FW_SEMIBOLD, uiTextFace); // 9.0pt
-        fontHeader    = mkFontHalfPt(18, FW_NORMAL,   uiTextFace); // 9.0pt
-        fontBadge     = mkFontHalfPt(17, FW_SEMIBOLD, uiTextFace); // 8.5pt
-        fontMono      = mkFontHalfPt(19, FW_NORMAL,   monoFace);   // 9.5pt
+        fontRegular    = mkFont(13.0f, FW_NORMAL,   DWRITE_FONT_WEIGHT_NORMAL);
+        fontMedium     = mkFont(13.0f, FW_NORMAL,   DWRITE_FONT_WEIGHT_MEDIUM);
+        fontSection    = mkFont(16.0f, FW_SEMIBOLD, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        fontTitle      = mkFont(21.0f, FW_SEMIBOLD, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        fontKpiSm      = mkFont(20.0f, FW_SEMIBOLD, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        fontSmall      = mkFont(12.0f, FW_NORMAL,   DWRITE_FONT_WEIGHT_NORMAL);
+        fontSmallBold  = mkFont(12.0f, FW_NORMAL,   DWRITE_FONT_WEIGHT_MEDIUM);
+        fontHeader     = mkFont(12.0f, FW_NORMAL,   DWRITE_FONT_WEIGHT_MEDIUM);
+        fontBadge      = mkFont(11.5f, FW_NORMAL,   DWRITE_FONT_WEIGHT_MEDIUM);
+        fontMono       = mkFont(12.5f, FW_NORMAL,   DWRITE_FONT_WEIGHT_NORMAL);
+        fontMonoMedium = mkFont(12.5f, FW_NORMAL,   DWRITE_FONT_WEIGHT_MEDIUM);
+        fontMonoSmall  = mkFont(11.5f, FW_NORMAL,   DWRITE_FONT_WEIGHT_NORMAL);
 
         RefreshBrushes(canvas, surface, surfaceAlt, muted);
     }
 
     void Destroy() {
+        auto delFont = [](HFONT& h) {
+            if (h) {
+                DirectRender::UnregisterFont(h);
+                DeleteObject(h);
+                h = nullptr;
+            }
+        };
         auto delObj = [](auto& h) {
             if (h) {
                 DeleteObject(h);
                 h = nullptr;
             }
         };
-        delObj(fontRegular);
-        delObj(fontMedium);
-        delObj(fontSection);
-        delObj(fontTitle);
-        delObj(fontKpiSm);
-        delObj(fontSmall);
-        delObj(fontSmallBold);
-        delObj(fontHeader);
-        delObj(fontBadge);
-        delObj(fontMono);
+        delFont(fontRegular);
+        delFont(fontMedium);
+        delFont(fontSection);
+        delFont(fontTitle);
+        delFont(fontKpiSm);
+        delFont(fontSmall);
+        delFont(fontSmallBold);
+        delFont(fontHeader);
+        delFont(fontBadge);
+        delFont(fontMono);
+        delFont(fontMonoMedium);
+        delFont(fontMonoSmall);
         delObj(brCanvas);
         delObj(brSurface);
         delObj(brSurfaceAlt);

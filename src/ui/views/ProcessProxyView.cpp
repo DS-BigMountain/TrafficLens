@@ -1067,7 +1067,7 @@ void ProcessProxyView::Layout(const RECT& rc) {
     int pad = res.S(14);
 
     // 统一纵轴网格：中部「状态卡 | 遥测卡」与底部「策略分组 | A区（规则/实时转发日志）」严格共享同一条中缝
-    int leftW = std::clamp(W * 28 / 100, res.S(286), res.S(356));
+    int leftW = std::clamp(W * 28 / 100, res.S(300), res.S(384));
     int maxLeftW = std::max(res.S(230), W - gap - res.S(420));
     leftW = std::min(leftW, maxLeftW);
 
@@ -1077,7 +1077,7 @@ void ProcessProxyView::Layout(const RECT& rc) {
         SIZE sz{ minW, res.S(16) };
         if (hdc) {
             SelectObject(hdc, f ? f : res.fontSmall);
-            GetTextExtentPoint32W(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
+            DWriteGetTextExtent(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
         }
         return std::max<int>(minW, static_cast<int>(sz.cx));
     };
@@ -1465,7 +1465,7 @@ void ProcessProxyView::Layout(const RECT& rc) {
             { 0.00, res.S(42),  res.S(42) },
             { 0.34, res.S(130), 0 },
             { 0.00, res.S(68),  res.S(68) },
-            { 0.00, res.S(90),  res.S(96) },
+            { 0.00, res.S(114), res.S(120) },
             { 0.18, res.S(82),  res.S(140) },
             { 0.22, res.S(92),  res.S(164) },
             { 0.26, res.S(86),  0 }
@@ -1535,7 +1535,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, pal.textPrimary);
         std::wstring title = Localization::TW("Redirect.EngineTitle");
         RECT titleRc{ rcStatusCard_.left + pad, rcStatusCard_.top + res.S(compactHero ? 7 : 10), rcMasterToggle_.left - res.S(8), rcStatusCard_.top + res.S(compactHero ? 29 : 34) };
-        DrawTextW(hdc, title.c_str(), -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, title.c_str(), -1, &titleRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, title, titleRc);
 
         DrawFluentToggleProgressAA(g, rcMasterToggle_, GetToggleProgress("master", draft_.enabled), hoveredToggle_ == 0, false, res.dpi);
@@ -1587,10 +1587,10 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         int stMaxR = rcStatusCard_.right - pad;
         SelectObject(hdc, res.fontSmallBold);
         SIZE stSz{};
-        GetTextExtentPoint32W(hdc, stateText.c_str(), static_cast<int>(stateText.size()), &stSz);
+        DWriteGetTextExtent(hdc, stateText.c_str(), static_cast<int>(stateText.size()), &stSz);
         RECT stRc{ stTextL, stRowTop, std::min<int>(stMaxR, stTextL + stSz.cx + res.S(4)), stRowBot };
         SetTextColor(hdc, stFg);
-        DrawTextW(hdc, stateText.c_str(), -1, &stRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, stateText.c_str(), -1, &stRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, stateText, stRc);
 
         int afterStateX = stRc.right + res.S(6);
@@ -1618,7 +1618,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             SelectObject(hdc, res.fontSmall);
             SetTextColor(hdc, drvFg);
             RECT dRc{ afterStateX, stRowTop, stMaxR, stRowBot };
-            DrawTextW(hdc, drvTag.c_str(), -1, &dRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, drvTag.c_str(), -1, &dRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, drvTag, dRc);
         }
 
@@ -1642,7 +1642,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         if (!metaTxt.empty()) {
             SelectObject(hdc, res.fontSmall);
             SetTextColor(hdc, metaFg);
-            DrawTextW(hdc, metaTxt.c_str(), -1, &rcRow2Meta_, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, metaTxt.c_str(), -1, &rcRow2Meta_, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, metaTxt, rcRow2Meta_);
         }
     }
@@ -1704,7 +1704,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             SelectObject(hdc, res.fontSmall);
             SetTextColor(hdc, pal.textSecondary);
             std::wstring kpiLbl = Localization::TW(kpiKeys[i]);
-            DrawTextW(hdc, kpiLbl.c_str(), -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, kpiLbl.c_str(), -1, &lblRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, kpiLbl, lblRc);
 
             COLORREF valCol = pal.textPrimary;
@@ -1713,53 +1713,55 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             } else if (i == 1 && activeTotal > 0) {
                 valCol = acc.base;
             }
-            SelectObject(hdc, (i == 0) ? res.fontSection : res.fontKpiSm);
+            SelectObject(hdc, (i == 0) ? res.fontMonoMedium : res.fontKpiSm);
             SetTextColor(hdc, valCol);
-            DrawTextW(hdc, kpiPrimary[i].c_str(), -1, &valRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, kpiPrimary[i].c_str(), -1, &valRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, kpiPrimary[i], valRc);
 
-            SelectObject(hdc, res.fontSmall);
+            SelectObject(hdc, (i == 0) ? res.fontSmall : res.fontMonoSmall);
             if (i == 0) {
                 SetTextColor(hdc, gwSubCol);
-                DrawTextW(hdc, gwSub.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(hdc, gwSub.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, gwSub, subRc);
             } else if (i == 1) {
                 SetTextColor(hdc, pal.textSecondary);
-                DrawTextW(hdc, activeSub.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(hdc, activeSub.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, activeSub, subRc);
             } else if (i == 2) {
                 if (stats_.relayFailCount > 0) {
                     std::wstring baseTxt = totalSubBase + L"  ·  ";
                     std::wstring failTxt = Localization::F1W("Redirect.TelemetryFailTag", std::to_wstring(stats_.relayFailCount));
                     RECT baseCalc{ 0, 0, 0, 0 };
-                    DrawTextW(hdc, baseTxt.c_str(), -1, &baseCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                    DWriteDrawText(hdc, baseTxt.c_str(), -1, &baseCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
                     int baseW = static_cast<int>(baseCalc.right - baseCalc.left);
                     RECT failCalc{ 0, 0, 0, 0 };
-                    DrawTextW(hdc, failTxt.c_str(), -1, &failCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                    SelectObject(hdc, res.fontSmallBold);
+                    DWriteDrawText(hdc, failTxt.c_str(), -1, &failCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
                     int failW = static_cast<int>(failCalc.right - failCalc.left);
+                    SelectObject(hdc, res.fontMonoSmall);
                     int availSubW = std::max(0, static_cast<int>(subRc.right - subRc.left));
                     SetTextColor(hdc, pal.textSecondary);
                     if (baseW >= availSubW) {
-                        DrawTextW(hdc, baseTxt.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        DWriteDrawText(hdc, baseTxt.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     } else {
                         RECT bRc{ subRc.left, subRc.top, subRc.left + baseW, subRc.bottom };
-                        DrawTextW(hdc, baseTxt.c_str(), -1, &bRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        DWriteDrawText(hdc, baseTxt.c_str(), -1, &bRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                         SelectObject(hdc, res.fontSmallBold);
                         SetTextColor(hdc, pal.dangerFg);
                         RECT fRc{ subRc.left + baseW, subRc.top, subRc.right, subRc.bottom };
-                        DrawTextW(hdc, failTxt.c_str(), -1, &fRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        DWriteDrawText(hdc, failTxt.c_str(), -1, &fRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     }
                     if (host_.tooltip && (baseW + failW > availSubW)) {
                         host_.tooltip->RegisterRect(subRc, baseTxt + failTxt);
                     }
                 } else {
                     SetTextColor(hdc, pal.textSecondary);
-                    DrawTextW(hdc, totalSubBase.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    DWriteDrawText(hdc, totalSubBase.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, totalSubBase, subRc);
                 }
             } else {
                 SetTextColor(hdc, pal.textSecondary);
-                DrawTextW(hdc, bytesSub.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(hdc, bytesSub.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, bytesSub, subRc);
             }
         }
@@ -1830,7 +1832,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         bool msgTrunc = false;
         auto msgLines = WrapTextLines(hdc, msg, msgW, 2, msgTrunc);
         if (msgLines.size() <= 1) {
-            DrawTextW(hdc, msg.c_str(), -1, &msgRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, msg.c_str(), -1, &msgRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, msg, msgRc);
         } else {
             int lineH = res.S(16);
@@ -1840,7 +1842,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
                 RECT lr{ msgRc.left, ly, msgRc.right, ly + lineH };
                 UINT fmt = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
                 if (li + 1 == msgLines.size() && msgTrunc) fmt |= DT_END_ELLIPSIS;
-                DrawTextW(hdc, msgLines[li].c_str(), -1, &lr, fmt);
+                DWriteDrawText(hdc, msgLines[li].c_str(), -1, &lr, fmt);
                 ly += lineH;
             }
             if (msgTrunc && host_.tooltip) host_.tooltip->RegisterRect(msgRc, msg);
@@ -1862,7 +1864,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             SetTextColor(hdc, active ? acc.base : pal.textSecondary);
             RECT tr{ rcGwModeBtns_[i].left + res.S(6), rcGwModeBtns_[i].top, rcGwModeBtns_[i].right - res.S(6), rcGwModeBtns_[i].bottom };
             std::wstring modeTxt = Localization::TW(i == 0 ? "Redirect.ModeAuto" : "Redirect.ModeManual");
-            DrawTextW(hdc, modeTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, modeTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, modeTxt, tr);
         }
     }
@@ -1873,14 +1875,14 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         RECT colRc{ rcHostBox_.right, rcHostBox_.top, rcPortBox_.left, rcHostBox_.bottom };
         SelectObject(hdc, res.fontSmallBold);
         SetTextColor(hdc, manualMode ? pal.textSecondary : pal.textMuted);
-        DrawTextW(hdc, L":", -1, &colRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, L":", -1, &colRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
     DrawModernInputBoxAA(g, rcPortBox_, GetFocus() == editPort_, !manualMode, res.dpi);
 
     if (!testResultText_.empty() && rcTestResult_.right - rcTestResult_.left > res.S(60)) {
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, testResultOk_ ? pal.successFg : pal.dangerFg);
-        DrawTextW(hdc, testResultText_.c_str(), -1, &rcTestResult_, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, testResultText_.c_str(), -1, &rcTestResult_, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, testResultText_, rcTestResult_);
     }
 
@@ -1894,7 +1896,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, advAct ? acc.base : pal.textBody);
         std::wstring advTxt = Localization::TW("Redirect.AdvancedToggle") + (advAct ? L" \x25B4" : L" \x25BE");
         RECT atr{ rcAdvancedBtn_.left + res.S(6), rcAdvancedBtn_.top, rcAdvancedBtn_.right - res.S(6), rcAdvancedBtn_.bottom };
-        DrawTextW(hdc, advTxt.c_str(), -1, &atr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, advTxt.c_str(), -1, &atr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, advTxt, atr);
     }
 
@@ -1913,7 +1915,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, pal.textPrimary);
         std::wstring lanTxt = Localization::TW("Redirect.BypassLan");
-        DrawTextW(hdc, lanTxt.c_str(), -1, &lanLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, lanTxt.c_str(), -1, &lanLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, lanTxt, lanLbl);
     }
 
@@ -1932,7 +1934,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, pal.textPrimary);
         std::wstring snTxt = Localization::TW("Redirect.LocalSniff");
-        DrawTextW(hdc, snTxt.c_str(), -1, &snLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, snTxt.c_str(), -1, &snLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, snTxt, snLbl);
     }
 
@@ -1954,7 +1956,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             SetTextColor(hdc, fg);
             RECT fpr{ rcFailPolicyBtns_[i].left + res.S(6), rcFailPolicyBtns_[i].top, rcFailPolicyBtns_[i].right - res.S(6), rcFailPolicyBtns_[i].bottom };
             std::wstring fpTxt = Localization::TW(i == 0 ? "Redirect.FailPolicy.Closed" : "Redirect.FailPolicy.Open");
-            DrawTextW(hdc, fpTxt.c_str(), -1, &fpr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, fpTxt.c_str(), -1, &fpr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, fpTxt, fpr);
         }
     }
@@ -1970,7 +1972,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             if (right <= left) return;
             RECT lr{ left, top, right, bottom };
             std::wstring lbl = Localization::TW(key);
-            DrawTextW(hdc, lbl.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, lbl.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, lbl, lr);
         };
         drawAdvLbl(apLeft, rcSocksUserBox_.left - res.S(4), rcSocksUserBox_.top, rcSocksUserBox_.bottom, "Redirect.SocksUser");
@@ -2003,7 +2005,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         ? (rcBtnNewGroup_.left - res.S(8))
         : (rcGroupsCard_.right - res.S(12));
     RECT gtRc{ rcGroupsCard_.left + res.S(14), rcGroupsCard_.top, grpTitleMaxR, rcGroupsCard_.top + rHdrH };
-    DrawTextW(hdc, grpTitle.c_str(), -1, &gtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DWriteDrawText(hdc, grpTitle.c_str(), -1, &gtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, grpTitle, gtRc);
     g.DrawLine(&divPen,
         static_cast<float>(rcGroupsCard_.left + res.S(1)), static_cast<float>(rcGroupsCard_.top + rHdrH - 1),
@@ -2042,7 +2044,7 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, res.fontBadge);
         SetTextColor(hdc, clashCoreInfo_.listeners.empty() ? pal.textMuted : pal.textSecondary);
         RECT lrc{ rcListenersBar_.left + res.S(12), rcListenersBar_.top, rcListenersBar_.right - res.S(12), rcListenersBar_.bottom };
-        DrawTextW(hdc, listMsg.c_str(), -1, &lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, listMsg.c_str(), -1, &lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, listMsg, lrc);
     }
 
@@ -2062,11 +2064,11 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
 
     SelectObject(hdc, res.fontSection);
     SIZE rTitleSz{};
-    GetTextExtentPoint32W(hdc, rulesTitle.c_str(), static_cast<int>(rulesTitle.size()), &rTitleSz);
+    DWriteGetTextExtent(hdc, rulesTitle.c_str(), static_cast<int>(rulesTitle.size()), &rTitleSz);
     int titleRight = std::min<int>(rulesTitleMaxR, rcRulesCard_.left + res.S(14) + rTitleSz.cx + res.S(6));
     SetTextColor(hdc, pal.textPrimary);
     RECT rtRc{ rcRulesCard_.left + res.S(14), rcRulesCard_.top, titleRight, rcRulesCard_.top + rHdrH };
-    DrawTextW(hdc, rulesTitle.c_str(), -1, &rtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DWriteDrawText(hdc, rulesTitle.c_str(), -1, &rtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, rulesTitle, rtRc);
 
     if (curGrp && rulesTitleMaxR - titleRight > res.S(56)) {
@@ -2107,30 +2109,30 @@ void ProcessProxyView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             std::wstring fullMeta = metaBase + metaFail;
             if (metaFail.empty()) {
                 SetTextColor(hdc, metaColor);
-                DrawTextW(hdc, metaBase.c_str(), -1, &dp, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(hdc, metaBase.c_str(), -1, &dp, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, metaBase, dp);
             } else {
                 RECT baseCalc{ 0, 0, 0, 0 };
                 if (!metaBase.empty()) {
-                    DrawTextW(hdc, metaBase.c_str(), -1, &baseCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                    DWriteDrawText(hdc, metaBase.c_str(), -1, &baseCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
                 }
                 int baseW = static_cast<int>(baseCalc.right - baseCalc.left);
                 RECT failCalc{ 0, 0, 0, 0 };
-                DrawTextW(hdc, metaFail.c_str(), -1, &failCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                DWriteDrawText(hdc, metaFail.c_str(), -1, &failCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
                 int failW = static_cast<int>(failCalc.right - failCalc.left);
                 int availW = std::max(0, static_cast<int>(dp.right - dp.left));
                 if (!metaBase.empty() && baseW >= availW) {
                     SetTextColor(hdc, metaColor);
-                    DrawTextW(hdc, metaBase.c_str(), -1, &dp, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    DWriteDrawText(hdc, metaBase.c_str(), -1, &dp, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 } else {
                     if (!metaBase.empty()) {
                         SetTextColor(hdc, metaColor);
                         RECT bRc{ dp.left, dp.top, dp.left + baseW, dp.bottom };
-                        DrawTextW(hdc, metaBase.c_str(), -1, &bRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        DWriteDrawText(hdc, metaBase.c_str(), -1, &bRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                     }
                     SetTextColor(hdc, pal.dangerFg);
                     RECT fRc{ dp.left + baseW, dp.top, dp.right, dp.bottom };
-                    DrawTextW(hdc, metaFail.c_str(), -1, &fRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    DWriteDrawText(hdc, metaFail.c_str(), -1, &fRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }
                 if (host_.tooltip && (baseW + failW > availW)) {
                     host_.tooltip->RegisterRect(dp, fullMeta);
@@ -2159,7 +2161,7 @@ void ProcessProxyView::PaintLiveAreaHeader(HDC hdc, Gdiplus::Graphics& g, int rH
     SelectObject(hdc, res.fontSection);
     SetTextColor(hdc, pal.textPrimary);
     RECT ltRc{ rcRulesCard_.left + res.S(14), rcRulesCard_.top, std::max<int>(rcRulesCard_.left + res.S(60), titleMaxR), rcRulesCard_.top + rHdrH };
-    DrawTextW(hdc, liveTitle.c_str(), -1, &ltRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DWriteDrawText(hdc, liveTitle.c_str(), -1, &ltRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, liveTitle, ltRc);
 
     if (rcLiveFilterDock_.right > rcLiveFilterDock_.left) {
@@ -2177,7 +2179,7 @@ void ProcessProxyView::PaintLiveAreaHeader(HDC hdc, Gdiplus::Graphics& g, int rH
             SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
             SetTextColor(hdc, active ? acc.base : pal.textSecondary);
             RECT fr{ rcLiveFilterBtns_[i].left + res.S(2), rcLiveFilterBtns_[i].top, rcLiveFilterBtns_[i].right - res.S(2), rcLiveFilterBtns_[i].bottom };
-            DrawTextW(hdc, fLbls[i].c_str(), -1, &fr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            DWriteDrawText(hdc, fLbls[i].c_str(), -1, &fr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
     }
 
@@ -2194,7 +2196,7 @@ void ProcessProxyView::PaintLiveAreaHeader(HDC hdc, Gdiplus::Graphics& g, int rH
         SelectObject(hdc, livePaused_ ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, fg);
         RECT tr{ rcLivePauseBtn_.left + res.S(24), rcLivePauseBtn_.top, rcLivePauseBtn_.right - res.S(6), rcLivePauseBtn_.bottom };
-        DrawTextW(hdc, Localization::TW(livePaused_ ? "Live.Resume" : "Live.Pause").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, Localization::TW(livePaused_ ? "Live.Resume" : "Live.Pause").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     g.DrawLine(&divPen,
@@ -3580,22 +3582,22 @@ LRESULT ProcessProxyView::OnGroupsCustomDraw(NMLVCUSTOMDRAW* cd) {
                     cntTxt = L":" + std::to_wstring(g.socksPort) + L" · " + cntTxt;
                 }
 
-                HGDIOBJ of = SelectObject(cd->nmcd.hdc, res.fontBadge);
+                HGDIOBJ of = SelectObject(cd->nmcd.hdc, res.fontMonoSmall);
                 SIZE csz{};
-                GetTextExtentPoint32W(cd->nmcd.hdc, cntTxt.c_str(), static_cast<int>(cntTxt.size()), &csz);
+                DWriteGetTextExtent(cd->nmcd.hdc, cntTxt.c_str(), static_cast<int>(cntTxt.size()), &csz);
                 int cntW = std::max<int>(res.S(28), csz.cx + res.S(8));
 
                 RECT cntRc{ std::max<LONG>(cell.left, cell.right - res.S(10) - cntW), cell.top, cell.right - res.S(10), cell.bottom };
                 COLORREF metaCol = (selected || g.socksPort > 0 || hasAct) ? (g.enabled ? acc.base : pal.textMuted) : pal.textMuted;
                 if (grpUnhealthy || hasErr) metaCol = pal.dangerFg;
                 SetTextColor(cd->nmcd.hdc, metaCol);
-                DrawTextW(cd->nmcd.hdc, cntTxt.c_str(), -1, &cntRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                DWriteDrawText(cd->nmcd.hdc, cntTxt.c_str(), -1, &cntRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
                 SelectObject(cd->nmcd.hdc, selected ? res.fontMedium : res.fontRegular);
                 SetTextColor(cd->nmcd.hdc, g.enabled ? (selected ? pal.textPrimary : pal.textBody) : pal.textMuted);
                 RECT nameRc{ cell.left + res.S(4), cell.top, cntRc.left - res.S(6), cell.bottom };
                 if (nameRc.right > nameRc.left) {
-                    DrawTextW(cd->nmcd.hdc, FormatGroupNameW(g).c_str(), -1, &nameRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    DWriteDrawText(cd->nmcd.hdc, FormatGroupNameW(g).c_str(), -1, &nameRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }
                 SelectObject(cd->nmcd.hdc, of);
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cell);
@@ -3631,13 +3633,13 @@ LRESULT ProcessProxyView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
             InflateRect(&tr, -res.S(24), -res.S(16));
             std::wstring emptyTxt = Localization::TW("Redirect.RulesEmptyGroupHint");
             RECT calcRc = tr;
-            int textH = DrawTextW(cd->nmcd.hdc, emptyTxt.c_str(), -1, &calcRc, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+            int textH = DWriteDrawText(cd->nmcd.hdc, emptyTxt.c_str(), -1, &calcRc, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
             int availH = tr.bottom - tr.top;
             if (textH > 0 && availH > textH) {
                 tr.top += (availH - textH) / 2;
                 tr.bottom = tr.top + textH;
             }
-            DrawTextW(cd->nmcd.hdc, emptyTxt.c_str(), -1, &tr, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+            DWriteDrawText(cd->nmcd.hdc, emptyTxt.c_str(), -1, &tr, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
             SelectObject(cd->nmcd.hdc, of);
             return CDRF_SKIPDEFAULT;
         }
@@ -3709,7 +3711,7 @@ LRESULT ProcessProxyView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
                 SetTextColor(cd->nmcd.hdc, effectiveOn ? pal.textPrimary : pal.textMuted);
                 RECT tr{ cell.left + res.S(29), cell.top, cell.right - res.S(8), cell.bottom };
                 if (tr.right > tr.left) {
-                    DrawTextW(cd->nmcd.hdc, Utf8ToWide(r.target).c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
+                    DWriteDrawText(cd->nmcd.hdc, Utf8ToWide(r.target).c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
                 }
                 SelectObject(cd->nmcd.hdc, of);
             } else {
@@ -3733,7 +3735,7 @@ LRESULT ProcessProxyView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
                     SetTextColor(cd->nmcd.hdc, pal.textMuted);
                     RECT tr{ icX + icPx + res.S(6), cell.top, cell.right - res.S(8), cell.bottom };
                     if (tr.right > tr.left) {
-                        DrawTextW(cd->nmcd.hdc, FormatRuleTargetDisplayW(r).c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                        DWriteDrawText(cd->nmcd.hdc, FormatRuleTargetDisplayW(r).c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     }
                     SelectObject(cd->nmcd.hdc, of);
                 }
@@ -3752,7 +3754,7 @@ LRESULT ProcessProxyView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
             SetBkMode(cd->nmcd.hdc, TRANSPARENT);
             HGDIOBJ of = SelectObject(cd->nmcd.hdc, res.fontBadge);
             SetTextColor(cd->nmcd.hdc, txtFg);
-            DrawTextW(cd->nmcd.hdc, lbl.c_str(), -1, &trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(cd->nmcd.hdc, lbl.c_str(), -1, &trc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             SelectObject(cd->nmcd.hdc, of);
             VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cell);
             return CDRF_SKIPDEFAULT;
@@ -3775,27 +3777,37 @@ LRESULT ProcessProxyView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
             int prefW = 0;
             if (!prefixTxt.empty()) {
                 RECT pCalc{ 0, 0, 0, 0 };
-                DrawTextW(cd->nmcd.hdc, prefixTxt.c_str(), -1, &pCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                DWriteDrawText(cd->nmcd.hdc, prefixTxt.c_str(), -1, &pCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
                 prefW = static_cast<int>(pCalc.right - pCalc.left);
                 COLORREF prefFg = !effectiveOn ? pal.textMuted : (tel->activeFlows > 0 ? acc.base : pal.textBody);
                 SetTextColor(cd->nmcd.hdc, prefFg);
                 if (trc.left + prefW >= trc.right) {
-                    DrawTextW(cd->nmcd.hdc, prefixTxt.c_str(), -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    DWriteDrawText(cd->nmcd.hdc, prefixTxt.c_str(), -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     SelectObject(cd->nmcd.hdc, of);
                     VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cell);
                     return CDRF_SKIPDEFAULT;
                 }
                 RECT pRc{ trc.left, trc.top, trc.left + prefW, trc.bottom };
-                DrawTextW(cd->nmcd.hdc, prefixTxt.c_str(), -1, &pRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                DWriteDrawText(cd->nmcd.hdc, prefixTxt.c_str(), -1, &pRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
             SetTextColor(cd->nmcd.hdc, pal.dangerFg);
             RECT fRc{ trc.left + prefW, trc.top, trc.right, trc.bottom };
-            DrawTextW(cd->nmcd.hdc, failTxt.c_str(), -1, &fRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(cd->nmcd.hdc, failTxt.c_str(), -1, &fRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             SelectObject(cd->nmcd.hdc, of);
             VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cell);
             return CDRF_SKIPDEFAULT;
         }
 
+        std::wstring txt;
+        switch (sub) {
+            case 1: txt = FormatRuleTargetDisplayW(r); break;
+            case 2: txt = Localization::TW(r.action == ProcessProxyRuleAction::Direct ? "Redirect.Action.Direct" : "Redirect.Action.Proxy"); break;
+            case 3: txt = FormatRuleModeW(r.matchMode); break;
+            case 4: txt = FormatRuleScopeW(r); break;
+            case 5: txt = FormatRuleTelemetryCellW(tel); break;
+            case 6: txt = FormatRuleNoteOrDiagW(r, tel); break;
+            default: break;
+        }
         COLORREF fg = effectiveOn ? pal.textBody : pal.textMuted;
         if (sub == 5 && tel) {
             if (tel->activeFlows > 0 && effectiveOn) fg = acc.base;
@@ -3803,8 +3815,10 @@ LRESULT ProcessProxyView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
         } else if (sub == 6 && tel && !tel->lastError.empty()) {
             fg = pal.dangerFg;
         }
-        VirtualListView::ApplySubItemColors(cd, rowBg, fg);
-        return CDRF_NEWFONT;
+        DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cell, txt,
+            (sub == 5) ? res.fontMonoSmall : res.fontRegular,
+            rowBg, fg, DT_LEFT, res.dpi, true, 8, 8);
+        return CDRF_SKIPDEFAULT;
     }
     return CDRF_DODEFAULT;
 }

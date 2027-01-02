@@ -1,4 +1,5 @@
 #include "HoverTooltip.h"
+#include "../DirectRender.h"
 #include "../ThemeManager.h"
 #include <commctrl.h>
 #include <uxtheme.h>
@@ -231,7 +232,7 @@ void HoverTooltip::RegisterRect(const RECT& rc, const std::wstring& fullText) {
 void HoverTooltip::RegisterIfTruncated(HDC hdc, const std::wstring& text, const RECT& rc, const std::wstring& fullOverride) {
     if (!hdc || text.empty() || rc.right <= rc.left || rc.bottom <= rc.top) return;
     RECT calcRc{ 0, 0, 0, 0 };
-    DrawTextW(hdc, text.c_str(), -1, &calcRc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    DWriteDrawText(hdc, text.c_str(), -1, &calcRc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
     int measuredW = static_cast<int>(calcRc.right - calcRc.left);
     int availW = static_cast<int>(rc.right - rc.left);
     bool truncated = (measuredW > availW);

@@ -147,7 +147,7 @@ void HideLvTooltip(LvTooltipState* st, bool resetChecked = false) {
 }
 
 void RefreshFitIfClientChanged(HWND lv, LvTooltipState* st) {
-    if (!lv || !st || !IsWindow(lv)) return;
+    if (!lv || !st || !IsWindow(lv) || !IsWindowVisible(lv)) return;
     if (st->inFitColumns || st->lastFitSpecs.empty()) return;
     RECT cli{};
     GetClientRect(lv, &cli);
@@ -217,7 +217,7 @@ LRESULT CALLBACK LvTooltipSubclassProc(
                         HGDIOBJ oldF = font ? SelectObject(hdc, font) : nullptr;
                         const std::wstring& measureStr = !dispText.empty() ? dispText : fullText;
                         RECT calcRc{ 0, 0, 0, 0 };
-                        DrawTextW(hdc, measureStr.c_str(), -1, &calcRc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+                        DWriteDrawText(hdc, measureStr.c_str(), -1, &calcRc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
                         if (oldF) SelectObject(hdc, oldF);
                         ReleaseDC(hwnd, hdc);
                         overflows = (static_cast<int>(calcRc.right - calcRc.left) > availW);
@@ -249,9 +249,19 @@ LRESULT CALLBACK LvTooltipSubclassProc(
         case WM_KILLFOCUS:
             HideLvTooltip(st, true);
             break;
-        case WM_SHOWWINDOW:
-            if (!wParam) HideLvTooltip(st, true);
-            break;
+        case WM_SHOWWINDOW: {
+            if (!wParam) {
+                HideLvTooltip(st, true);
+                break;
+            }
+            LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+            if (st) {
+                st->lastCheckedRow = -1;
+                st->lastCheckedCol = -1;
+                st->lastFittedClientW = -1;
+            }
+            return res;
+        }
         case WM_SIZE: {
             LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
             if (st) {
@@ -672,14 +682,17 @@ void VirtualListView::FitColumnsToWidth(HWND lv, const std::vector<FlexColumn>& 
             }
         }
         if (anyChanged) {
-            SendMessageW(lv, WM_SETREDRAW, FALSE, 0);
+            bool visible = (IsWindowVisible(lv) != FALSE);
+            if (visible) SendMessageW(lv, WM_SETREDRAW, FALSE, 0);
             for (size_t i = 0; i < n; ++i) {
                 if (ListView_GetColumnWidth(lv, static_cast<int>(i)) != widths[i]) {
                     ListView_SetColumnWidth(lv, static_cast<int>(i), widths[i]);
                 }
             }
-            SendMessageW(lv, WM_SETREDRAW, TRUE, 0);
-            RedrawWindow(lv, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            if (visible) {
+                SendMessageW(lv, WM_SETREDRAW, TRUE, 0);
+                RedrawWindow(lv, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            }
         }
 
         RECT cliAfter{};
@@ -755,10 +768,12 @@ void VirtualListView::SyncCountAndSelection(
     const std::vector<std::string>& oldKeys,
     const std::vector<std::string>& newKeys,
     bool& suppressNotify,
-    const std::string& explicitSelectKey) {
+    const std::string& explicitSelectKey,
+    bool forceResetScroll) {
     if (!lv || !IsWindow(lv)) return;
 
-    int oldSelIdx = ListView_GetNextItem(lv, -1, LVNI_SELECTED);
+    int oldCount = ListView_GetItemCount(lv);
+    int oldSelIdx = forceResetScroll ? -1 : ListView_GetNextItem(lv, -1, LVNI_SELECTED);
     std::string selectKey = explicitSelectKey;
     if (selectKey.empty() && oldSelIdx >= 0 && oldSelIdx < static_cast<int>(oldKeys.size())) {
         selectKey = oldKeys[static_cast<size_t>(oldSelIdx)];
@@ -776,33 +791,44 @@ void VirtualListView::SyncCountAndSelection(
 
     bool prevSuppress = suppressNotify;
     suppressNotify = true;
+    int prevSelected = ListView_GetNextItem(lv, -1, LVNI_SELECTED);
     int topIdx = ListView_GetTopIndex(lv);
     int perPage = std::max(1, ListView_GetCountPerPage(lv));
-    bool keepScroll = (newCount > 0 && topIdx < newCount);
+    bool keepScroll = !forceResetScroll && (oldCount > 0) && (newCount > 0) && (topIdx < newCount);
     DWORD countFlags = keepScroll ? (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) : 0;
     ListView_SetItemCountEx(lv, newCount, countFlags);
     if (newCount > 0) {
-        int afterTop = ListView_GetTopIndex(lv);
-        if (topIdx >= newCount || afterTop >= newCount || newCount <= perPage) {
-            if (afterTop > 0) {
-                ListView_EnsureVisible(lv, 0, FALSE);
-            }
-        } else if (topIdx > 0 && (topIdx + perPage) > newCount) {
-            ListView_EnsureVisible(lv, newCount - 1, FALSE);
-            if (ListView_GetTopIndex(lv) + perPage > newCount) {
-                ListView_EnsureVisible(lv, std::max(0, newCount - perPage), FALSE);
+        if (forceResetScroll || oldCount == 0) {
+            ListView_EnsureVisible(lv, 0, FALSE);
+        } else {
+            int afterTop = ListView_GetTopIndex(lv);
+            if (topIdx >= newCount || afterTop >= newCount || newCount <= perPage) {
+                if (afterTop > 0) {
+                    ListView_EnsureVisible(lv, 0, FALSE);
+                }
+            } else if (topIdx > 0 && (topIdx + perPage) > newCount) {
+                ListView_EnsureVisible(lv, newCount - 1, FALSE);
+                if (ListView_GetTopIndex(lv) + perPage > newCount) {
+                    ListView_EnsureVisible(lv, std::max(0, newCount - perPage), FALSE);
+                }
             }
         }
     }
 
-    if (oldSelIdx >= 0 && oldSelIdx != newSelIdx && oldSelIdx < newCount) {
-        ListView_SetItemState(lv, oldSelIdx, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    if (prevSelected >= 0 && prevSelected != newSelIdx && prevSelected < newCount) {
+        ListView_SetItemState(lv, prevSelected, 0, LVIS_SELECTED | LVIS_FOCUSED);
     }
     if (newSelIdx >= 0) {
         ListView_SetItemState(lv, newSelIdx, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     }
     suppressNotify = prevSuppress;
-    InvalidateRect(lv, nullptr, FALSE);
+    if (IsWindowVisible(lv)) {
+        if (newCount > 0 && (oldCount == 0 || forceResetScroll)) {
+            int lastRedraw = std::min(newCount - 1, std::max(perPage + 2, 32));
+            ListView_RedrawItems(lv, 0, lastRedraw);
+        }
+        InvalidateRect(lv, nullptr, (oldCount == 0 && newCount > 0) || forceResetScroll ? TRUE : FALSE);
+    }
 }
 
 void VirtualListView::DrawRowBottomHairline(HDC hdc, const RECT& rc) {
@@ -855,8 +881,8 @@ void VirtualListView::FillEmptyAreaPostPaint(HWND lv, NMLVCUSTOMDRAW* cd) {
     int emptyTop = topY;
     if (count > 0) {
         RECT lastRc{};
-        if (ListView_GetItemRect(lv, count - 1, &lastRc, LVIR_BOUNDS)) {
-            emptyTop = std::max<int>(topY, lastRc.bottom);
+        if (ListView_GetItemRect(lv, count - 1, &lastRc, LVIR_BOUNDS) && lastRc.bottom > lastRc.top) {
+            emptyTop = (lastRc.bottom <= topY) ? cli.bottom : lastRc.bottom;
         } else {
             emptyTop = cli.bottom;
         }

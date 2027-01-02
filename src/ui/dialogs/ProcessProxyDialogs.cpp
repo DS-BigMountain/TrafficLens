@@ -527,7 +527,7 @@ bool ShowRunningProcessPickerDialog(
     HGDIOBJ btnOldF = btnDc ? SelectObject(btnDc, st.res.fontSmall) : nullptr;
     auto measureSmallBtn = [&](const std::wstring& s, int minW) {
         SIZE sz{ minW, S(16) };
-        if (btnDc) GetTextExtentPoint32W(btnDc, s.c_str(), static_cast<int>(s.size()), &sz);
+        if (btnDc) DWriteGetTextExtent(btnDc, s.c_str(), static_cast<int>(s.size()), &sz);
         return std::max<int>(minW, static_cast<int>(sz.cx) + S(26));
     };
     int bw1 = measureSmallBtn(txtUseName, S(136));

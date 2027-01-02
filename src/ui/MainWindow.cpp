@@ -148,7 +148,15 @@ void MainWindow::EnsureBackBuffer(HDC refDc, int w, int h) {
     int allocH = ((h + 255) / 256) * 256;
     backDc_ = CreateCompatibleDC(refDc);
     if (!backDc_) return;
-    backBmp_ = CreateCompatibleBitmap(refDc, allocW, allocH);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = allocW;
+    bmi.bmiHeader.biHeight = -allocH;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    backBmp_ = CreateDIBSection(refDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
     if (!backBmp_) {
         DeleteDC(backDc_);
         backDc_ = nullptr;
@@ -189,7 +197,7 @@ void MainWindow::RebuildRowHeightImageList() {
         ImageList_Destroy(rowHeightImgList_);
         rowHeightImgList_ = nullptr;
     }
-    rowHeightImgList_ = ImageList_Create(1, res_.S(34), ILC_COLOR32, 1, 1);
+    rowHeightImgList_ = ImageList_Create(1, res_.S(36), ILC_COLOR32, 1, 1);
 }
 
 bool MainWindow::CreateAndShow(bool backgroundSmoke) {
@@ -395,6 +403,10 @@ bool MainWindow::CreateAndShow(bool backgroundSmoke) {
     }
     windowReady_ = true;
     CaptureNormalRect();
+    if (!backgroundSmoke && pendingLiveTick_) {
+        pendingLiveTick_ = false;
+        RefreshLiveTick();
+    }
     return true;
 }
 
@@ -648,7 +660,7 @@ void MainWindow::LayoutAll() {
         SelectObject(hdc, res_.fontTitle);
         std::wstring titleTxt = Localization::TW(kNavKeys[std::clamp(state_.activeNav, NavIndex::Overview, NavIndex::Settings)]);
         SIZE tsz{};
-        if (GetTextExtentPoint32W(hdc, titleTxt.c_str(), static_cast<int>(titleTxt.size()), &tsz)) {
+        if (DWriteGetTextExtent(hdc, titleTxt.c_str(), static_cast<int>(titleTxt.size()), &tsz)) {
             titleNaturalW = static_cast<int>(tsz.cx);
         }
         SelectObject(hdc, res_.fontSmall);
@@ -674,7 +686,7 @@ void MainWindow::LayoutAll() {
                 lbl = FormatShortDateW(state_.customStart) + L"-" + FormatShortDateW(state_.customEnd);
             }
             SIZE sz{ res_.S(40), res_.S(16) };
-            if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
+            if (hdc) DWriteGetTextExtent(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
             rangeTextW[i] = static_cast<int>(sz.cx);
             rangeW[i] = std::max(res_.S(44), rangeTextW[i] + res_.S(18));
             rangeTotalW += rangeW[i] + (i > 0 ? segGap : 0);
@@ -826,6 +838,8 @@ void MainWindow::SwitchNav(int nav) {
     }
     if (target == NavIndex::Overview && overviewView_) {
         overviewView_->RefreshLive();
+    } else if (target == NavIndex::Live && liveView_) {
+        liveView_->RefreshLive(false);
     } else if (target == NavIndex::Watchlist && watchlistView_) {
         watchlistView_->RefreshLive();
     }
@@ -954,7 +968,7 @@ void MainWindow::RefreshAppearance(bool langChanged, bool themeChanged) {
         nextRes.Init(res_.rawDpi, pal.bgCanvas, pal.bgSurface, pal.bgSurfaceAlt, pal.bgMuted);
         res_.Swap(nextRes);
         oldImgList = rowHeightImgList_;
-        rowHeightImgList_ = ImageList_Create(1, res_.S(34), ILC_COLOR32, 1, 1);
+        rowHeightImgList_ = ImageList_Create(1, res_.S(36), ILC_COLOR32, 1, 1);
         host_.rowHeightImgList = rowHeightImgList_;
         iconService_.SetIconSizePx(res_.S(16));
     } else {
@@ -1073,19 +1087,19 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, active ? res_.fontMedium : res_.fontRegular);
         SetTextColor(hdc, fg);
         std::wstring navLbl = Localization::TW(kNavKeys[i]);
-        RECT tr = { r.left + res_.S(14), r.top, r.right - res_.S(36), r.bottom };
-        DrawTextW(hdc, navLbl.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        RECT tr = { r.left + res_.S(14), r.top, r.right - res_.S(38), r.bottom };
+        DWriteDrawText(hdc, navLbl.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         hoverTooltip_.RegisterIfTruncated(hdc, navLbl, tr);
 
         // 实时流量导航项右侧显示当前活跃连接数微标
         if (i == NavIndex::Live && liveSummary_.activeConnections > 0) {
-            SelectObject(hdc, res_.fontBadge);
+            SelectObject(hdc, res_.fontMonoSmall);
             SetTextColor(hdc, active ? acc.base : pal.textMuted);
             std::wstring cnt = std::to_wstring(liveSummary_.activeConnections);
-            RECT cr = { r.right - res_.S(36), r.top, r.right - res_.S(10), r.bottom };
-            DrawTextW(hdc, cnt.c_str(), -1, &cr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            RECT cr = { r.right - res_.S(38), r.top, r.right - res_.S(10), r.bottom };
+            DWriteDrawText(hdc, cnt.c_str(), -1, &cr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         } else if (i == NavIndex::ProcessProxy && processProxyStats_.state != ProcessProxyState::Stopped) {
-            SelectObject(hdc, res_.fontBadge);
+            SelectObject(hdc, res_.fontMonoSmall);
             int totalAct = processProxyStats_.activeTcpFlows + processProxyStats_.activeUdpSessions;
             COLORREF badgeCol = pal.successFg;
             std::wstring badge;
@@ -1118,7 +1132,7 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
             if (!badge.empty()) {
                 SetTextColor(hdc, badgeCol);
                 RECT cr = { r.right - res_.S(44), r.top, r.right - res_.S(10), r.bottom };
-                DrawTextW(hdc, badge.c_str(), -1, &cr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                DWriteDrawText(hdc, badge.c_str(), -1, &cr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
         }
     }
@@ -1129,24 +1143,24 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
     float div2Y = static_cast<float>(rcLiveFooter_.top - res_.S(5));
     g.DrawLine(&sepPen, static_cast<float>(res_.S(12)), div2Y, static_cast<float>(rcSidebar_.right - res_.S(12)), div2Y);
 
-    // 常驻实时速率底座（统一 10pt 字号：下载加粗黑，上传细体灰，不与代理/直连蓝绿色冲突）
+    // 常驻实时速率底座
     DrawRoundRectAA(g, rcLiveFooter_, res_.Sf(6.0f), ToGpColor(pal.bgSurfaceAlt), ToGpColor(pal.borderSubtle), 1.0f);
     int midLiveY = (rcLiveFooter_.top + rcLiveFooter_.bottom) / 2;
-    SelectObject(hdc, res_.fontMedium);
+    SelectObject(hdc, res_.fontMonoMedium);
     SetTextColor(hdc, pal.textPrimary);
-    std::wstring dn = L"↓  " + FormatRateW(liveSummary_.liveDownloadBps);
+    std::wstring dn = L"↓ " + FormatRateW(liveSummary_.liveDownloadBps);
     RECT drc = { rcLiveFooter_.left + res_.S(10), rcLiveFooter_.top + res_.S(4), rcLiveFooter_.right - res_.S(10), midLiveY };
-    DrawTextW(hdc, dn.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DWriteDrawText(hdc, dn.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     hoverTooltip_.RegisterIfTruncated(hdc, dn, drc);
 
-    SelectObject(hdc, res_.fontRegular);
+    SelectObject(hdc, res_.fontMonoSmall);
     SetTextColor(hdc, pal.textSecondary);
-    std::wstring up = L"↑  " + FormatRateW(liveSummary_.liveUploadBps);
+    std::wstring up = L"↑ " + FormatRateW(liveSummary_.liveUploadBps);
     RECT urc = { rcLiveFooter_.left + res_.S(10), midLiveY, rcLiveFooter_.right - res_.S(10), rcLiveFooter_.bottom - res_.S(4) };
-    DrawTextW(hdc, up.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DWriteDrawText(hdc, up.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     hoverTooltip_.RegisterIfTruncated(hdc, up, urc);
 
-    // 底部可点击探针状态底座（无彩色圆点，纯克制文字层级）
+    // 底部可点击探针状态底座
     DrawRoundRectAA(g, rcProbeFooter_, res_.Sf(6.0f),
         ToGpColor(hoveredProbe_ ? pal.bgHover : pal.bgSurface),
         ToGpColor(hoveredProbe_ ? pal.borderStrong : pal.borderSubtle), 1.0f);
@@ -1172,12 +1186,12 @@ void MainWindow::PaintSidebar(HDC hdc, Gdiplus::Graphics& g) {
     SelectObject(hdc, res_.fontSmall);
     SetTextColor(hdc, line1Err ? pal.dangerFg : pal.textPrimary);
     RECT p1 = { rcProbeFooter_.left + res_.S(10), rcProbeFooter_.top + res_.S(4), rcProbeFooter_.right - res_.S(20), midProbeY };
-    DrawTextW(hdc, line1.c_str(), -1, &p1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DWriteDrawText(hdc, line1.c_str(), -1, &p1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     hoverTooltip_.RegisterIfTruncated(hdc, line1, p1);
 
     SetTextColor(hdc, line2Err ? pal.dangerFg : pal.textSecondary);
     RECT p2 = { rcProbeFooter_.left + res_.S(10), midProbeY, rcProbeFooter_.right - res_.S(20), rcProbeFooter_.bottom - res_.S(4) };
-    DrawTextW(hdc, line2.c_str(), -1, &p2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DWriteDrawText(hdc, line2.c_str(), -1, &p2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     hoverTooltip_.RegisterIfTruncated(hdc, line2, p2);
 
     DrawVectorIcon(g, VectorIconId::ChevronRight,
@@ -1208,7 +1222,7 @@ void MainWindow::PaintContextHeader(HDC hdc, Gdiplus::Graphics& g) {
     SetTextColor(hdc, pal.textPrimary);
     std::wstring title = Localization::TW(kNavKeys[std::clamp(state_.activeNav, NavIndex::Overview, NavIndex::Settings)]);
     RECT tr = { rcHeader_.left + padX, rcHeader_.top + res_.S(4), std::max<int>(rcHeader_.left + padX, titleRight), rcHeader_.bottom };
-    DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DWriteDrawText(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     hoverTooltip_.RegisterIfTruncated(hdc, title, tr);
 
     // 时间分段槽（总览 / 审计 / 监控规则页）
@@ -1229,7 +1243,7 @@ void MainWindow::PaintContextHeader(HDC hdc, Gdiplus::Graphics& g) {
                 lbl = FormatShortDateW(state_.customStart) + L"-" + FormatShortDateW(state_.customEnd);
             }
             RECT rr = rcRangeBtns_[i];
-            DrawTextW(hdc, lbl.c_str(), -1, &rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, lbl.c_str(), -1, &rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             hoverTooltip_.RegisterIfTruncated(hdc, lbl, rr);
         }
     }
@@ -1261,23 +1275,23 @@ void MainWindow::PaintLiveHeroCard(HDC hdc, Gdiplus::Graphics& g) {
     bool compact = (cardH < res_.S(94));
     int pad = res_.S(compact ? 10 : 12);
     int splitX = rcLiveSpark_.left - res_.S(8);
-    int hdrTop = rcLiveHero_.top + res_.S(compact ? 6 : 8);
-    int hdrBot = rcLiveHero_.top + res_.S(compact ? 24 : 28);
+    int hdrTop = rcLiveHero_.top + res_.S(compact ? 6 : 7);
+    int hdrBot = rcLiveHero_.top + res_.S(compact ? 25 : 30);
 
     HGDIOBJ oldF = SelectObject(hdc, res_.fontSection);
     SetTextColor(hdc, pal.textPrimary);
     std::wstring title = Localization::TW("Overview.LiveBandwidth");
     SIZE tsz{};
-    GetTextExtentPoint32W(hdc, title.c_str(), static_cast<int>(title.size()), &tsz);
+    DWriteGetTextExtent(hdc, title.c_str(), static_cast<int>(title.size()), &tsz);
     RECT tr = { rcLiveHero_.left + pad, hdrTop, std::min<int>(rcLiveHero_.right - pad, rcLiveHero_.left + pad + tsz.cx + res_.S(6)), hdrBot };
-    DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DWriteDrawText(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     SelectObject(hdc, res_.fontSmall);
     SetTextColor(hdc, pal.textMuted);
     std::wstring activeTxt = Localization::F1W("Overview.ActiveBadge", std::to_wstring(liveSummary_.activeConnections));
     RECT ar = { tr.right + res_.S(6), hdrTop + res_.S(1), rcLiveHero_.right - pad, hdrBot };
     if (ar.right > ar.left + res_.S(16)) {
-        DrawTextW(hdc, activeTxt.c_str(), -1, &ar, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, activeTxt.c_str(), -1, &ar, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         hoverTooltip_.RegisterIfTruncated(hdc, activeTxt, ar);
     }
 
@@ -1285,14 +1299,14 @@ void MainWindow::PaintLiveHeroCard(HDC hdc, Gdiplus::Graphics& g) {
     SetTextColor(hdc, pal.textPrimary);
     std::wstring dnTxt = L"↓ " + FormatRateW(liveSummary_.liveDownloadBps);
     RECT drc = { rcLiveHero_.left + pad, rcLiveHero_.top + res_.S(compact ? 27 : 33), splitX - res_.S(4), rcLiveHero_.top + res_.S(compact ? 55 : 67) };
-    DrawTextW(hdc, dnTxt.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DWriteDrawText(hdc, dnTxt.c_str(), -1, &drc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     hoverTooltip_.RegisterIfTruncated(hdc, dnTxt, drc);
 
-    SelectObject(hdc, res_.fontRegular);
+    SelectObject(hdc, res_.fontMonoSmall);
     SetTextColor(hdc, pal.textSecondary);
     std::wstring upTxt = L"↑ " + FormatRateW(liveSummary_.liveUploadBps);
     RECT urc = { rcLiveHero_.left + pad, rcLiveHero_.bottom - res_.S(compact ? 24 : 30), splitX - res_.S(4), rcLiveHero_.bottom - res_.S(compact ? 5 : 8) };
-    DrawTextW(hdc, upTxt.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DWriteDrawText(hdc, upTxt.c_str(), -1, &urc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     hoverTooltip_.RegisterIfTruncated(hdc, upTxt, urc);
 
     Gdiplus::Pen divPen(ToGpColor(pal.hairline), 1.0f);
@@ -2356,7 +2370,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             res_.Swap(nextRes);
 
             HIMAGELIST oldImgList = rowHeightImgList_;
-            rowHeightImgList_ = ImageList_Create(1, res_.S(34), ILC_COLOR32, 1, 1);
+            rowHeightImgList_ = ImageList_Create(1, res_.S(36), ILC_COLOR32, 1, 1);
             host_.rowHeightImgList = rowHeightImgList_;
             iconService_.SetIconSizePx(res_.S(16));
 

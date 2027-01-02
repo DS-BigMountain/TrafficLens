@@ -269,7 +269,7 @@ void ShowRuleBuilderDialog(
         for (auto& cs : chipSpecs) {
             std::wstring lbl = Localization::TW(cs.key);
             SIZE sz{ cs.minW, S(16) };
-            if (measDc) GetTextExtentPoint32W(measDc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
+            if (measDc) DWriteGetTextExtent(measDc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
             cs.w = std::max<int>(cs.minW, static_cast<int>(sz.cx) + S(24));
             if (cx > pad && cx + cs.w > clientW - pad) {
                 ++curRow;

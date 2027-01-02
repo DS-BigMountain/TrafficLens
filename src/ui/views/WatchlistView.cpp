@@ -313,7 +313,7 @@ void WatchlistView::Layout(const RECT& rc) {
             { 0.22, res.S(102), 0 },          // Rule Name
             { 0.24, res.S(112), 0 },          // Condition
             { 0.08, res.S(72),  res.S(130) }, // Alert
-            { 0.00, res.S(46),  res.S(46) },  // Active count (fixed)
+            { 0.00, res.S(56),  res.S(56) },  // Active count (fixed)
             { 0.09, res.S(80),  res.S(120) }, // Down Rate
             { 0.09, res.S(80),  res.S(118) }, // Up Rate
             { 0.10, res.S(82),  res.S(124) }, // Period Total
@@ -338,7 +338,7 @@ void WatchlistView::Layout(const RECT& rc) {
         auto measureModeW = [&](const char* key) {
             std::wstring txt = Localization::TW(key);
             SIZE sz{ res.S(64), res.S(14) };
-            if (hdc) GetTextExtentPoint32W(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
+            if (hdc) DWriteGetTextExtent(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
             return static_cast<int>(sz.cx) + res.S(20);
         };
         modeW = std::max<int>(res.S(74), std::max(measureModeW("Watch.DetailHistory"), measureModeW("Watch.DetailLive")));
@@ -847,7 +847,7 @@ void WatchlistView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         : (rcRulesCard_.right - pad);
     RECT rTitle = { rcRulesCard_.left + pad, rcRulesCard_.top, rTitleMaxR, rcRulesCard_.top + hdrH };
     std::wstring rulesTitle = Localization::TW("Watch.RulesTitle");
-    DrawTextW(hdc, rulesTitle.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DWriteDrawText(hdc, rulesTitle.c_str(), -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, rulesTitle, rTitle);
 
     // 明细卡片头部
@@ -857,7 +857,7 @@ void WatchlistView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         ? Localization::F1W("Watch.DetailSelected", Utf8ToWide(CompiledWatchRule::LocalizedDisplayName(sel->rule)))
         : Localization::TW("Watch.DetailEmpty");
     RECT dRect = { rcDetailCard_.left + pad, rcDetailCard_.top, rcModeHist_.left - res.S(10), rcDetailCard_.top + hdrH };
-    DrawTextW(hdc, dTitle.c_str(), -1, &dRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DWriteDrawText(hdc, dTitle.c_str(), -1, &dRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, dTitle, dRect);
 
     // 历史明细 / 实时活跃 分段槽
@@ -872,7 +872,7 @@ void WatchlistView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, active ? acc.base : pal.textSecondary);
         RECT tr = r;
-        DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DWriteDrawText(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     };
     drawMode(rcModeHist_, Localization::TW("Watch.DetailHistory"), !host_.state->watchDetailLiveMode, hoveredDetailMode_ == 0);
     drawMode(rcModeLive_, Localization::TW("Watch.DetailLive"), host_.state->watchDetailLiveMode, hoveredDetailMode_ == 1);
@@ -1214,29 +1214,39 @@ LRESULT WatchlistView::OnRulesCustomDraw(NMLVCUSTOMDRAW* cd) {
                 return CDRF_SKIPDEFAULT;
             }
             if (r.rule.enabled && (cd->iSubItem == 5 || cd->iSubItem == 6)) {
-                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                 bool isDown = (cd->iSubItem == 5);
                 int64_t rate = isDown ? r.liveDownloadBps : r.liveUploadBps;
                 std::wstring txt = rate > 0 ? FormatRateW(rate) : L"-";
-                HFONT useFont = (isDown && rate > 0) ? host_.res->fontMedium : host_.res->fontRegular;
+                HFONT useFont = (isDown && rate > 0) ? host_.res->fontMonoMedium : host_.res->fontMono;
                 COLORREF fg = (rate <= 0) ? pal.textMuted : (isDown ? pal.textPrimary : pal.textSecondary);
-                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, useFont);
-                SetBkMode(cd->nmcd.hdc, TRANSPARENT);
-                SetTextColor(cd->nmcd.hdc, fg);
-                RECT tr = cellRc;
-                tr.left += host_.res->S(6);
-                tr.right -= host_.res->S(6);
-                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                SelectObject(cd->nmcd.hdc, oldF);
-                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, txt, useFont, bg, fg, DT_RIGHT, host_.res->dpi, true, 6, 8);
                 return CDRF_SKIPDEFAULT;
             }
-            COLORREF fg = pal.textBody;
-            if (!r.rule.enabled) fg = pal.textMuted;
-            else if (alerting && cd->iSubItem == 3) fg = pal.dangerFg;
-            else if (cd->iSubItem == 1) fg = pal.textPrimary;
-            VirtualListView::ApplySubItemColors(cd, bg, fg);
-            return CDRF_NEWFONT;
+            {
+                std::wstring txt;
+                UINT align = DT_LEFT;
+                HFONT useFont = host_.res->fontRegular;
+                switch (cd->iSubItem) {
+                    case 1: txt = Utf8ToWide(CompiledWatchRule::LocalizedDisplayName(r.rule)); useFont = host_.res->fontMedium; break;
+                    case 2: txt = Utf8ToWide(r.TargetSummary()); break;
+                    case 3: txt = FormatAlertSpec(r.rule); break;
+                    case 4: txt = std::to_wstring(r.activeMatchCount); align = DT_RIGHT; useFont = host_.res->fontMonoSmall; break;
+                    case 5: txt = r.liveDownloadBps > 0 ? FormatRateW(r.liveDownloadBps) : L"-"; align = DT_RIGHT; useFont = host_.res->fontMono; break;
+                    case 6: txt = r.liveUploadBps > 0 ? FormatRateW(r.liveUploadBps) : L"-"; align = DT_RIGHT; useFont = host_.res->fontMono; break;
+                    case 7: txt = FormatBytesW(r.TotalBytes()); align = DT_RIGHT; useFont = host_.res->fontMono; break;
+                    case 8: txt = FormatSharePercentW(r.sharePercent); align = DT_RIGHT; useFont = host_.res->fontMonoSmall; break;
+                    case 9: txt = FormatBytesW(r.downloadBytes); align = DT_RIGHT; useFont = host_.res->fontMono; break;
+                    case 10: txt = FormatBytesW(r.uploadBytes); align = DT_RIGHT; useFont = host_.res->fontMono; break;
+                    default: break;
+                }
+                COLORREF fg = pal.textBody;
+                if (!r.rule.enabled) fg = pal.textMuted;
+                else if (alerting && cd->iSubItem == 3) fg = pal.dangerFg;
+                else if (cd->iSubItem == 1) fg = pal.textPrimary;
+                else if (cd->iSubItem == 8 || cd->iSubItem == 10) fg = pal.textSecondary;
+                DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, txt, useFont, bg, fg, align, host_.res->dpi, true, 8, 8);
+                return CDRF_SKIPDEFAULT;
+            }
         }
         default:
             return CDRF_DODEFAULT;
@@ -1289,26 +1299,47 @@ LRESULT WatchlistView::OnDetailCustomDraw(NMLVCUSTOMDRAW* cd) {
                 return CDRF_SKIPDEFAULT;
             }
             if (host_.state->watchDetailLiveMode && (cd->iSubItem == 7 || cd->iSubItem == 8)) {
-                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                 bool isDown = (cd->iSubItem == 7);
                 int64_t rate = isDown ? downR : upR;
                 std::wstring txt = rate > 0 ? FormatRateW(rate) : L"-";
-                HFONT useFont = (isDown && rate > 0) ? host_.res->fontMedium : host_.res->fontRegular;
+                HFONT useFont = (isDown && rate > 0) ? host_.res->fontMonoMedium : host_.res->fontMono;
                 COLORREF fg = (rate <= 0) ? pal.textMuted : (isDown ? pal.textPrimary : pal.textSecondary);
-                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, useFont);
-                SetBkMode(cd->nmcd.hdc, TRANSPARENT);
-                SetTextColor(cd->nmcd.hdc, fg);
-                RECT tr = cellRc;
-                tr.left += host_.res->S(6);
-                tr.right -= host_.res->S(6);
-                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                SelectObject(cd->nmcd.hdc, oldF);
-                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, txt, useFont, bg, fg, DT_RIGHT, host_.res->dpi, true, 6, 8);
                 return CDRF_SKIPDEFAULT;
             }
-            COLORREF fg = pal.textBody;
-            VirtualListView::ApplySubItemColors(cd, bg, fg);
-            return CDRF_NEWFONT;
+            {
+                std::wstring txt;
+                UINT align = DT_LEFT;
+                HFONT useFont = host_.res->fontRegular;
+                COLORREF fg = pal.textBody;
+                if (host_.state->watchDetailLiveMode) {
+                    const auto& c = filteredLiveFlows_[idx];
+                    switch (cd->iSubItem) {
+                        case 2: txt = Utf8ToWide(c.host.empty() ? "-" : c.host); break;
+                        case 3: txt = Utf8ToWide(c.EndpointDisplay()); useFont = host_.res->fontMonoSmall; break;
+                        case 4: txt = Utf8ToWide(c.protocol); align = DT_CENTER; useFont = host_.res->fontMonoSmall; fg = pal.textSecondary; break;
+                        case 5: txt = Utf8ToWide(c.rule.empty() ? "-" : c.rule); break;
+                        case 6: txt = Utf8ToWide(c.outbound); break;
+                        case 9: txt = FormatBytesW(c.TotalBytes()); align = DT_RIGHT; useFont = host_.res->fontMono; break;
+                        default: break;
+                    }
+                } else {
+                    const auto& f = filteredHistoryFlows_[idx];
+                    switch (cd->iSubItem) {
+                        case 2: txt = Utf8ToWide(f.host.empty() ? "-" : f.host); break;
+                        case 3: txt = Utf8ToWide(f.EndpointText()); useFont = host_.res->fontMonoSmall; break;
+                        case 4: txt = Utf8ToWide(f.protocol); align = DT_CENTER; useFont = host_.res->fontMonoSmall; fg = pal.textSecondary; break;
+                        case 5: txt = Utf8ToWide(f.rule.empty() ? "-" : f.rule); break;
+                        case 6: txt = Utf8ToWide(f.outbound); break;
+                        case 7: txt = FormatBytesW(f.TotalBytes()); align = DT_RIGHT; useFont = host_.res->fontMono; break;
+                        case 8: txt = FormatBytesW(f.downloadBytes); align = DT_RIGHT; useFont = host_.res->fontMonoMedium; fg = pal.textPrimary; break;
+                        case 9: txt = FormatBytesW(f.uploadBytes); align = DT_RIGHT; useFont = host_.res->fontMono; fg = pal.textSecondary; break;
+                        default: break;
+                    }
+                }
+                DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, txt, useFont, bg, fg, align, host_.res->dpi, true, 8, 8);
+                return CDRF_SKIPDEFAULT;
+            }
         }
         default:
             return CDRF_DODEFAULT;

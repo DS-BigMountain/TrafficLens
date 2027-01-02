@@ -134,29 +134,29 @@ void KpiScopeStrip::Paint(HDC hdc, Gdiplus::Graphics& g, const UiResources& res,
         bool showUp = (s.upBytes >= 0);
         std::wstring dnStr = showDown ? (L"↓ " + FormatBytesW(s.downBytes)) : std::wstring{};
         std::wstring upStr = showUp ? (L"↑ " + FormatBytesW(s.upBytes)) : std::wstring{};
-        HGDIOBJ oldF = SelectObject(hdc, res.fontSmallBold);
+        HGDIOBJ oldF = SelectObject(hdc, res.fontMonoSmall);
         int dnW = 0;
         if (showDown) {
             RECT dnCalc{ 0, 0, 0, 0 };
-            DrawTextW(hdc, dnStr.c_str(), -1, &dnCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            DWriteDrawText(hdc, dnStr.c_str(), -1, &dnCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
             dnW = static_cast<int>(dnCalc.right - dnCalc.left);
         }
 
         int upW = 0;
         if (showUp) {
-            SelectObject(hdc, res.fontSmall);
+            SelectObject(hdc, res.fontMonoSmall);
             RECT upCalc{ 0, 0, 0, 0 };
-            DrawTextW(hdc, upStr.c_str(), -1, &upCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            DWriteDrawText(hdc, upStr.c_str(), -1, &upCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
             upW = static_cast<int>(upCalc.right - upCalc.left);
         }
 
         bool singleLineSub = compactSlot || !(showDown && showUp) || (dnW + res.S(8) + upW <= innerW);
 
-        SelectObject(hdc, res.fontBadge);
+        SelectObject(hdc, res.fontMonoSmall);
         std::wstring pctTxt = FormatSharePercentW(s.sharePct);
         RECT pctCalc{ 0, 0, 0, 0 };
-        DrawTextW(hdc, pctTxt.c_str(), -1, &pctCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        int pctReserve = std::min<int>(res.S(58), std::max<int>(res.S(38), static_cast<int>(pctCalc.right - pctCalc.left) + res.S(6)));
+        DWriteDrawText(hdc, pctTxt.c_str(), -1, &pctCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        int pctReserve = std::min<int>(res.S(60), std::max<int>(res.S(40), static_cast<int>(pctCalc.right - pctCalc.left) + res.S(6)));
 
         int hdrTop = s.rect.top + res.S(compactSlot ? 7 : (singleLineSub ? 10 : 7));
         int hdrBot = s.rect.top + res.S(compactSlot ? 24 : (singleLineSub ? 28 : 24));
@@ -164,13 +164,13 @@ void KpiScopeStrip::Paint(HDC hdc, Gdiplus::Graphics& g, const UiResources& res,
         SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, active ? accentCol : pal.textSecondary);
         RECT tr = { s.rect.left + pad, hdrTop, std::max<LONG>(s.rect.left + pad, s.rect.right - pad - pctReserve), hdrBot };
-        DrawTextW(hdc, s.title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, s.title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (tooltip) tooltip->RegisterIfTruncated(hdc, s.title, tr);
 
-        SelectObject(hdc, res.fontBadge);
+        SelectObject(hdc, res.fontMonoSmall);
         SetTextColor(hdc, active ? pal.textPrimary : pal.textMuted);
         RECT pr = { s.rect.right - pad - pctReserve, hdrTop, s.rect.right - pad, hdrBot };
-        DrawTextW(hdc, pctTxt.c_str(), -1, &pr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, pctTxt.c_str(), -1, &pr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         SelectObject(hdc, res.fontKpiSm);
         SetTextColor(hdc, pal.textPrimary);
@@ -178,38 +178,38 @@ void KpiScopeStrip::Paint(HDC hdc, Gdiplus::Graphics& g, const UiResources& res,
         int valTop = s.rect.top + res.S(compactSlot ? 26 : (singleLineSub ? 32 : 25));
         int valBot = s.rect.top + res.S(compactSlot ? 56 : (singleLineSub ? 66 : 56));
         RECT vr = { s.rect.left + pad, valTop, s.rect.right - pad, valBot };
-        DrawTextW(hdc, valTxt.c_str(), -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, valTxt.c_str(), -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (tooltip) tooltip->RegisterIfTruncated(hdc, valTxt, vr);
 
         if (singleLineSub) {
             int subY1 = s.rect.bottom - res.S(compactSlot ? 23 : 28);
             int subY2 = s.rect.bottom - res.S(compactSlot ? 5 : 8);
             if (showDown && showUp) {
-                SelectObject(hdc, res.fontSmallBold);
+                SelectObject(hdc, res.fontMonoSmall);
                 int dnEnd = std::min<int>(s.rect.left + pad + dnW + res.S(2), s.rect.right - pad);
                 RECT dr = { s.rect.left + pad, subY1, dnEnd, subY2 };
                 SetTextColor(hdc, pal.textPrimary);
-                DrawTextW(hdc, dnStr.c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(hdc, dnStr.c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 if (tooltip) tooltip->RegisterIfTruncated(hdc, dnStr, dr);
 
                 if (dnEnd + res.S(8) < s.rect.right - pad) {
-                    SelectObject(hdc, res.fontSmall);
+                    SelectObject(hdc, res.fontMonoSmall);
                     RECT ur = { dnEnd + res.S(8), subY1, s.rect.right - pad, subY2 };
                     SetTextColor(hdc, pal.textSecondary);
-                    DrawTextW(hdc, upStr.c_str(), -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    DWriteDrawText(hdc, upStr.c_str(), -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     if (tooltip) tooltip->RegisterIfTruncated(hdc, upStr, ur);
                 }
             } else if (showDown) {
-                SelectObject(hdc, res.fontSmallBold);
+                SelectObject(hdc, res.fontMonoSmall);
                 RECT dr = { s.rect.left + pad, subY1, s.rect.right - pad, subY2 };
                 SetTextColor(hdc, pal.textPrimary);
-                DrawTextW(hdc, dnStr.c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(hdc, dnStr.c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 if (tooltip) tooltip->RegisterIfTruncated(hdc, dnStr, dr);
             } else if (showUp) {
-                SelectObject(hdc, res.fontSmall);
+                SelectObject(hdc, res.fontMonoSmall);
                 RECT ur = { s.rect.left + pad, subY1, s.rect.right - pad, subY2 };
                 SetTextColor(hdc, pal.textSecondary);
-                DrawTextW(hdc, upStr.c_str(), -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(hdc, upStr.c_str(), -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 if (tooltip) tooltip->RegisterIfTruncated(hdc, upStr, ur);
             }
         } else {
@@ -218,16 +218,16 @@ void KpiScopeStrip::Paint(HDC hdc, Gdiplus::Graphics& g, const UiResources& res,
             int upTop = s.rect.top + res.S(78);
             int upBot = s.rect.bottom - res.S(6);
 
-            SelectObject(hdc, res.fontSmallBold);
+            SelectObject(hdc, res.fontMonoSmall);
             RECT dr = { s.rect.left + pad, dnTop, s.rect.right - pad, dnBot };
             SetTextColor(hdc, pal.textPrimary);
-            DrawTextW(hdc, dnStr.c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, dnStr.c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (tooltip) tooltip->RegisterIfTruncated(hdc, dnStr, dr);
 
-            SelectObject(hdc, res.fontSmall);
+            SelectObject(hdc, res.fontMonoSmall);
             RECT ur = { s.rect.left + pad, upTop, s.rect.right - pad, upBot };
             SetTextColor(hdc, pal.textSecondary);
-            DrawTextW(hdc, upStr.c_str(), -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, upStr.c_str(), -1, &ur, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (tooltip) tooltip->RegisterIfTruncated(hdc, upStr, ur);
         }
         SelectObject(hdc, oldF);

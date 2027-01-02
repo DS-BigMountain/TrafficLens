@@ -208,10 +208,10 @@ void LiveConnectionsTable::FitColumns(
             { 0.12, res.S(86),  res.S(168) },
             { 0.13, res.S(90),  res.S(186) },
             { 0.22, res.S(110), 0 },
-            { 0.00, res.S(44),  res.S(44) },
+            { 0.00, res.S(48),  res.S(48) },
             { 0.13, res.S(74),  res.S(160) },
             { 0.14, res.S(78),  res.S(172) },
-            { 0.00, res.S(56),  res.S(56) },
+            { 0.00, res.S(72),  res.S(72) },
             { 0.09, res.S(80),  res.S(114) },
             { 0.09, res.S(80),  res.S(114) },
             { 0.08, res.S(74),  res.S(108) }
@@ -222,10 +222,10 @@ void LiveConnectionsTable::FitColumns(
             { 0.12, res.S(88),  res.S(176) },
             { 0.13, res.S(92),  res.S(196) },
             { 0.22, res.S(112), 0 },
-            { 0.00, res.S(44),  res.S(44) },
+            { 0.00, res.S(48),  res.S(48) },
             { 0.14, res.S(76),  0 },
             { 0.14, res.S(80),  0 },
-            { 0.00, res.S(58),  res.S(58) },
+            { 0.00, res.S(74),  res.S(74) },
             { 0.09, res.S(82),  res.S(120) },
             { 0.08, res.S(82),  res.S(118) },
             { 0.08, res.S(76),  res.S(114) }
@@ -429,14 +429,16 @@ LRESULT LiveConnectionsTable::OnCustomDraw(NMLVCUSTOMDRAW* cd, const NotifyConte
                 } else if (cd->iSubItem == 4) {
                     fg = pal.textSecondary;
                     align = DT_CENTER;
+                    useFont = res.fontMonoSmall;
                 } else if (cd->iSubItem == 7) {
                     fg = pal.textSecondary;
                     align = DT_RIGHT;
+                    useFont = res.fontMonoSmall;
                 }
                 HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, useFont);
                 RECT tr = cellRc;
-                tr.left += res.S(6);
-                tr.right -= res.S(6);
+                tr.left += res.S(8);
+                tr.right -= res.S(8);
                 static const std::wstring kEmpty;
                 const std::wstring& useKw = (cd->iSubItem == 7) ? kEmpty : ctx.highlightKw;
                 DrawHighlightedTextW(
@@ -448,25 +450,23 @@ LRESULT LiveConnectionsTable::OnCustomDraw(NMLVCUSTOMDRAW* cd, const NotifyConte
                 return CDRF_SKIPDEFAULT;
             }
             if (cd->iSubItem == 8 || cd->iSubItem == 9) {
-                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                 bool isDown = (cd->iSubItem == 8);
                 int64_t rate = isDown ? c.downloadRateBps : c.uploadRateBps;
                 std::wstring txt = rate > 0 ? FormatRateW(rate) : L"-";
-                HFONT useFont = (isDown && rate > 0) ? res.fontMedium : res.fontRegular;
+                HFONT useFont = (isDown && rate > 0) ? res.fontMonoMedium : res.fontMono;
                 COLORREF fg = (rate <= 0) ? pal.textMuted : (isDown ? pal.textPrimary : pal.textSecondary);
-                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, useFont);
-                SetBkMode(cd->nmcd.hdc, TRANSPARENT);
-                SetTextColor(cd->nmcd.hdc, fg);
-                RECT tr = cellRc;
-                tr.left += res.S(6);
-                tr.right -= res.S(6);
-                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                SelectObject(cd->nmcd.hdc, oldF);
-                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, txt, useFont, bg, fg, DT_RIGHT, res.dpi, true, 8, 8);
                 return CDRF_SKIPDEFAULT;
             }
-            VirtualListView::ApplySubItemColors(cd, bg, pal.textBody);
-            return CDRF_NEWFONT;
+            {
+                std::wstring txt = FormatCellText(c, cd->iSubItem, ctx.nowEpochSec);
+                bool isTotalCol = (cd->iSubItem == 10);
+                HFONT useFont = isTotalCol ? res.fontMono : res.fontRegular;
+                UINT align = isTotalCol ? DT_RIGHT : DT_LEFT;
+                COLORREF fg = isTotalCol ? pal.textPrimary : pal.textBody;
+                DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, txt, useFont, bg, fg, align, res.dpi, true, 8, 8);
+                return CDRF_SKIPDEFAULT;
+            }
         }
         default:
             return CDRF_DODEFAULT;

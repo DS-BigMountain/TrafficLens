@@ -209,7 +209,7 @@ void DrawEventCountBarCell(
     HGDIOBJ oldF = SelectObject(hdc, font);
     SIZE txtSz{};
     if (!valueText.empty()) {
-        GetTextExtentPoint32W(hdc, valueText.c_str(), static_cast<int>(valueText.size()), &txtSz);
+        DWriteGetTextExtent(hdc, valueText.c_str(), static_cast<int>(valueText.size()), &txtSz);
     }
     int desiredValW = std::max<int>(MulDiv(64, static_cast<int>(dpi), 96), static_cast<int>(txtSz.cx) + MulDiv(4, static_cast<int>(dpi), 96));
     int maxValWithBar = std::max(0, innerW - minBarW - gap);
@@ -240,7 +240,7 @@ void DrawEventCountBarCell(
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, textColor);
     RECT valRc = { drawBar ? (trackRight + MulDiv(6, static_cast<int>(dpi), 96)) : (rc.left + padX), rc.top, rc.right - padX, rc.bottom };
-    DrawTextW(hdc, valueText.c_str(), -1, &valRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DWriteDrawText(hdc, valueText.c_str(), -1, &valRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     SelectObject(hdc, oldF);
 }
 
@@ -833,7 +833,7 @@ int AnalyticsView::ComputeInspectorCardHeight(HDC hdc, int cardW, int availH) co
         if (hdc) {
             savedFont = SelectObject(hdc, res.fontBadge);
             SIZE dsz{};
-            GetTextExtentPoint32W(hdc, inspector_.dimLabel.c_str(), static_cast<int>(inspector_.dimLabel.size()), &dsz);
+            DWriteGetTextExtent(hdc, inspector_.dimLabel.c_str(), static_cast<int>(inspector_.dimLabel.size()), &dsz);
             dimReserve = std::min<int>(res.S(88), static_cast<int>(dsz.cx) + res.S(10));
         } else {
             dimReserve = res.S(58);
@@ -873,7 +873,7 @@ int AnalyticsView::ComputeInspectorCardHeight(HDC hdc, int cardW, int availH) co
     if (hdc && savedFont) SelectObject(hdc, savedFont);
 
     int h = res.S(12); // top pad
-    h += titleLineCount * res.S(22) + res.S(4);
+    h += titleLineCount * res.S(24) + res.S(4);
     if (subLineCount > 0) {
         h += subLineCount * res.S(18) + res.S(6);
     } else {
@@ -909,7 +909,7 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
     HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontSmallBold ? res.fontSmallBold : res.fontSmall) : nullptr;
     auto measurePillW = [&](const std::wstring& txt, int minW, int extraPad) {
         SIZE sz{ minW, res.S(16) };
-        if (hdc) GetTextExtentPoint32W(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
+        if (hdc) DWriteGetTextExtent(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
         return std::max<int>(minW, static_cast<int>(sz.cx) + extraPad);
     };
 
@@ -979,6 +979,10 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
         int routeContentTop = rcRouteCard_.top + res.S(70);
         rlvW = std::max<int>(10, static_cast<int>(rcRouteCard_.right - rcRouteCard_.left - res.S(2)));
         int rlvH = std::max<int>(10, static_cast<int>(rcRouteCard_.bottom - routeContentTop - res.S(2)));
+        if (lvRoute_ && NeedsChildMove(lvRoute_, rcRouteCard_.left + res.S(1), routeContentTop, rlvW, rlvH)) {
+            childMoves.push_back({ lvRoute_, rcRouteCard_.left + res.S(1), routeContentTop, rlvW, rlvH });
+            if (rightTab != 3) outRouteMoved = true;
+        }
         if (rightTab == 3) {
             rcTimelineViewport_ = {
                 rcRouteCard_.left + res.S(2),
@@ -994,10 +998,6 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
             if (draggingTimelineThumb_) {
                 draggingTimelineThumb_ = false;
                 if (GetCapture() == host_.hwnd) ReleaseCapture();
-            }
-            if (lvRoute_ && NeedsChildMove(lvRoute_, rcRouteCard_.left + res.S(1), routeContentTop, rlvW, rlvH)) {
-                childMoves.push_back({ lvRoute_, rcRouteCard_.left + res.S(1), routeContentTop, rlvW, rlvH });
-                outRouteMoved = true;
             }
         }
     }
@@ -1055,7 +1055,7 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
         SelectObject(hdc, res.fontRegular);
         std::wstring cueTxt = Localization::TW("Audit.Search");
         SIZE csz{};
-        if (GetTextExtentPoint32W(hdc, cueTxt.c_str(), static_cast<int>(cueTxt.size()), &csz)) {
+        if (DWriteGetTextExtent(hdc, cueTxt.c_str(), static_cast<int>(cueTxt.size()), &csz)) {
             cueMinSearchW = std::max<int>(res.S(240), static_cast<int>(csz.cx) + submitBtnW + res.S(54));
         }
         if (res.fontSmall) SelectObject(hdc, res.fontSmall);
@@ -1176,7 +1176,7 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
     for (int i = 0; i < actionCount; ++i) {
         std::wstring lbl = Localization::TW(actionKeys[i]);
         SIZE sz{ res.S(36), res.S(16) };
-        if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
+        if (hdc) DWriteGetTextExtent(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
         btnWs[i] = std::max<int>(res.S(78), res.S(34) + static_cast<int>(sz.cx) + res.S(14));
         totalBtnW += btnWs[i] + (i > 0 ? bGap : 0);
     }
@@ -1216,7 +1216,7 @@ void AnalyticsView::LayoutInternal(const RECT& rc, bool deferChildRedraw, bool& 
     }
     ApplyChildRectMoves(childMoves, deferChildRedraw);
 
-    if (lvRoute_ && rightTab != 3 && rlvW > 0) {
+    if (lvRoute_ && visible_ && inspector_.valid && rightTab != 3 && rlvW > 0) {
         VirtualListView::FitColumnsToWidth(lvRoute_, {
             { 0.48, res.S(90),  0 },
             { 0.52, res.S(122), 0 },
@@ -1245,7 +1245,7 @@ void AnalyticsView::RebuildBreadcrumbChips(HDC hdc) {
 
     std::wstring clr = Localization::TW("Audit.ClearDrill");
     SIZE clrSz{};
-    GetTextExtentPoint32W(hdc, clr.c_str(), static_cast<int>(clr.size()), &clrSz);
+    DWriteGetTextExtent(hdc, clr.c_str(), static_cast<int>(clr.size()), &clrSz);
     int clearW = static_cast<int>(clrSz.cx) + res.S(22);
 
     int x = rcBreadcrumbBar_.left;
@@ -1261,7 +1261,7 @@ void AnalyticsView::RebuildBreadcrumbChips(HDC hdc) {
 
     auto addChip = [&](const std::string& field, const std::string& rawVal, const std::wstring& txt, bool clickableBody) {
         SIZE sz{};
-        GetTextExtentPoint32W(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
+        DWriteGetTextExtent(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
         int bodyW = res.S(12) + static_cast<int>(sz.cx) + res.S(10);
         int w = bodyW + closeSz + closePadR;
         int curLimit = (rowIndex == 0) ? firstRowRight : maxRight;
@@ -1440,7 +1440,8 @@ void AnalyticsView::RequestDbRefresh(bool /*isPeriodicPoll*/) {
 }
 
 void AnalyticsView::RequestMasterTableRefresh() {
-    bool needSide = pendingSidePanelRefresh_ || pendingInspectorFetch_ || (inspector_.valid && topOutbounds_.empty());
+    bool routeEmpty = inspector_.valid && topOutbounds_.empty() && inspector_.relatedRows.empty() && inspector_.inboundRows.empty();
+    bool needSide = pendingSidePanelRefresh_ || pendingInspectorFetch_ || routeEmpty;
     RequestDbRefreshInternal(needSide);
 }
 
@@ -1461,6 +1462,7 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
 
     // 仅当用户已主动点选/锁定某实体时刷新右侧面板；未点选时不拉取全局数据、保持空白
     bool hasInsp = includeSidePanels && inspector_.valid;
+    uint64_t startInspGen = inspectorGen_;
     std::string inspKey = inspector_.key;
     std::string inspDim = inspector_.dimKey;
     std::string inspRelDim = inspector_.relatedDim;
@@ -1579,7 +1581,7 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
             out.valid = true;
             return out;
         },
-        [this, reqGen, includeSidePanels, startEp, endEp, scope, dim, treeMode, search, drillKeywords = drill.keywords, hasInsp, inspKey](DbRefreshPayload p) mutable {
+        [this, reqGen, includeSidePanels, startEp, endEp, scope, dim, treeMode, search, drillKeywords = drill.keywords, hasInsp, startInspGen, inspKey](DbRefreshPayload p) mutable {
             if (!p.valid || reqGen != refreshGen_) return;
             auto curSpec = host_.state->BuildTimeRangeSpec();
             auto [curStart, curEnd] = ResolveTimeRangeEpochs(curSpec);
@@ -1657,7 +1659,7 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                 if (p.hasOverviewStats && host_.onOverviewStatsUpdated) {
                     host_.onOverviewStatsUpdated(p.overviewStats);
                 }
-                if (hasInsp && inspector_.valid && inspector_.key == inspKey) {
+                if (hasInsp && inspector_.valid && inspector_.key == inspKey && inspectorGen_ == startInspGen) {
                     pendingInspectorFetch_ = false;
                     ++inspectorGen_;
                     if (latestInspectorGen_) latestInspectorGen_->store(inspectorGen_, std::memory_order_relaxed);
@@ -1687,7 +1689,9 @@ void AnalyticsView::RequestDbRefreshInternal(bool includeSidePanels) {
                     topOutbounds_.clear();
                 }
                 SyncRouteList();
-                if (lvRoute_ && IsWindowVisible(lvRoute_)) InvalidateRect(lvRoute_, nullptr, FALSE);
+                if (lvRoute_ && IsWindowVisible(lvRoute_)) {
+                    RedrawWindow(lvRoute_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+                }
                 ClampTimelineScroll();
             }
             if (visible_) {
@@ -1974,7 +1978,7 @@ void AnalyticsView::InspectEntity(
     std::string expectPathKey = data.key;
     inspector_ = std::move(data);
     UpdateRouteColumnHeaders();
-    SyncRouteList();
+    SyncRouteList(!sameEntity);
     if (visible_) {
         Layout(bounds_);
         if (rcInspectorCard_.right > rcInspectorCard_.left) {
@@ -2136,7 +2140,9 @@ void AnalyticsView::FetchInspectorAndRouteAsync(bool needSummary) {
                     RECT rightCol = { std::min(rcRouteCard_.left, rcInspectorCard_.left), bounds_.top, bounds_.right, bounds_.bottom };
                     InvalidateRect(host_.hwnd, &rightCol, FALSE);
                 }
-                if (lvRoute_ && IsWindowVisible(lvRoute_)) InvalidateRect(lvRoute_, nullptr, FALSE);
+                if (lvRoute_ && IsWindowVisible(lvRoute_)) {
+                    RedrawWindow(lvRoute_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+                }
             }
         });
 }
@@ -2284,14 +2290,14 @@ void AnalyticsView::RecomputeRouteMaxMetrics() {
     }
 }
 
-void AnalyticsView::SyncRouteList() {
+void AnalyticsView::SyncRouteList(bool resetScroll) {
     RecomputeRouteMaxMetrics();
     if (!lvRoute_) return;
     const auto& rows = ActiveRouteRows();
     std::vector<std::string> newKeys;
     newKeys.reserve(rows.size());
     for (const auto& r : rows) newKeys.push_back(ToLowerAscii(r.name));
-    VirtualListView::SyncCountAndSelection(lvRoute_, static_cast<int>(rows.size()), routeKeys_, newKeys, suppressLvNotify_);
+    VirtualListView::SyncCountAndSelection(lvRoute_, static_cast<int>(rows.size()), routeKeys_, newKeys, suppressLvNotify_, {}, resetScroll);
     routeKeys_ = std::move(newKeys);
 }
 
@@ -2379,7 +2385,7 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, active ? acc.base : pal.textSecondary);
         RECT tr = { rcDimBtns_[i].left + res.S(2), rcDimBtns_[i].top, rcDimBtns_[i].right - res.S(2), rcDimBtns_[i].bottom };
         std::wstring dimTxt = Localization::TW(kDimLocKeys[dimId]);
-        DrawTextW(hdc, dimTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, dimTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, dimTxt, tr);
     }
 
@@ -2392,7 +2398,7 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
             SetTextColor(hdc, active ? acc.base : pal.textBody);
             RECT tr = { r.left + res.S(2), r.top, r.right - res.S(2), r.bottom };
-            DrawTextW(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, txt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, txt, tr);
         };
         drawMode(rcTreeBtn_, Localization::TW("Overview.Mode.Combined"), host_.state->analyticsTreeMode, hoveredMode_ == 0);
@@ -2410,7 +2416,7 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, pal.textBody);
         RECT tr = { rcLimitBtn_.left + res.S(2), rcLimitBtn_.top, rcLimitBtn_.right - res.S(2), rcLimitBtn_.bottom };
-        DrawTextW(hdc, limTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, limTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, limTxt, tr);
     }
 
@@ -2438,7 +2444,7 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, hasQuery ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, sFg);
         RECT sr = rcSearchSubmit_;
-        DrawTextW(hdc, Localization::TW("Audit.SearchBtn").c_str(), -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, Localization::TW("Audit.SearchBtn").c_str(), -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     // 5. 面包屑筛选条（统一空心描边胶囊，内部不填充近似底色；本体点击切换检视，右侧 × 移除对应条件）
@@ -2454,7 +2460,7 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
                 SelectObject(hdc, res.fontSmall);
                 SetTextColor(hdc, fg);
                 RECT tr = c.rect;
-                DrawTextW(hdc, c.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DWriteDrawText(hdc, c.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 continue;
             }
 
@@ -2469,14 +2475,14 @@ void AnalyticsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
             SelectObject(hdc, isInspected ? res.fontSmallBold : res.fontSmall);
             SetTextColor(hdc, fg);
             RECT tr = { c.bodyRect.left + res.S(12), c.bodyRect.top, c.bodyRect.right - res.S(6), c.bodyRect.bottom };
-            DrawTextW(hdc, c.label.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, c.label.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (host_.tooltip) {
                 std::wstring fullChip = c.label;
                 if (c.field == "sourceIp" && !c.rawValue.empty()) {
                     fullChip = Localization::TW("Audit.Dim.Client") + L": " + Utf8ToWide(LanDeviceService::FormatClientDisplay(c.rawValue, true));
                 }
                 SIZE csz{};
-                if ((GetTextExtentPoint32W(hdc, c.label.c_str(), static_cast<int>(c.label.size()), &csz) && csz.cx > (tr.right - tr.left))
+                if ((DWriteGetTextExtent(hdc, c.label.c_str(), static_cast<int>(c.label.size()), &csz) && csz.cx > (tr.right - tr.left))
                     || fullChip != c.label) {
                     host_.tooltip->RegisterRect(c.bodyRect, fullChip);
                 }
@@ -2581,18 +2587,18 @@ void AnalyticsView::PaintActionBar(HDC hdc, Gdiplus::Graphics& g) {
 
             std::wstring prefix = Localization::F1W("Audit.SelectedPrefix", leftSel_.dimLabel);
             SIZE psz{};
-            GetTextExtentPoint32W(hdc, prefix.c_str(), static_cast<int>(prefix.size()), &psz);
+            DWriteGetTextExtent(hdc, prefix.c_str(), static_cast<int>(prefix.size()), &psz);
             if (leftX + psz.cx + res.S(36) < maxTextR) {
                 SetTextColor(hdc, pal.textSecondary);
                 RECT prc = { leftX, rcActionBar_.top, leftX + psz.cx + res.S(2), rcActionBar_.bottom };
-                DrawTextW(hdc, prefix.c_str(), -1, &prc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                DWriteDrawText(hdc, prefix.c_str(), -1, &prc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 leftX += psz.cx + res.S(2);
             }
 
             SelectObject(hdc, res.fontMedium);
             SetTextColor(hdc, pal.textPrimary);
             RECT trc = { leftX, rcActionBar_.top, maxTextR, rcActionBar_.bottom };
-            DrawTextW(hdc, leftSel_.title.c_str(), -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, leftSel_.title.c_str(), -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (host_.tooltip) {
                 std::wstring fullSel = leftSel_.title;
                 if (leftSel_.target.preferredDimension == "client" && !leftSel_.target.sourceIp.empty()) {
@@ -2618,7 +2624,7 @@ void AnalyticsView::PaintActionBar(HDC hdc, Gdiplus::Graphics& g) {
         std::wstring lbl = Localization::TW(btnKeys[i]);
         SetTextColor(hdc, fg);
         RECT tr = { br.left + res.S(8), br.top, br.right - res.S(8), br.bottom };
-        DrawTextW(hdc, lbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, lbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, lbl, tr);
     }
 
@@ -2639,10 +2645,10 @@ void AnalyticsView::PaintRouteCard(HDC hdc, Gdiplus::Graphics& g) {
     SetTextColor(hdc, pal.textPrimary);
     std::wstring baseTitle = Localization::TW("Overview.RouteDist");
     SIZE bsz{};
-    GetTextExtentPoint32W(hdc, baseTitle.c_str(), static_cast<int>(baseTitle.size()), &bsz);
+    DWriteGetTextExtent(hdc, baseTitle.c_str(), static_cast<int>(baseTitle.size()), &bsz);
     int titleEnd = std::min<int>(maxHdrR, rcRouteCard_.left + pad + bsz.cx + res.S(4));
     RECT rr = { rcRouteCard_.left + pad, rcRouteCard_.top, titleEnd, rcRouteCard_.top + titleH };
-    DrawTextW(hdc, baseTitle.c_str(), -1, &rr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DWriteDrawText(hdc, baseTitle.c_str(), -1, &rr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, baseTitle, rr);
 
     if (inspector_.valid && titleEnd + res.S(24) < maxHdrR) {
@@ -2650,7 +2656,7 @@ void AnalyticsView::PaintRouteCard(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, pal.textMuted);
         std::wstring scopeTag = L"· " + inspector_.title;
         RECT sr = { titleEnd + res.S(4), rcRouteCard_.top, maxHdrR, rcRouteCard_.top + titleH };
-        DrawTextW(hdc, scopeTag.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, scopeTag.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, scopeTag, sr, inspector_.title);
     }
 
@@ -2669,7 +2675,7 @@ void AnalyticsView::PaintRouteCard(HDC hdc, Gdiplus::Graphics& g) {
             SetTextColor(hdc, active ? acc.base : pal.textSecondary);
             RECT tr = { r.left + res.S(2), r.top, r.right - res.S(2), r.bottom };
             std::wstring lbl = RightTabLabel(tabId);
-            DrawTextW(hdc, lbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, lbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, lbl, tr);
         }
     }
@@ -2717,7 +2723,7 @@ void AnalyticsView::PaintTimelineViewport(HDC hdc, Gdiplus::Graphics& g) {
         hoveredTimelineScroll_ = false;
         SetTextColor(hdc, pal.textMuted);
         RECT emp = rcTimelineViewport_;
-        DrawTextW(hdc, Localization::TW("Audit.TimelineEmpty").c_str(), -1, &emp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, Localization::TW("Audit.TimelineEmpty").c_str(), -1, &emp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(hdc, oldF);
         return;
     }
@@ -2823,13 +2829,13 @@ void AnalyticsView::PaintTimelineViewport(HDC hdc, Gdiplus::Graphics& g) {
             int rowY = cy + res.S(6);
 
             std::wstring tsTxt = FormatEventTimeShortW(ev.timestampEpoch, cl.isHist);
-            SelectObject(hdc, res.fontMono ? res.fontMono : res.fontSmall);
+            SelectObject(hdc, res.fontMonoSmall ? res.fontMonoSmall : res.fontSmall);
             SIZE tsz{};
-            GetTextExtentPoint32W(hdc, tsTxt.c_str(), static_cast<int>(tsTxt.size()), &tsz);
+            DWriteGetTextExtent(hdc, tsTxt.c_str(), static_cast<int>(tsTxt.size()), &tsz);
             int tsW = static_cast<int>(tsz.cx) + res.S(4);
             SetTextColor(hdc, pal.textPrimary);
             RECT tsRc = { innerL, rowY, innerL + tsW, rowY + hdrRowH };
-            DrawTextW(hdc, tsTxt.c_str(), -1, &tsRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            DWriteDrawText(hdc, tsTxt.c_str(), -1, &tsRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
             std::wstring kindTxt;
             COLORREF badgeFg = pal.seriesProxy;
@@ -2860,22 +2866,22 @@ void AnalyticsView::PaintTimelineViewport(HDC hdc, Gdiplus::Graphics& g) {
             }
 
             std::wstring protoTxt = L"[" + Utf8ToWide(ev.protocol.empty() ? "TCP" : ev.protocol) + L"]";
-            SelectObject(hdc, res.fontSmall);
+            SelectObject(hdc, res.fontMonoSmall ? res.fontMonoSmall : res.fontSmall);
             SIZE psz{};
-            GetTextExtentPoint32W(hdc, protoTxt.c_str(), static_cast<int>(protoTxt.size()), &psz);
+            DWriteGetTextExtent(hdc, protoTxt.c_str(), static_cast<int>(protoTxt.size()), &psz);
             int protoW = std::max(res.S(40), static_cast<int>(psz.cx) + res.S(4));
             RECT pRc = { innerR - protoW, rowY, innerR, rowY + hdrRowH };
 
             SelectObject(hdc, res.fontBadge);
             SIZE ksz{};
-            GetTextExtentPoint32W(hdc, kindTxt.c_str(), static_cast<int>(kindTxt.size()), &ksz);
+            DWriteGetTextExtent(hdc, kindTxt.c_str(), static_cast<int>(kindTxt.size()), &ksz);
             int badgeW = static_cast<int>(ksz.cx) + res.S(6);
             int badgeL = tsRc.right + res.S(8);
             int badgeMaxR = pRc.left - res.S(6);
             RECT bRc = { badgeL, rowY, std::min<int>(badgeMaxR, badgeL + badgeW), rowY + hdrRowH };
             if (bRc.right > bRc.left + res.S(12)) {
                 SetTextColor(hdc, badgeFg);
-                DrawTextW(hdc, kindTxt.c_str(), -1, &bRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(hdc, kindTxt.c_str(), -1, &bRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 if (host_.tooltip) {
                     RECT visBadge = clipToViewport(bRc);
                     if (visBadge.right > visBadge.left && visBadge.bottom > visBadge.top) {
@@ -2884,9 +2890,9 @@ void AnalyticsView::PaintTimelineViewport(HDC hdc, Gdiplus::Graphics& g) {
                 }
             }
 
-            SelectObject(hdc, res.fontSmall);
+            SelectObject(hdc, res.fontMonoSmall ? res.fontMonoSmall : res.fontSmall);
             SetTextColor(hdc, pal.textMuted);
-            DrawTextW(hdc, protoTxt.c_str(), -1, &pRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            DWriteDrawText(hdc, protoTxt.c_str(), -1, &pRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
             rowY += hdrRowH + res.S(4);
 
@@ -2986,16 +2992,16 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
     if (!inspector_.dimLabel.empty()) {
         SelectObject(hdc, res.fontBadge);
         SIZE dsz{};
-        GetTextExtentPoint32W(hdc, inspector_.dimLabel.c_str(), static_cast<int>(inspector_.dimLabel.size()), &dsz);
+        DWriteGetTextExtent(hdc, inspector_.dimLabel.c_str(), static_cast<int>(inspector_.dimLabel.size()), &dsz);
         dimReserve = std::min<int>(res.S(96), static_cast<int>(dsz.cx) + res.S(10));
         dimRc = { r - dimReserve + res.S(4), y, r, y + (compact ? res.S(20) : res.S(22)) };
         SetTextColor(hdc, pal.textSecondary);
-        DrawTextW(hdc, inspector_.dimLabel.c_str(), -1, &dimRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, inspector_.dimLabel.c_str(), -1, &dimRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, inspector_.dimLabel, dimRc);
     }
 
     int titleX = x;
-    int titleLineH = compact ? res.S(20) : res.S(22);
+    int titleLineH = compact ? res.S(21) : res.S(24);
     if (!inspector_.iconProcess.empty()) {
         HICON ico = host_.iconService->LookupOrQueue(inspector_.iconProcess);
         int isz = compact ? res.S(16) : res.S(18);
@@ -3074,12 +3080,12 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, res.fontKpiSm);
         SetTextColor(hdc, pal.textPrimary);
         RECT totRc = { x, y, r - res.S(76), y + kpiH };
-        DrawTextW(hdc, FormatBytesW(inspector_.totalBytes).c_str(), -1, &totRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, FormatBytesW(inspector_.totalBytes).c_str(), -1, &totRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-        SelectObject(hdc, res.fontSmallBold);
+        SelectObject(hdc, res.fontMonoSmall);
         SetTextColor(hdc, pal.textSecondary);
         RECT shRc = { r - res.S(76), y, r, y + kpiH };
-        DrawTextW(hdc, FormatSharePercentW(inspector_.sharePercent).c_str(), -1, &shRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, FormatSharePercentW(inspector_.sharePercent).c_str(), -1, &shRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         y += kpiH + (compact ? res.S(3) : res.S(5));
     }
 
@@ -3124,14 +3130,14 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
     // 5. 下载 / 上传
     int duH = compact ? res.S(17) : res.S(19);
     if (y + duH <= cardBot) {
-        SelectObject(hdc, res.fontSmallBold);
+        SelectObject(hdc, res.fontMonoMedium);
         SetTextColor(hdc, pal.textPrimary);
         RECT dr = { x, y, x + barW / 2, y + duH };
-        DrawTextW(hdc, (L"↓ " + FormatBytesW(inspector_.downloadBytes)).c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(hdc, res.fontSmall);
+        DWriteDrawText(hdc, (L"↓ " + FormatBytesW(inspector_.downloadBytes)).c_str(), -1, &dr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, res.fontMonoSmall);
         SetTextColor(hdc, pal.textSecondary);
         RECT ur = { x + barW / 2, y, r, y + duH };
-        DrawTextW(hdc, (L"↑ " + FormatBytesW(inspector_.uploadBytes)).c_str(), -1, &ur, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, (L"↑ " + FormatBytesW(inspector_.uploadBytes)).c_str(), -1, &ur, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         y += duH + (compact ? res.S(2) : res.S(4));
     }
 
@@ -3166,7 +3172,7 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
                     spFlags |= DT_END_ELLIPSIS;
                     if (li + 1 < splitLines.size()) splitTrunc = true;
                 }
-                DrawTextW(hdc, splitLines[li].c_str(), -1, &spRc, spFlags);
+                DWriteDrawText(hdc, splitLines[li].c_str(), -1, &spRc, spFlags);
                 y += metaH;
                 if (isLastDrawn && li + 1 < splitLines.size()) break;
             }
@@ -3188,27 +3194,27 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
 
             SelectObject(hdc, res.fontSmall);
             RECT prefCalc{ 0, 0, 0, 0 };
-            DrawTextW(hdc, prefixTxt.c_str(), -1, &prefCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            DWriteDrawText(hdc, prefixTxt.c_str(), -1, &prefCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
             int prefW = static_cast<int>(prefCalc.right - prefCalc.left);
 
             SelectObject(hdc, res.fontSmallBold);
             RECT failCalc{ 0, 0, 0, 0 };
-            DrawTextW(hdc, failTxt.c_str(), -1, &failCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            DWriteDrawText(hdc, failTxt.c_str(), -1, &failCalc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
             int failW = static_cast<int>(failCalc.right - failCalc.left);
 
             int availW = std::max(0, static_cast<int>(cmRc.right - cmRc.left));
             SelectObject(hdc, res.fontSmall);
             SetTextColor(hdc, pal.textSecondary);
             if (prefW >= availW) {
-                DrawTextW(hdc, prefixTxt.c_str(), -1, &cmRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(hdc, prefixTxt.c_str(), -1, &cmRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             } else {
                 RECT pRc = { cmRc.left, cmRc.top, cmRc.left + prefW, cmRc.bottom };
-                DrawTextW(hdc, prefixTxt.c_str(), -1, &pRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                DWriteDrawText(hdc, prefixTxt.c_str(), -1, &pRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
                 SelectObject(hdc, res.fontSmallBold);
                 SetTextColor(hdc, pal.dangerFg);
                 RECT fRc = { cmRc.left + prefW, cmRc.top, cmRc.right, cmRc.bottom };
-                DrawTextW(hdc, failTxt.c_str(), -1, &fRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(hdc, failTxt.c_str(), -1, &fRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             }
             if (host_.tooltip && (prefW + failW > availW)) {
                 host_.tooltip->RegisterRect(cmRc, fullTxt);
@@ -3217,7 +3223,7 @@ void AnalyticsView::PaintInspector(HDC hdc, Gdiplus::Graphics& g) {
             SelectObject(hdc, res.fontSmall);
             SetTextColor(hdc, pal.textSecondary);
             std::wstring cmText = Localization::F1W("Inspector.ConnMetricsOnly", std::to_wstring(inspector_.connCount));
-            DrawTextW(hdc, cmText.c_str(), -1, &cmRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(hdc, cmText.c_str(), -1, &cmRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, cmText, cmRc);
         }
     }
@@ -3719,7 +3725,7 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                         double ratio = static_cast<double>(it.TotalBytes()) / static_cast<double>(maxVal);
                         DrawStackedUsageBarCell(cd->nmcd.hdc, cellRc, ratio,
                             it.proxyBytes, it.directBytes, it.systemBytes, it.rejectBytes,
-                            FormatBytesW(it.TotalBytes()), host_.res->fontRegular, host_.res->dpi);
+                            FormatBytesW(it.TotalBytes()), host_.res->fontMono, host_.res->dpi);
                     } else {
                         int64_t maxEvt = std::max<int64_t>(1, treeMaxEventCount_);
                         int64_t curEvt = it.failCount > 0 ? it.failCount : it.connCount;
@@ -3727,28 +3733,27 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                         COLORREF barCol = (it.failCount > 0) ? pal.dangerFg : OutboundSemanticColor(it.primaryOutbound.empty() ? it.outbound : it.primaryOutbound, pal);
                         COLORREF txtCol = (it.failCount > 0) ? pal.dangerFg : pal.textPrimary;
                         DrawEventCountBarCell(cd->nmcd.hdc, cellRc, ratio, barCol, txtCol,
-                            FormatUsageOrEventLabelW(0, it.connCount, it.failCount), host_.res->fontRegular, host_.res->dpi);
+                            FormatUsageOrEventLabelW(0, it.connCount, it.failCount), host_.res->fontMono, host_.res->dpi);
                     }
                     VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                     return CDRF_SKIPDEFAULT;
                 }
-                if (cd->iSubItem == 4 || cd->iSubItem == 5) {
-                    VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
-                    bool isDown = (cd->iSubItem == 4);
-                    std::wstring txt = FormatBytesW(isDown ? it.downloadBytes : it.uploadBytes);
-                    HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, isDown ? host_.res->fontMedium : host_.res->fontRegular);
-                    SetBkMode(cd->nmcd.hdc, TRANSPARENT);
-                    SetTextColor(cd->nmcd.hdc, isDown ? pal.textPrimary : pal.textSecondary);
-                    RECT tr = cellRc;
-                    tr.left += host_.res->S(4);
-                    tr.right -= host_.res->S(8);
-                    DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                    SelectObject(cd->nmcd.hdc, oldF);
-                    VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                if (cd->iSubItem == 3) {
+                    DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, FormatSharePercentW(it.sharePercent),
+                        host_.res->fontMonoSmall, bg, pal.textSecondary, DT_RIGHT, host_.res->dpi, true, 4, 8);
                     return CDRF_SKIPDEFAULT;
                 }
-                VirtualListView::ApplySubItemColors(cd, bg, (cd->iSubItem == 3) ? pal.textSecondary : pal.textBody);
-                return CDRF_NEWFONT;
+                if (cd->iSubItem == 4 || cd->iSubItem == 5) {
+                    bool isDown = (cd->iSubItem == 4);
+                    std::wstring txt = FormatBytesW(isDown ? it.downloadBytes : it.uploadBytes);
+                    DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, txt,
+                        isDown ? host_.res->fontMonoMedium : host_.res->fontMono,
+                        bg, isDown ? pal.textPrimary : pal.textSecondary, DT_RIGHT, host_.res->dpi, true, 4, 8);
+                    return CDRF_SKIPDEFAULT;
+                }
+                DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, L"",
+                    host_.res->fontRegular, bg, pal.textBody, DT_LEFT, host_.res->dpi, true, 8, 8);
+                return CDRF_SKIPDEFAULT;
             }
 
             if (idx < 0 || idx >= static_cast<int>(flatRows_.size())) return CDRF_DODEFAULT;
@@ -3756,7 +3761,7 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
             int dim = std::clamp(dataDim_, 0, kDimBtnCount - 1);
             COLORREF bg = selected ? pal.bgRowSelected : ((idx % 2 == 1) ? pal.bgRowAlt : pal.bgSurface);
 
-            if (cd->iSubItem == 0 && (dim == 0 || dim == 6 || !hlKws.empty())) {
+            if (cd->iSubItem == 0) {
                 VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                 if (dim == 0) {
                     HICON ico = host_.iconService->LookupOrQueue(r.name);
@@ -3776,10 +3781,11 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                     DrawHighlightedTextMultiW(cd->nmcd.hdc, Utf8ToWide(LanDeviceService::FormatClientDisplay(r.name, false)), hlKws, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, fg, host_.res->dpi, selected);
                     SelectObject(cd->nmcd.hdc, oldF);
                 } else {
-                    HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, host_.res->fontRegular);
+                    HFONT useF = (dim == 2 || dim == 3) ? host_.res->fontMono : host_.res->fontRegular;
+                    HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, useF);
                     RECT tr = cellRc;
-                    tr.left += host_.res->S(6);
-                    tr.right -= host_.res->S(6);
+                    tr.left += host_.res->S(8);
+                    tr.right -= host_.res->S(8);
                     DrawHighlightedTextMultiW(cd->nmcd.hdc, Utf8ToWide(r.name), hlKws, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.textPrimary, host_.res->dpi, selected);
                     SelectObject(cd->nmcd.hdc, oldF);
                 }
@@ -3802,7 +3808,7 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                     double ratio = static_cast<double>(r.TotalBytes()) / static_cast<double>(maxVal);
                     DrawStackedUsageBarCell(cd->nmcd.hdc, cellRc, ratio,
                         r.proxyBytes, r.directBytes, r.systemBytes, r.rejectBytes,
-                        FormatBytesW(r.TotalBytes()), host_.res->fontRegular, host_.res->dpi);
+                        FormatBytesW(r.TotalBytes()), host_.res->fontMono, host_.res->dpi);
                 } else {
                     int64_t maxEvt = std::max<int64_t>(1, flatMaxEventCount_);
                     int64_t curEvt = r.failCount > 0 ? r.failCount : r.connCount;
@@ -3810,28 +3816,27 @@ LRESULT AnalyticsView::OnCustomDraw(NMLVCUSTOMDRAW* cd) {
                     COLORREF barCol = (r.failCount > 0) ? pal.dangerFg : OutboundSemanticColor(r.primaryOutbound.empty() ? r.outboundSummary : r.primaryOutbound, pal);
                     COLORREF txtCol = (r.failCount > 0) ? pal.dangerFg : pal.textPrimary;
                     DrawEventCountBarCell(cd->nmcd.hdc, cellRc, ratio, barCol, txtCol,
-                        FormatUsageOrEventLabelW(0, r.connCount, r.failCount), host_.res->fontRegular, host_.res->dpi);
+                        FormatUsageOrEventLabelW(0, r.connCount, r.failCount), host_.res->fontMono, host_.res->dpi);
                 }
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
-            if (cd->iSubItem == 4 || cd->iSubItem == 5) {
-                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
-                bool isDown = (cd->iSubItem == 4);
-                std::wstring txt = FormatBytesW(isDown ? r.downloadBytes : r.uploadBytes);
-                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, isDown ? host_.res->fontMedium : host_.res->fontRegular);
-                SetBkMode(cd->nmcd.hdc, TRANSPARENT);
-                SetTextColor(cd->nmcd.hdc, isDown ? pal.textPrimary : pal.textSecondary);
-                RECT tr = cellRc;
-                tr.left += host_.res->S(4);
-                tr.right -= host_.res->S(8);
-                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                SelectObject(cd->nmcd.hdc, oldF);
-                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+            if (cd->iSubItem == 3) {
+                DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, FormatSharePercentW(r.sharePercent),
+                    host_.res->fontMonoSmall, bg, pal.textSecondary, DT_RIGHT, host_.res->dpi, true, 4, 8);
                 return CDRF_SKIPDEFAULT;
             }
-            VirtualListView::ApplySubItemColors(cd, bg, (cd->iSubItem == 0) ? pal.textPrimary : ((cd->iSubItem == 3) ? pal.textSecondary : pal.textBody));
-            return CDRF_NEWFONT;
+            if (cd->iSubItem == 4 || cd->iSubItem == 5) {
+                bool isDown = (cd->iSubItem == 4);
+                std::wstring txt = FormatBytesW(isDown ? r.downloadBytes : r.uploadBytes);
+                DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, txt,
+                    isDown ? host_.res->fontMonoMedium : host_.res->fontMono,
+                    bg, isDown ? pal.textPrimary : pal.textSecondary, DT_RIGHT, host_.res->dpi, true, 4, 8);
+                return CDRF_SKIPDEFAULT;
+            }
+            DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, L"",
+                host_.res->fontRegular, bg, pal.textBody, DT_LEFT, host_.res->dpi, true, 8, 8);
+            return CDRF_SKIPDEFAULT;
         }
         default: return CDRF_DODEFAULT;
     }
@@ -3857,7 +3862,7 @@ LRESULT AnalyticsView::OnRouteCustomDraw(NMLVCUSTOMDRAW* cd) {
             int rightTab = CurrentRightTab();
             bool isProcTab = (rightTab == 1 && inspector_.valid && inspector_.relatedDim == "process");
             bool isClientTab = (rightTab == 1 && inspector_.valid && inspector_.relatedDim == "client");
-            if (cd->iSubItem == 0 && (isProcTab || isClientTab || !hlKws.empty())) {
+            if (cd->iSubItem == 0) {
                 VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                 if (isProcTab) {
                     HICON ico = host_.iconService->LookupOrQueue(r.name);
@@ -3875,9 +3880,9 @@ LRESULT AnalyticsView::OnRouteCustomDraw(NMLVCUSTOMDRAW* cd) {
                     DrawHighlightedTextMultiW(cd->nmcd.hdc, Utf8ToWide(LanDeviceService::FormatClientDisplay(r.name, false)), hlKws, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, fg, host_.res->dpi, selected);
                     SelectObject(cd->nmcd.hdc, oldF);
                 } else {
-                    HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, host_.res->fontRegular);
+                    HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, (rightTab == 2) ? host_.res->fontMono : host_.res->fontRegular);
                     RECT tr = cellRc;
-                    tr.left += host_.res->S(6);
+                    tr.left += host_.res->S(8);
                     tr.right -= host_.res->S(6);
                     DrawHighlightedTextMultiW(cd->nmcd.hdc, Utf8ToWide(r.name), hlKws, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, pal.textPrimary, host_.res->dpi, selected);
                     SelectObject(cd->nmcd.hdc, oldF);
@@ -3893,7 +3898,7 @@ LRESULT AnalyticsView::OnRouteCustomDraw(NMLVCUSTOMDRAW* cd) {
                     double ratio = static_cast<double>(r.TotalBytes()) / static_cast<double>(maxVal);
                     DrawStackedUsageBarCell(cd->nmcd.hdc, cellRc, ratio,
                         r.proxyBytes, r.directBytes, r.systemBytes, r.rejectBytes,
-                        FormatBytesW(r.TotalBytes()), host_.res->fontRegular, host_.res->dpi);
+                        FormatBytesW(r.TotalBytes()), host_.res->fontMono, host_.res->dpi);
                 } else {
                     int64_t maxEvt = std::max<int64_t>(1, routeMaxEventCount_);
                     int64_t curEvt = r.failCount > 0 ? r.failCount : r.connCount;
@@ -3901,13 +3906,14 @@ LRESULT AnalyticsView::OnRouteCustomDraw(NMLVCUSTOMDRAW* cd) {
                     COLORREF barCol = (r.failCount > 0) ? pal.dangerFg : OutboundSemanticColor(r.primaryOutbound.empty() ? r.name : r.primaryOutbound, pal);
                     COLORREF txtCol = (r.failCount > 0) ? pal.dangerFg : pal.textPrimary;
                     DrawEventCountBarCell(cd->nmcd.hdc, cellRc, ratio, barCol, txtCol,
-                        FormatUsageOrEventLabelW(0, r.connCount, r.failCount), host_.res->fontRegular, host_.res->dpi);
+                        FormatUsageOrEventLabelW(0, r.connCount, r.failCount), host_.res->fontMono, host_.res->dpi);
                 }
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
                 return CDRF_SKIPDEFAULT;
             }
-            VirtualListView::ApplySubItemColors(cd, bg, (cd->iSubItem == 0) ? pal.textPrimary : pal.textSecondary);
-            return CDRF_NEWFONT;
+            DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, FormatSharePercentW(r.sharePercent),
+                host_.res->fontMonoSmall, bg, pal.textSecondary, DT_RIGHT, host_.res->dpi, true, 4, 8);
+            return CDRF_SKIPDEFAULT;
         }
         default: return CDRF_DODEFAULT;
     }
@@ -4259,16 +4265,27 @@ bool AnalyticsView::HandleLButtonDown(POINT pt) {
                     timelineScrollY_ = 0;
                 }
                 UpdateRouteColumnHeaders();
-                if (lvRoute_) {
-                    ShowWindow(lvRoute_, (visible_ && inspector_.valid && tabId != 3) ? SW_SHOW : SW_HIDE);
-                }
+                SyncRouteList(true);
                 Layout(bounds_);
-                SyncRouteList();
-                if (lvRoute_ && inspector_.valid && tabId != 3) {
-                    if (ListView_GetItemCount(lvRoute_) > 0) {
-                        ListView_EnsureVisible(lvRoute_, 0, FALSE);
+                if (lvRoute_) {
+                    bool showRoute = (visible_ && inspector_.valid && tabId != 3);
+                    ShowWindow(lvRoute_, showRoute ? SW_SHOW : SW_HIDE);
+                    if (showRoute) {
+                        int rlvW = std::max<int>(10, static_cast<int>(rcRouteCard_.right - rcRouteCard_.left - host_.res->S(2)));
+                        VirtualListView::FitColumnsToWidth(lvRoute_, {
+                            { 0.48, host_.res->S(90),  0 },
+                            { 0.52, host_.res->S(122), 0 },
+                            { 0.00, host_.res->S(56),  host_.res->S(56) }
+                        }, rlvW, host_.res->dpi);
+                        if (ListView_GetItemCount(lvRoute_) > 0) {
+                            ListView_EnsureVisible(lvRoute_, 0, FALSE);
+                        }
+                        RedrawWindow(lvRoute_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                        if (!pendingInspectorFetch_ && topOutbounds_.empty() && inspector_.relatedRows.empty() &&
+                            inspector_.inboundRows.empty() && (inspector_.totalBytes > 0 || inspector_.connCount > 0 || inspector_.failCount > 0)) {
+                            FetchInspectorAndRouteAsync(false);
+                        }
                     }
-                    InvalidateRect(lvRoute_, nullptr, TRUE);
                 }
                 InvalidateRect(host_.hwnd, &rcRouteCard_, FALSE);
             }

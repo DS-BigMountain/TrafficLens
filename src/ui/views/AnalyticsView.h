@@ -253,7 +253,7 @@ private:
     void SortCurrentData();
     void SyncListView();
     void RecomputeRouteMaxMetrics();
-    void SyncRouteList();
+    void SyncRouteList(bool resetScroll = false);
     void ClearInspectorState();
     void RebuildBreadcrumbChips(HDC hdc);
     void ShowLimitPopupMenu();

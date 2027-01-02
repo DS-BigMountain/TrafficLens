@@ -1,6 +1,7 @@
 #include "LiveConnectionsView.h"
 #include "../../services/LanDeviceService.h"
 #include "../../services/Localization.h"
+#include "../../services/ProcessPathService.h"
 #include "../../services/ProxyRuleGenerator.h"
 #include "../ThemeManager.h"
 #include "../UiHelpers.h"
@@ -118,12 +119,20 @@ void LiveConnectionsView::SwitchTab(int nextTab) {
 
     UpdateSearchCueBanner();
     SyncSearchBoxFromState();
-    if (lv_) ShowWindow(lv_, (visible_ && !IsLogsTab()) ? SW_SHOW : SW_HIDE);
     Layout(bounds_);
     if (IsLogsTab()) {
+        if (lv_) ShowWindow(lv_, SW_HIDE);
         RequestLogsRefresh(false, false, false);
     } else {
         RefreshLive(rawSnapshot_.empty());
+        if (lv_) {
+            ShowWindow(lv_, visible_ ? SW_SHOW : SW_HIDE);
+            if (visible_) {
+                int lvW = std::max<int>(10, static_cast<int>(rcTableCard_.right - rcTableCard_.left - host_.res->S(2)));
+                LiveConnectionsTable::FitColumns(lv_, *host_.res, lvW, false);
+                RedrawWindow(lv_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            }
+        }
     }
     if (visible_) {
         InvalidateRect(host_.hwnd, &bounds_, FALSE);
@@ -170,6 +179,11 @@ void LiveConnectionsView::SetVisible(bool visible) {
         SyncSearchBoxFromState();
         if (!logs) {
             RefreshLive(rawSnapshot_.empty());
+            if (lv_) {
+                int lvW = std::max<int>(10, static_cast<int>(rcTableCard_.right - rcTableCard_.left - host_.res->S(2)));
+                LiveConnectionsTable::FitColumns(lv_, *host_.res, lvW, false);
+                RedrawWindow(lv_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            }
         }
     }
 }
@@ -226,7 +240,7 @@ void LiveConnectionsView::Layout(const RECT& rc) {
     HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontSmallBold ? res.fontSmallBold : res.fontSmall) : nullptr;
     auto measurePillW = [&](const std::wstring& txt, int minW, int extraPad) {
         SIZE sz{ minW, res.S(16) };
-        if (hdc) GetTextExtentPoint32W(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
+        if (hdc) DWriteGetTextExtent(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
         return std::max<int>(minW, static_cast<int>(sz.cx) + extraPad);
     };
 
@@ -253,7 +267,7 @@ void LiveConnectionsView::Layout(const RECT& rc) {
             SelectObject(hdc, res.fontRegular);
             std::wstring cueTxt = Localization::TW("Audit.Logs.Search");
             SIZE csz{};
-            if (GetTextExtentPoint32W(hdc, cueTxt.c_str(), static_cast<int>(cueTxt.size()), &csz)) {
+            if (DWriteGetTextExtent(hdc, cueTxt.c_str(), static_cast<int>(cueTxt.size()), &csz)) {
                 cueMinSearchW = std::max<int>(res.S(240), static_cast<int>(csz.cx) + submitBtnW + res.S(54));
             }
             if (res.fontSmall) SelectObject(hdc, res.fontSmall);
@@ -350,11 +364,11 @@ void LiveConnectionsView::Layout(const RECT& rc) {
         for (int i = 0; i < 3; ++i) {
             std::wstring lbl = Localization::TW(actionKeys[i]);
             SIZE sz{ res.S(36), res.S(16) };
-            if (hdc) GetTextExtentPoint32W(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
+            if (hdc) DWriteGetTextExtent(hdc, lbl.c_str(), static_cast<int>(lbl.size()), &sz);
             if (i == 0 && hdc) {
                 std::wstring selLbl = Localization::TW("Audit.Logs.CopySelected");
                 SIZE sz2{};
-                if (GetTextExtentPoint32W(hdc, selLbl.c_str(), static_cast<int>(selLbl.size()), &sz2)) {
+                if (DWriteGetTextExtent(hdc, selLbl.c_str(), static_cast<int>(selLbl.size()), &sz2)) {
                     sz.cx = std::max(sz.cx, sz2.cx);
                 }
             }
@@ -420,7 +434,7 @@ void LiveConnectionsView::Layout(const RECT& rc) {
             SelectObject(hdc, res.fontSmall);
             std::wstring sampleCnt = Localization::F2W("Audit.LiveCount", L"999", L"999");
             SIZE csz{};
-            if (GetTextExtentPoint32W(hdc, sampleCnt.c_str(), static_cast<int>(sampleCnt.size()), &csz)) {
+            if (DWriteGetTextExtent(hdc, sampleCnt.c_str(), static_cast<int>(sampleCnt.size()), &csz)) {
                 minCountW = std::max<int>(res.S(84), static_cast<int>(csz.cx) + res.S(6));
             }
         }
@@ -429,7 +443,7 @@ void LiveConnectionsView::Layout(const RECT& rc) {
             SelectObject(hdc, res.fontRegular);
             std::wstring cueTxt = Localization::TW("Live.Search");
             SIZE csz{};
-            if (GetTextExtentPoint32W(hdc, cueTxt.c_str(), static_cast<int>(cueTxt.size()), &csz)) {
+            if (DWriteGetTextExtent(hdc, cueTxt.c_str(), static_cast<int>(cueTxt.size()), &csz)) {
                 wantSearchW = std::clamp<int>(static_cast<int>(csz.cx) + res.S(52), res.S(240), res.S(360));
             }
         }
@@ -536,11 +550,17 @@ void LiveConnectionsView::RequestDbRefresh(bool isPeriodicPoll) {
         return;
     }
 
+    if (!host_.state->livePaused || rawSnapshot_.empty()) {
+        rawSnapshot_ = host_.coordinator->GetLiveConnections();
+        nowEpochSec_ = CurrentUtcEpochSeconds();
+    }
     ApplyFilterAndSort();
     SyncListView();
     if (visible_) {
         InvalidateRect(host_.hwnd, &rcToolbarArea_, FALSE);
-        if (lv_) InvalidateRect(lv_, nullptr, FALSE);
+        if (lv_ && IsWindowVisible(lv_)) {
+            RedrawWindow(lv_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
     }
     RequestOverviewOnlyAsync();
 }
@@ -701,6 +721,12 @@ void LiveConnectionsView::ApplyFilterAndSort() {
                 || ContainsIgnoreCase(c.inboundName, kw)
                 || ContainsIgnoreCase(c.inboundIp, kw)
                 || LanDeviceService::MatchesClientKeyword(c.sourceIp, c.inboundType, c.inboundPort, kw);
+            if (!hit && !c.process.empty()) {
+                std::wstring cachedPath = ProcessPathService::LookupCachedPathOnly(c.process);
+                if (!cachedPath.empty()) {
+                    hit = ContainsIgnoreCase(WideToUtf8(cachedPath), kw);
+                }
+            }
             if (!hit) continue;
         }
         filteredRows_.push_back(c);
@@ -800,7 +826,7 @@ void LiveConnectionsView::RebuildLogBreadcrumbChips(HDC hdc) {
 
     std::wstring clr = Localization::TW("Audit.ClearDrill");
     SIZE clrSz{};
-    GetTextExtentPoint32W(hdc, clr.c_str(), static_cast<int>(clr.size()), &clrSz);
+    DWriteGetTextExtent(hdc, clr.c_str(), static_cast<int>(clr.size()), &clrSz);
     int clearW = static_cast<int>(clrSz.cx) + res.S(22);
 
     int x = rcBreadcrumbBar_.left;
@@ -816,7 +842,7 @@ void LiveConnectionsView::RebuildLogBreadcrumbChips(HDC hdc) {
 
     auto addChip = [&](const std::string& field, const std::string& rawVal, const std::wstring& txt) {
         SIZE sz{};
-        GetTextExtentPoint32W(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
+        DWriteGetTextExtent(hdc, txt.c_str(), static_cast<int>(txt.size()), &sz);
         int bodyW = res.S(12) + static_cast<int>(sz.cx) + res.S(10);
         int w = bodyW + closeSz + closePadR;
         int curLimit = (rowIndex == 0) ? firstRowRight : maxRight;
@@ -992,10 +1018,10 @@ void LiveConnectionsView::RebuildLogRowLayout() {
     int bodyMaxW = std::max(res.S(80), vpW - padX * 2 - scrollReserve);
 
     HDC hdc = GetDC(host_.hwnd);
-    HGDIOBJ oldF = hdc ? SelectObject(hdc, res.fontRegular) : nullptr;
-    TEXTMETRICW tm{};
-    if (hdc) GetTextMetricsW(hdc, &tm);
-    logLineH_ = std::max(res.S(22), static_cast<int>(tm.tmHeight + res.S(4)));
+    HFONT bodyFont = res.fontMono ? res.fontMono : res.fontRegular;
+    HGDIOBJ oldF = hdc ? SelectObject(hdc, bodyFont) : nullptr;
+    int dwLineH = hdc ? DirectRender::GetFontLineHeightDWrite(hdc, bodyFont) : res.S(18);
+    logLineH_ = std::max(res.S(22), dwLineH + res.S(5));
     logHeaderH_ = res.S(24);
     logPadTop_ = res.S(8);
     int padBot = res.S(9);
@@ -1025,7 +1051,7 @@ void LiveConnectionsView::RebuildLogRowLayout() {
             }
             int fit = 0;
             SIZE sz{};
-            GetTextExtentExPointW(hdc, text.c_str() + pos, static_cast<int>(segRem), bodyMaxW, &fit, nullptr, &sz);
+            DWriteGetTextExtentEx(hdc, text.c_str() + pos, static_cast<int>(segRem), bodyMaxW, &fit, &sz);
             if (fit <= 0) fit = 1;
             size_t lineEnd = pos + static_cast<size_t>(fit);
             if (lineEnd < segEnd) {
@@ -1164,16 +1190,17 @@ LiveConnectionsView::LogTextPos LiveConnectionsView::HitTestLogTextPos(POINT pt)
 
     HDC hdc = GetDC(host_.hwnd);
     if (!hdc) return { row, span.start };
-    HGDIOBJ oldF = SelectObject(hdc, res.fontRegular);
+    HFONT bodyFont = res.fontMono ? res.fontMono : res.fontRegular;
+    HGDIOBJ oldF = SelectObject(hdc, bodyFont);
     const wchar_t* linePtr = fullText.c_str() + span.start;
     int fit = 0;
     SIZE sz{};
-    GetTextExtentExPointW(hdc, linePtr, static_cast<int>(lineLen), dx, &fit, nullptr, &sz);
+    DWriteGetTextExtentEx(hdc, linePtr, static_cast<int>(lineLen), dx, &fit, &sz);
     fit = std::clamp(fit, 0, static_cast<int>(lineLen));
     if (fit < static_cast<int>(lineLen)) {
         SIZE prevSz{}, nextSz{};
-        if (fit > 0) GetTextExtentPoint32W(hdc, linePtr, fit, &prevSz);
-        GetTextExtentPoint32W(hdc, linePtr, fit + 1, &nextSz);
+        if (fit > 0) DWriteGetTextExtent(hdc, linePtr, fit, &prevSz);
+        DWriteGetTextExtent(hdc, linePtr, fit + 1, &nextSz);
         int midX = (prevSz.cx + nextSz.cx) / 2;
         if (dx >= midX) ++fit;
     }
@@ -1377,7 +1404,7 @@ void LiveConnectionsView::Paint(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, active ? acc.base : pal.textSecondary);
         RECT tr = rcTabBtns_[i];
         std::wstring lbl = Localization::TW(kTabLocKeys[i]);
-        DrawTextW(hdc, lbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, lbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, lbl, tr);
     }
 
@@ -1413,7 +1440,7 @@ void LiveConnectionsView::PaintConnectionsToolbar(HDC hdc, Gdiplus::Graphics& g)
         SetTextColor(hdc, fg);
         RECT tr = { rcPauseBtn_.left + res.S(24), rcPauseBtn_.top, rcPauseBtn_.right - res.S(6), rcPauseBtn_.bottom };
         std::wstring pauseTxt = Localization::TW(paused ? "Live.Resume" : "Live.Pause");
-        DrawTextW(hdc, pauseTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, pauseTxt.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, pauseTxt, tr);
     }
 
@@ -1426,7 +1453,7 @@ void LiveConnectionsView::PaintConnectionsToolbar(HDC hdc, Gdiplus::Graphics& g)
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, paused ? acc.base : pal.textSecondary);
         RECT cntRc = rcLiveCount_;
-        DrawTextW(hdc, cntTxt.c_str(), -1, &cntRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, cntTxt.c_str(), -1, &cntRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, cntTxt, cntRc);
     }
 
@@ -1464,7 +1491,7 @@ void LiveConnectionsView::PaintLogsToolbar(HDC hdc, Gdiplus::Graphics& g) {
             SelectObject(hdc, active ? res.fontSmallBold : res.fontSmall);
             SetTextColor(hdc, active ? activeCol : pal.textSecondary);
             RECT tr = rcLogLevelBtns_[i];
-            DrawTextW(hdc, Localization::TW(kLogLevelLocKeys[i]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            DWriteDrawText(hdc, Localization::TW(kLogLevelLocKeys[i]).c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
     }
 
@@ -1482,7 +1509,7 @@ void LiveConnectionsView::PaintLogsToolbar(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, paused ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, fg);
         RECT tr = { rcLogPauseBtn_.left + res.S(24), rcLogPauseBtn_.top, rcLogPauseBtn_.right - res.S(6), rcLogPauseBtn_.bottom };
-        DrawTextW(hdc, Localization::TW(paused ? "Live.Resume" : "Live.Pause").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, Localization::TW(paused ? "Live.Resume" : "Live.Pause").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     if (rcLogOrderBtn_.right > rcLogOrderBtn_.left) {
@@ -1510,7 +1537,7 @@ void LiveConnectionsView::PaintLogsToolbar(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, acc.base);
         RECT tr = rcLogRestoreBtn_;
-        DrawTextW(hdc, Localization::TW("Audit.Logs.Restore").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, Localization::TW("Audit.Logs.Restore").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     if (rcLogClearBtn_.right > rcLogClearBtn_.left) {
@@ -1520,7 +1547,7 @@ void LiveConnectionsView::PaintLogsToolbar(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, res.fontSmallBold);
         SetTextColor(hdc, RGB(255, 255, 255));
         RECT tr = rcLogClearBtn_;
-        DrawTextW(hdc, Localization::TW("Audit.Logs.Clear").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, Localization::TW("Audit.Logs.Clear").c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     // 搜索框（含清除 × 与显式「搜索」提交按钮）
@@ -1547,7 +1574,7 @@ void LiveConnectionsView::PaintLogsToolbar(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, hasQuery ? res.fontSmallBold : res.fontSmall);
         SetTextColor(hdc, sFg);
         RECT sr = rcSearchSubmit_;
-        DrawTextW(hdc, Localization::TW("Audit.SearchBtn").c_str(), -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, Localization::TW("Audit.SearchBtn").c_str(), -1, &sr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 }
 
@@ -1568,7 +1595,7 @@ void LiveConnectionsView::PaintLogsBreadcrumbs(HDC hdc, Gdiplus::Graphics& g) {
             SelectObject(hdc, res.fontSmall);
             SetTextColor(hdc, fg);
             RECT tr = c.rect;
-            DrawTextW(hdc, c.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DWriteDrawText(hdc, c.label.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             continue;
         }
 
@@ -1581,7 +1608,7 @@ void LiveConnectionsView::PaintLogsBreadcrumbs(HDC hdc, Gdiplus::Graphics& g) {
         SelectObject(hdc, res.fontSmall);
         SetTextColor(hdc, fg);
         RECT tr = { c.bodyRect.left + res.S(12), c.bodyRect.top, c.bodyRect.right - res.S(6), c.bodyRect.bottom };
-        DrawTextW(hdc, c.label.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, c.label.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, c.label, tr);
 
         Gdiplus::Pen divPen(ToGpColor(hovBody ? acc.disabled : pal.borderSubtle), 1.0f);
@@ -1628,7 +1655,7 @@ void LiveConnectionsView::PaintLogsViewport(HDC hdc, Gdiplus::Graphics& g) {
     if (logEntries_.empty()) {
         SetTextColor(hdc, pal.textMuted);
         RECT emp = rcLogsViewport_;
-        DrawTextW(hdc, Localization::TW("Audit.Logs.Empty").c_str(), -1, &emp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, Localization::TW("Audit.Logs.Empty").c_str(), -1, &emp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(hdc, oldF);
         return;
     }
@@ -1697,10 +1724,10 @@ void LiveConnectionsView::PaintLogsViewport(HDC hdc, Gdiplus::Graphics& g) {
         return ranges;
     };
 
-    SelectObject(hdc, res.fontRegular);
-    TEXTMETRICW bodyTm{};
-    GetTextMetricsW(hdc, &bodyTm);
-    int textOffsetY = std::max(0, (logLineH_ - static_cast<int>(bodyTm.tmHeight)) / 2);
+    HFONT bodyFont = res.fontMono ? res.fontMono : res.fontRegular;
+    SelectObject(hdc, bodyFont);
+    int bodyH = DirectRender::GetFontLineHeightDWrite(hdc, bodyFont);
+    int textOffsetY = std::max(0, (logLineH_ - bodyH) / 2);
 
     Gdiplus::Pen rowHair(ToGpColor(pal.hairline), 1.0f);
     for (size_t i = firstIdx; i < logEntries_.size() && i < logRowTops_.size(); ++i) {
@@ -1741,9 +1768,9 @@ void LiveConnectionsView::PaintLogsViewport(HDC hdc, Gdiplus::Graphics& g) {
         int metaBot = metaTop + logHeaderH_ - res.S(2);
 
         std::wstring tsTxt = FormatEventTimeShortW(e.timestampEpoch);
-        SelectObject(hdc, res.fontMono ? res.fontMono : res.fontSmall);
+        SelectObject(hdc, res.fontMonoSmall ? res.fontMonoSmall : res.fontSmall);
         SIZE tsz{};
-        GetTextExtentPoint32W(hdc, tsTxt.c_str(), static_cast<int>(tsTxt.size()), &tsz);
+        DWriteGetTextExtent(hdc, tsTxt.c_str(), static_cast<int>(tsTxt.size()), &tsz);
         RECT tsRc = { innerL, metaTop, innerL + tsz.cx + res.S(4), metaBot };
         DrawHighlightedTextMultiW(hdc, tsTxt, hlKws, tsRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, pal.textMuted, res.dpi, isSel);
 
@@ -1751,11 +1778,11 @@ void LiveConnectionsView::PaintLogsViewport(HDC hdc, Gdiplus::Graphics& g) {
         COLORREF lvlCol = LogLevelSemanticColor(e.level, pal, acc);
         SelectObject(hdc, res.fontSmallBold);
         SIZE lsz{};
-        GetTextExtentPoint32W(hdc, lvlTxt.c_str(), static_cast<int>(lvlTxt.size()), &lsz);
+        DWriteGetTextExtent(hdc, lvlTxt.c_str(), static_cast<int>(lvlTxt.size()), &lsz);
         RECT lvlRc = { tsRc.right + res.S(8), metaTop, tsRc.right + res.S(8) + lsz.cx + res.S(6), metaBot };
         DrawHighlightedTextMultiW(hdc, lvlTxt, hlKws, lvlRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, lvlCol, res.dpi, isSel);
 
-        SelectObject(hdc, res.fontRegular);
+        SelectObject(hdc, bodyFont);
         COLORREF bodyCol = (e.eventKind == "DIAL_ERROR" || e.eventKind == "RELAY_ERROR" || EqualsIgnoreCase(e.level, "ERROR"))
             ? pal.textPrimary
             : (EqualsIgnoreCase(e.level, "DEBUG") ? pal.textSecondary : pal.textPrimary);
@@ -1786,7 +1813,7 @@ void LiveConnectionsView::PaintLogsViewport(HDC hdc, Gdiplus::Graphics& g) {
             auto measureSubX = [&](size_t relChars) -> int {
                 if (relChars == 0) return 0;
                 SIZE s{};
-                GetTextExtentPoint32W(hdc, linePtr, static_cast<int>(relChars), &s);
+                DWriteGetTextExtent(hdc, linePtr, static_cast<int>(relChars), &s);
                 return static_cast<int>(s.cx);
             };
 
@@ -1805,8 +1832,9 @@ void LiveConnectionsView::PaintLogsViewport(HDC hdc, Gdiplus::Graphics& g) {
             }
 
             if (lineLen > 0) {
+                RECT lineClip{ innerL, ly, contentR, ly + logLineH_ };
                 SetTextColor(hdc, bodyCol);
-                ExtTextOutW(hdc, innerL, textY, 0, nullptr, linePtr, static_cast<UINT>(lineLen), nullptr);
+                DWriteExtTextOut(hdc, innerL, textY, ETO_CLIPPED, &lineClip, linePtr, static_cast<UINT>(lineLen));
             }
 
             if (!kwRanges.empty() && lineLen > 0) {
@@ -1815,13 +1843,11 @@ void LiveConnectionsView::PaintLogsViewport(HDC hdc, Gdiplus::Graphics& g) {
                     size_t kb = std::min(mr.second, span.end);
                     if (ka >= kb) continue;
                     int kx1 = innerL + measureSubX(ka - span.start);
-                    int kx2 = innerL + measureSubX(kb - span.start);
+                    int kx2 = std::min<int>(contentR, innerL + measureSubX(kb - span.start));
                     if (kx2 > kx1) {
-                        int kDc = SaveDC(hdc);
-                        IntersectClipRect(hdc, kx1, ly, std::min<int>(contentR, kx2), ly + logLineH_);
+                        RECT kClip{ kx1, ly, kx2, ly + logLineH_ };
                         SetTextColor(hdc, acc.base);
-                        ExtTextOutW(hdc, innerL, textY, 0, nullptr, linePtr, static_cast<UINT>(lineLen), nullptr);
-                        RestoreDC(hdc, kDc);
+                        DWriteExtTextOut(hdc, innerL, textY, ETO_CLIPPED, &kClip, linePtr, static_cast<UINT>(lineLen));
                     }
                 }
             }
@@ -1839,11 +1865,9 @@ void LiveConnectionsView::PaintLogsViewport(HDC hdc, Gdiplus::Graphics& g) {
                     if (sx2 > sx1) {
                         Gdiplus::SolidBrush selFill(ToGpColor(acc.base));
                         g.FillRectangle(&selFill, sx1, ly, sx2 - sx1, logLineH_);
-                        int sDc = SaveDC(hdc);
-                        IntersectClipRect(hdc, sx1, ly, sx2, ly + logLineH_);
+                        RECT sClip{ sx1, ly, sx2, ly + logLineH_ };
                         SetTextColor(hdc, RGB(255, 255, 255));
-                        ExtTextOutW(hdc, innerL, textY, 0, nullptr, linePtr, static_cast<UINT>(lineLen), nullptr);
-                        RestoreDC(hdc, sDc);
+                        DWriteExtTextOut(hdc, innerL, textY, ETO_CLIPPED, &sClip, linePtr, static_cast<UINT>(lineLen));
                     }
                 }
             }
@@ -1926,7 +1950,7 @@ void LiveConnectionsView::PaintLogsActionBar(HDC hdc, Gdiplus::Graphics& g) {
         }
         SetTextColor(hdc, (lockedHeld && logsHasPendingUpdates_) ? ThemeManager::Accent().base : pal.textSecondary);
         RECT trc = { leftX, rcActionBar_.top, maxTextR, rcActionBar_.bottom };
-        DrawTextW(hdc, summary.c_str(), -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, summary.c_str(), -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, summary, trc);
     }
 
@@ -1947,7 +1971,7 @@ void LiveConnectionsView::PaintLogsActionBar(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, fg);
         RECT tr = { br.left + res.S(8), br.top, br.right - res.S(8), br.bottom };
         std::wstring btnLbl = Localization::TW(btnKeys[i]);
-        DrawTextW(hdc, btnLbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, btnLbl.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, btnLbl, tr);
     }
     SelectObject(hdc, oldF);

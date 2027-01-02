@@ -106,11 +106,11 @@ void SparklineChart::Draw(
 
     // 右上角峰值标尺文本
     std::wstring peakTxt = FormatRateW(static_cast<int64_t>(peak));
-    HGDIOBJ of = SelectObject(hdc, res.fontSmall);
+    HGDIOBJ of = SelectObject(hdc, res.fontMonoSmall);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, th.textMuted);
-    RECT pkRc{ rc.right - res.S(104), rc.top, rc.right - res.S(2), rc.top + res.S(18) };
-    DrawTextW(hdc, peakTxt.c_str(), -1, &pkRc, DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    RECT pkRc{ rc.right - res.S(108), rc.top, rc.right - res.S(2), rc.top + res.S(18) };
+    DWriteDrawText(hdc, peakTxt.c_str(), -1, &pkRc, DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
 
     // 悬浮十字准星、数据锚点与按精确字宽计算的读数浮窗
     if (hoverSlot >= 0 && hoverSlot < static_cast<int>(kSlots)) {
@@ -134,7 +134,7 @@ void SparklineChart::Draw(
         std::wstring tip = L"-" + std::to_wstring(secAgo) + L"s  ↓ " + FormatRateW(dn) + L"  ↑ " + FormatRateW(up);
 
         SIZE sz{};
-        GetTextExtentPoint32W(hdc, tip.c_str(), static_cast<int>(tip.size()), &sz);
+        DWriteGetTextExtent(hdc, tip.c_str(), static_cast<int>(tip.size()), &sz);
         int padX = res.S(10);
         int tipW = sz.cx + padX * 2 + res.S(4);
         int tipH = sz.cy + res.S(8);
@@ -143,7 +143,7 @@ void SparklineChart::Draw(
         RECT tipRc{ tipX, rc.top + res.S(2), tipX + tipW, rc.top + res.S(2) + tipH };
         DrawRoundRectAA(g, tipRc, 5.0f * sf, ToGpColor(th.bgSurface, 248), ToGpColor(th.borderStrong), 1.0f);
         SetTextColor(hdc, th.textPrimary);
-        DrawTextW(hdc, tip.c_str(), -1, &tipRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, tip.c_str(), -1, &tipRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     SelectObject(hdc, of);

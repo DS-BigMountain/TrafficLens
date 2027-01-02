@@ -2,6 +2,7 @@
 
 #include "../common/StringUtil.h"
 #include "../common/TimeUtil.h"
+#include "DirectRender.h"
 #include <shobjidl.h>
 #include <cstdio>
 #include <string>
@@ -41,7 +42,7 @@ inline std::vector<std::wstring> WrapTextToLinesW(
 
     if (text.find_first_of(L"\r\n") == std::wstring::npos) {
         SIZE fullSz{};
-        if (GetTextExtentPoint32W(hdc, text.c_str(), static_cast<int>(text.size()), &fullSz) && fullSz.cx <= maxWidth) {
+        if (DWriteGetTextExtent(hdc, text.c_str(), static_cast<int>(text.size()), &fullSz) && fullSz.cx <= maxWidth) {
             out.push_back(text);
             return out;
         }
@@ -74,7 +75,7 @@ inline std::vector<std::wstring> WrapTextToLinesW(
             }
             if (outTruncated) {
                 SIZE sz{};
-                if (GetTextExtentPoint32W(hdc, rem.c_str(), static_cast<int>(rem.size()), &sz) && sz.cx > maxWidth) {
+                if (DWriteGetTextExtent(hdc, rem.c_str(), static_cast<int>(rem.size()), &sz) && sz.cx > maxWidth) {
                     *outTruncated = true;
                 }
             }
@@ -83,7 +84,7 @@ inline std::vector<std::wstring> WrapTextToLinesW(
         }
         int fit = 0;
         SIZE sz{};
-        GetTextExtentExPointW(hdc, text.c_str() + pos, static_cast<int>(segRem), maxWidth, &fit, nullptr, &sz);
+        DWriteGetTextExtentEx(hdc, text.c_str() + pos, static_cast<int>(segRem), maxWidth, &fit, &sz);
         if (fit <= 0) fit = 1;
         size_t lineEnd = pos + static_cast<size_t>(fit);
         if (lineEnd < segEnd) {

@@ -36,7 +36,7 @@ void TrendBarChart::Draw(
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, th.textMuted);
         RECT emptyRc = rc;
-        DrawTextW(hdc, Localization::TW("Overview.TrendEmpty").c_str(), -1, &emptyRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DWriteDrawText(hdc, Localization::TW("Overview.TrendEmpty").c_str(), -1, &emptyRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(hdc, of);
         return;
     }
@@ -60,7 +60,7 @@ void TrendBarChart::Draw(
     // 水平参考线与 Y 轴刻度（3 档：峰值 / 半峰 / 0）
     Gdiplus::Pen gridPen(ToGpColor(th.hairline), 1.0f);
     gridPen.SetDashStyle(Gdiplus::DashStyleDot);
-    HGDIOBJ of = SelectObject(hdc, res.fontSmall);
+    HGDIOBJ of = SelectObject(hdc, res.fontMonoSmall);
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, th.textMuted);
 
@@ -75,7 +75,7 @@ void TrendBarChart::Draw(
         int64_t val = static_cast<int64_t>((maxVal * i) / 2.0);
         std::wstring lbl = (i == 0) ? L"0" : FormatBytesW(val);
         RECT yRc{ rc.left, static_cast<LONG>(y) - res.S(11), plot.left - res.S(10), static_cast<LONG>(y) + res.S(11) };
-        DrawTextW(hdc, lbl.c_str(), -1, &yRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, lbl.c_str(), -1, &yRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     size_t n = points.size();
@@ -169,7 +169,7 @@ void TrendBarChart::Draw(
                 RECT xRc{ lblL, plot.bottom + res.S(4), lblR, rc.bottom };
                 std::wstring xl = Utf8ToWide(pt.label);
                 SetTextColor(hdc, hov ? th.textPrimary : th.textMuted);
-                DrawTextW(hdc, xl.c_str(), -1, &xRc, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+                DWriteDrawText(hdc, xl.c_str(), -1, &xRc, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
             }
         }
     }
@@ -216,7 +216,7 @@ void TrendBarChart::Draw(
             bool boundHov = (hoveredIndex >= 0 && (static_cast<int>(k) == hoveredIndex || static_cast<int>(k) == hoveredIndex + 1));
             RECT xRc{ lblL, plot.bottom + tickH + res.S(2), lblR, rc.bottom };
             SetTextColor(hdc, boundHov ? th.textPrimary : th.textMuted);
-            DrawTextW(hdc, xl.c_str(), -1, &xRc, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+            DWriteDrawText(hdc, xl.c_str(), -1, &xRc, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
         }
     }
 
@@ -228,10 +228,10 @@ void TrendBarChart::Draw(
         std::wstring line2 = L"↓ " + FormatBytesW(pt.downloadBytes) + L"   ↑ " + FormatBytesW(pt.uploadBytes);
 
         SIZE s1{}, s2{};
-        SelectObject(hdc, res.fontMedium);
-        GetTextExtentPoint32W(hdc, line1.c_str(), static_cast<int>(line1.size()), &s1);
-        SelectObject(hdc, res.fontSmall);
-        GetTextExtentPoint32W(hdc, line2.c_str(), static_cast<int>(line2.size()), &s2);
+        SelectObject(hdc, res.fontMonoMedium);
+        DWriteGetTextExtent(hdc, line1.c_str(), static_cast<int>(line1.size()), &s1);
+        SelectObject(hdc, res.fontMonoSmall);
+        DWriteGetTextExtent(hdc, line2.c_str(), static_cast<int>(line2.size()), &s2);
 
         int padX = res.S(14);
         int padY = res.S(7);
@@ -244,19 +244,18 @@ void TrendBarChart::Draw(
         int tipY = plot.top + res.S(2);
         RECT tipRc{ tipX, tipY, tipX + tipW, tipY + tipH };
 
-        // 轻量投影描边浮窗，保证深浅模式下高对比且不裁剪文字
         RECT shadowRc{ tipRc.left, tipRc.top + res.S(2), tipRc.right, tipRc.bottom + res.S(2) };
         DrawRoundRectAA(g, shadowRc, 6.0f * sf, Gdiplus::Color(th.isDark ? 90 : 22, 15, 23, 42), Gdiplus::Color(0, 0, 0, 0), 0.0f);
         DrawRoundRectAA(g, tipRc, 6.0f * sf, ToGpColor(th.bgSurface, 250), ToGpColor(th.borderStrong), 1.0f);
 
         RECT r1{ tipRc.left + padX, tipRc.top + padY, tipRc.right - padX, tipRc.top + padY + s1.cy + res.S(2) };
         RECT r2{ tipRc.left + padX, r1.bottom + lineGap - res.S(1), tipRc.right - padX, tipRc.bottom - padY + res.S(1) };
-        SelectObject(hdc, res.fontMedium);
+        SelectObject(hdc, res.fontMonoMedium);
         SetTextColor(hdc, th.textPrimary);
-        DrawTextW(hdc, line1.c_str(), -1, &r1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(hdc, res.fontSmall);
+        DWriteDrawText(hdc, line1.c_str(), -1, &r1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, res.fontMonoSmall);
         SetTextColor(hdc, th.textSecondary);
-        DrawTextW(hdc, line2.c_str(), -1, &r2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, line2.c_str(), -1, &r2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     SelectObject(hdc, of);

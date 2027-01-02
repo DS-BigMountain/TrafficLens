@@ -47,7 +47,8 @@ public:
         const std::vector<std::string>& oldKeys,
         const std::vector<std::string>& newKeys,
         bool& suppressNotify,
-        const std::string& explicitSelectKey = {});
+        const std::string& explicitSelectKey = {},
+        bool forceResetScroll = false);
 
     static void DrawRowBottomHairline(HDC hdc, const RECT& rc);
     static void FillSubItemBackground(HDC hdc, const RECT& rc, COLORREF bg);

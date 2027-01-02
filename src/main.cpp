@@ -10,6 +10,7 @@
 #include "services/TrayService.h"
 #include "storage/ConfigStore.h"
 #include "storage/TrafficDatabase.h"
+#include "ui/DirectRender.h"
 #include "ui/MainWindow.h"
 #include "ui/ThemeManager.h"
 #include <winsock2.h>
@@ -328,6 +329,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         tray->Shutdown();
         tray.reset();
         database.CheckpointWal(true);
+        DirectRender::Shutdown();
     }
     Logger::Shutdown();
 

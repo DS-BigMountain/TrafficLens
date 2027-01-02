@@ -140,7 +140,16 @@ struct UnifiedCalState {
         const auto& acc = ThemeManager::Accent();
 
         HDC memDc = CreateCompatibleDC(hdc);
-        HBITMAP bmp = CreateCompatibleBitmap(hdc, cw, ch);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = cw;
+        bmi.bmiHeader.biHeight = -ch;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP bmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bmp) bmp = CreateCompatibleBitmap(hdc, cw, ch);
         HGDIOBJ oldBmp = SelectObject(memDc, bmp);
         RECT rc{ 0, 0, cw, ch };
         FillRect(memDc, &rc, res.brSurface);
@@ -160,7 +169,7 @@ struct UnifiedCalState {
             if (rangeMode) {
                 RECT tRc{ pad, S(8), cw - pad, S(26) };
                 SetTextColor(memDc, th.textPrimary);
-                DrawTextW(memDc, Localization::TW("RangePopup.Title").c_str(), -1, &tRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                DWriteDrawText(memDc, Localization::TW("RangePopup.Title").c_str(), -1, &tRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
                 auto drawField = [&](const RECT& fRc, const char* lblKey, const SYSTEMTIME& dt, bool active, bool hover) {
                     COLORREF border = active ? acc.base : (hover ? th.textSecondary : th.borderStrong);
@@ -170,13 +179,13 @@ struct UnifiedCalState {
                     RECT lRc{ fRc.left + S(9), fRc.top + S(2), fRc.right - S(8), fRc.top + S(16) };
                     SelectObject(memDc, res.fontBadge);
                     SetTextColor(memDc, th.textSecondary);
-                    DrawTextW(memDc, Localization::TW(lblKey).c_str(), -1, &lRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    DWriteDrawText(memDc, Localization::TW(lblKey).c_str(), -1, &lRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
                     RECT vRc{ fRc.left + S(9), fRc.top + S(16), fRc.right - S(8), fRc.bottom - S(2) };
-                    SelectObject(memDc, res.fontMedium);
+                    SelectObject(memDc, res.fontMonoMedium);
                     SetTextColor(memDc, th.textPrimary);
                     std::wstring ds = FormatIsoDateW(dt);
-                    DrawTextW(memDc, ds.c_str(), -1, &vRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    DWriteDrawText(memDc, ds.c_str(), -1, &vRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 };
 
                 bool startHover = (hoveredIdx >= 0 && hoveredIdx < static_cast<int>(hits.size()) && hits[static_cast<size_t>(hoveredIdx)].kind == 1);
@@ -187,7 +196,7 @@ struct UnifiedCalState {
                 RECT dashRc{ rcStartField.right, rcStartField.top, rcEndField.left, rcStartField.bottom };
                 SelectObject(memDc, res.fontSmall);
                 SetTextColor(memDc, th.textMuted);
-                DrawTextW(memDc, L"—", -1, &dashRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DWriteDrawText(memDc, L"—", -1, &dashRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
 
             wchar_t monBuf[16];
@@ -196,7 +205,7 @@ struct UnifiedCalState {
             RECT mRc{ rcCalHdr.left + S(30), rcCalHdr.top, rcCalHdr.right - S(30), rcCalHdr.bottom };
             SelectObject(memDc, res.fontMedium);
             SetTextColor(memDc, th.textPrimary);
-            DrawTextW(memDc, mTitle.c_str(), -1, &mRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DWriteDrawText(memDc, mTitle.c_str(), -1, &mRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
             bool isEn = (Localization::CurrentLanguage() == "en-US");
             static constexpr const wchar_t* WkZh[7] = { L"日", L"一", L"二", L"三", L"四", L"五", L"六" };
@@ -207,7 +216,7 @@ struct UnifiedCalState {
             SetTextColor(memDc, th.textMuted);
             for (int c = 0; c < 7; ++c) {
                 RECT wr{ pad + c * cellW, wkY, pad + (c + 1) * cellW, wkY + S(20) };
-                DrawTextW(memDc, isEn ? WkEn[c] : WkZh[c], -1, &wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DWriteDrawText(memDc, isEn ? WkEn[c] : WkZh[c], -1, &wr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
 
             Gdiplus::Pen sepPen(ToGpColor(th.hairline), 1.0f);
@@ -252,10 +261,10 @@ struct UnifiedCalState {
                         DrawRoundRectAA(g, h.rect, 5.0f * sf, ToGpColor(th.bgSurfaceAlt), ToGpColor(th.borderStrong), 1.0f);
                     }
 
-                    SelectObject(memDc, (isStart || isEnd || isToday) ? res.fontHeader : res.fontSmall);
+                    SelectObject(memDc, (isStart || isEnd || isToday) ? res.fontMonoMedium : res.fontMonoSmall);
                     SetTextColor(memDc, (isStart || isEnd) ? accentFg : th.textPrimary);
                     std::wstring ds = std::to_wstring(h.val);
-                    DrawTextW(memDc, ds.c_str(), -1, const_cast<LPRECT>(&h.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    DWriteDrawText(memDc, ds.c_str(), -1, const_cast<LPRECT>(&h.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 } else if (h.kind == 6) {
                     DrawRoundRectAA(g, h.rect, 5.0f * sf,
                         ToGpColor(hover ? th.bgHover : th.bgSurfaceAlt),
@@ -265,7 +274,7 @@ struct UnifiedCalState {
                     const char* key = rangeMode ? RangePresetKeys[h.val] : SinglePresetKeys[h.val];
                     std::wstring presetTxt = Localization::TW(key);
                     RECT pr{ h.rect.left + S(3), h.rect.top, h.rect.right - S(3), h.rect.bottom };
-                    DrawTextW(memDc, presetTxt.c_str(), -1, &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    DWriteDrawText(memDc, presetTxt.c_str(), -1, &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     tooltip.RegisterIfTruncated(memDc, presetTxt, pr);
                 } else if (h.kind == 7) {
                     DrawRoundRectAA(g, h.rect, 6.0f * sf,
@@ -273,14 +282,14 @@ struct UnifiedCalState {
                         ToGpColor(th.borderStrong), 1.0f);
                     SelectObject(memDc, res.fontRegular);
                     SetTextColor(memDc, th.textPrimary);
-                    DrawTextW(memDc, Localization::TW("RangePopup.Cancel").c_str(), -1, const_cast<LPRECT>(&h.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    DWriteDrawText(memDc, Localization::TW("RangePopup.Cancel").c_str(), -1, const_cast<LPRECT>(&h.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 } else if (h.kind == 8) {
                     DrawRoundRectAA(g, h.rect, 6.0f * sf,
                         ToGpColor(hover ? acc.hover : acc.base),
                         ToGpColor(acc.base, 0), 0.0f);
                     SelectObject(memDc, res.fontRegular);
                     SetTextColor(memDc, accentFg);
-                    DrawTextW(memDc, Localization::TW("RangePopup.Apply").c_str(), -1, const_cast<LPRECT>(&h.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    DWriteDrawText(memDc, Localization::TW("RangePopup.Apply").c_str(), -1, const_cast<LPRECT>(&h.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
             }
             SelectObject(memDc, of);

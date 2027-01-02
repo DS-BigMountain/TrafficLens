@@ -66,7 +66,16 @@ struct ExpDlgState {
         ReleaseBackBuffer();
         HDC dc = CreateCompatibleDC(hdc);
         if (!dc) return false;
-        HBITMAP bmp = CreateCompatibleBitmap(hdc, cw, ch);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = cw;
+        bmi.bmiHeader.biHeight = -ch;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP bmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bmp) bmp = CreateCompatibleBitmap(hdc, cw, ch);
         if (!bmp) {
             DeleteDC(dc);
             return false;
@@ -193,7 +202,7 @@ struct ExpDlgState {
             HGDIOBJ of = SelectObject(memDc, res.fontSection);
             SetTextColor(memDc, th.textPrimary);
             RECT tRc{ pad + S(24), S(10), cw - pad, S(32) };
-            DrawTextW(memDc, Localization::TW("ExportDlg.Title").c_str(), -1, &tRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            DWriteDrawText(memDc, Localization::TW("ExportDlg.Title").c_str(), -1, &tRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
             DrawElevatedCard(g, rcCard, 8.0f * sf);
 
@@ -202,7 +211,7 @@ struct ExpDlgState {
                 SetTextColor(memDc, th.textPrimary);
                 std::wstring lblTxt = Localization::TW(lblKey);
                 RECT lr{ rcCard.left + S(16), dockRc.top, dockRc.left - S(8), dockRc.bottom };
-                DrawTextW(memDc, lblTxt.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(memDc, lblTxt.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 tooltip.RegisterIfTruncated(memDc, lblTxt, lr);
 
                 DrawRoundRectAA(g, dockRc, 6.0f * sf, ToGpColor(th.bgDockTrack), ToGpColor(th.borderSubtle), 1.0f);
@@ -217,7 +226,7 @@ struct ExpDlgState {
                     SelectObject(memDc, active ? res.fontSmallBold : res.fontSmall);
                     SetTextColor(memDc, active ? acc.base : th.textSecondary);
                     std::wstring txt = textFn(h);
-                    DrawTextW(memDc, txt.c_str(), -1, const_cast<LPRECT>(&h.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    DWriteDrawText(memDc, txt.c_str(), -1, const_cast<LPRECT>(&h.rect), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                     tooltip.RegisterIfTruncated(memDc, txt, h.rect);
                 }
             };
@@ -248,16 +257,16 @@ struct ExpDlgState {
                 SetTextColor(memDc, th.textPrimary);
                 std::wstring spanTxt = Localization::TW("ExportDlg.DateSpanLabel");
                 RECT spLbl{ rcCard.left + S(16), rcStartBox.top, rcStartBox.left - S(8), rcStartBox.bottom };
-                DrawTextW(memDc, spanTxt.c_str(), -1, &spLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(memDc, spanTxt.c_str(), -1, &spLbl, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 tooltip.RegisterIfTruncated(memDc, spanTxt, spLbl);
 
                 auto drawDateBox = [&](const RECT& box, const SYSTEMTIME& dt, int kind) {
                     bool hov = (hoveredIdx >= 0 && hoveredIdx < static_cast<int>(hits.size()) && hits[static_cast<size_t>(hoveredIdx)].kind == kind);
                     DrawRoundRectAA(g, box, 6.0f * sf, ToGpColor(hov ? th.bgHover : th.bgSurface), ToGpColor(hov ? th.textSecondary : th.borderStrong), 1.0f);
                     RECT txtRc{ box.left + S(12), box.top, box.right - S(30), box.bottom };
-                    SelectObject(memDc, res.fontRegular);
+                    SelectObject(memDc, res.fontMono);
                     SetTextColor(memDc, th.textPrimary);
-                    DrawTextW(memDc, FormatIsoDateW(dt).c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                    DWriteDrawText(memDc, FormatIsoDateW(dt).c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                     float icSz = 13.5f * sf;
                     DrawVectorIcon(g, VectorIconId::Calendar, static_cast<float>(box.right - S(10)) - icSz,
                         static_cast<float>(box.top) + (static_cast<float>(box.bottom - box.top) - icSz) * 0.5f,
@@ -267,7 +276,7 @@ struct ExpDlgState {
                 RECT toRc{ rcStartBox.right, rcStartBox.top, rcEndBox.left, rcStartBox.bottom };
                 SelectObject(memDc, res.fontSmall);
                 SetTextColor(memDc, th.textSecondary);
-                DrawTextW(memDc, Localization::TW("ExportDlg.To").c_str(), -1, &toRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                DWriteDrawText(memDc, Localization::TW("ExportDlg.To").c_str(), -1, &toRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 drawDateBox(rcEndBox, opts.range.customEnd, 5);
             }
 
@@ -277,7 +286,7 @@ struct ExpDlgState {
             SelectObject(memDc, res.fontRegular);
             SetTextColor(memDc, th.textPrimary);
             std::wstring anonTxt = Localization::TW("ExportDlg.Anonymize");
-            DrawTextW(memDc, anonTxt.c_str(), -1, &aTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DWriteDrawText(memDc, anonTxt.c_str(), -1, &aTxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             tooltip.RegisterIfTruncated(memDc, anonTxt, aTxt);
             DrawFluentToggleAA(g, rcAnonToggle, opts.anonymize, anonHov, res.dpi);
 
@@ -454,7 +463,16 @@ struct HealthPopState {
         ReleaseBackBuffer();
         HDC dc = CreateCompatibleDC(hdc);
         if (!dc) return false;
-        HBITMAP bmp = CreateCompatibleBitmap(hdc, cw, ch);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = cw;
+        bmi.bmiHeader.biHeight = -ch;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP bmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bmp) bmp = CreateCompatibleBitmap(hdc, cw, ch);
         if (!bmp) {
             DeleteDC(dc);
             return false;
@@ -509,7 +527,7 @@ struct HealthPopState {
             HGDIOBJ of = SelectObject(memDc, res.fontHeader);
             SetTextColor(memDc, th.textPrimary);
             RECT hdrRc{ pad, S(8), cw - pad, S(28) };
-            DrawTextW(memDc, Localization::TW("Settings.DiagSection").c_str(), -1, &hdrRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            DWriteDrawText(memDc, Localization::TW("Settings.DiagSection").c_str(), -1, &hdrRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
             auto drawProbeRow = [&](int y, VectorIconId icon, const std::wstring& title, bool enabled, bool connected, const std::wstring& status, const std::wstring& sub) {
                 RECT card{ pad, y, cw - pad, y + S(46) };
@@ -521,13 +539,13 @@ struct HealthPopState {
                 SelectObject(memDc, res.fontMedium);
                 SetTextColor(memDc, (!enabled || connected) ? th.textPrimary : th.dangerFg);
                 std::wstring line1 = title + L"  ·  " + status;
-                DrawTextW(memDc, line1.c_str(), -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(memDc, line1.c_str(), -1, &t1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 tooltip.RegisterIfTruncated(memDc, line1, t1);
 
                 RECT t2{ card.left + S(28), card.top + S(23), card.right - S(8), card.bottom - S(4) };
                 SelectObject(memDc, res.fontSmall);
                 SetTextColor(memDc, th.textSecondary);
-                DrawTextW(memDc, sub.c_str(), -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(memDc, sub.c_str(), -1, &t2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 tooltip.RegisterIfTruncated(memDc, sub, t2);
             };
 
@@ -546,7 +564,7 @@ struct HealthPopState {
                 DrawRoundRectAA(g, btns[i].rc, 4.0f * sf, ToGpColor(hov ? th.bgHover : th.bgSurface), ToGpColor(th.borderStrong), 1.0f);
                 SelectObject(memDc, res.fontSmall);
                 SetTextColor(memDc, th.textPrimary);
-                DrawTextW(memDc, btns[i].text.c_str(), -1, const_cast<LPRECT>(&btns[i].rc), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                DWriteDrawText(memDc, btns[i].text.c_str(), -1, const_cast<LPRECT>(&btns[i].rc), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                 tooltip.RegisterIfTruncated(memDc, btns[i].text, btns[i].rc);
             }
             SelectObject(memDc, of);

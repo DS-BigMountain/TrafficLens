@@ -1,4 +1,5 @@
 #include "ToastBanner.h"
+#include "../DirectRender.h"
 #include "../ThemeManager.h"
 #include "../VectorGraphics.h"
 #include <algorithm>
@@ -129,28 +130,14 @@ bool ToastBanner::RenderSurface(HWND owner, const UiResources& res, BYTE alpha) 
     HDC screenDc = GetDC(nullptr);
     if (!screenDc) return false;
 
-    // 1. 测量文本尺寸（使用与主界面一致的 Microsoft YaHei UI 字号）
-    Gdiplus::FontFamily family(L"Microsoft YaHei UI");
-    Gdiplus::FontFamily fallback(L"Segoe UI");
-    const Gdiplus::FontFamily& useFam = family.IsAvailable() ? family : fallback;
-    float fontPx = 13.5f * sf;
-    Gdiplus::Font font(&useFam, fontPx, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-
-    Gdiplus::StringFormat fmt(Gdiplus::StringFormat::GenericTypographic());
-    fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-    fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-    fmt.SetAlignment(Gdiplus::StringAlignmentNear);
-    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-
     float measuredW = 140.0f * sf;
     {
-        Gdiplus::Graphics mg(screenDc);
-        mg.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-        Gdiplus::RectF layout(0.0f, 0.0f, static_cast<float>(maxCardW), 40.0f * sf);
-        Gdiplus::RectF bound;
-        if (mg.MeasureString(text_.c_str(), static_cast<INT>(text_.size()), &font, layout, &fmt, &bound) == Gdiplus::Ok) {
-            measuredW = std::ceil(bound.Width) + 4.0f * sf;
+        HGDIOBJ oldF = SelectObject(screenDc, res.fontRegular);
+        SIZE sz{};
+        if (DWriteGetTextExtent(screenDc, text_.c_str(), static_cast<int>(text_.size()), &sz)) {
+            measuredW = static_cast<float>(sz.cx) + 6.0f * sf;
         }
+        if (oldF) SelectObject(screenDc, oldF);
     }
 
     int padL = res.S(14);
@@ -166,7 +153,7 @@ bool ToastBanner::RenderSurface(HWND owner, const UiResources& res, BYTE alpha) 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = totalW;
-    bmi.bmiHeader.biHeight = -totalH; // top-down DIB
+    bmi.bmiHeader.biHeight = -totalH;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -183,65 +170,63 @@ bool ToastBanner::RenderSurface(HWND owner, const UiResources& res, BYTE alpha) 
     std::memset(bits, 0, static_cast<size_t>(totalW) * static_cast<size_t>(totalH) * 4);
     HGDIOBJ oldBmp = SelectObject(memDc, bmp);
 
+    float rad = 7.0f * sf;
+    RECT cardRc{ shadowPad, shadowPad, shadowPad + cardW, shadowPad + cardH };
+    RECT fullRc{ 0, 0, totalW, totalH };
+    COLORREF cardBg = th.isDark ? RGB(34, 40, 52) : RGB(255, 255, 255);
+    COLORREF cardBd = isError_ ? th.dangerBorder : (th.isDark ? th.borderStrong : RGB(212, 220, 232));
+    COLORREF accentCol = isError_ ? th.dangerFg : acc.base;
+    COLORREF fgCol = th.textPrimary;
+
+    {
+        DirectRender::DcScope scope(memDc, fullRc, true);
+        if (scope.Valid()) {
+            ID2D1DCRenderTarget* rt = scope.Target();
+            const float shadowAlpha[3] = { th.isDark ? 0.14f : 0.055f, th.isDark ? 0.19f : 0.08f, th.isDark ? 0.25f : 0.11f };
+            const int shadowGrow[3]  = { res.S(4), res.S(2), res.S(1) };
+            const int shadowOffY[3]  = { res.S(3), res.S(2), res.S(1) };
+            for (int i = 0; i < 3; ++i) {
+                RECT sRc{
+                    cardRc.left - shadowGrow[i],
+                    cardRc.top - shadowGrow[i] + shadowOffY[i],
+                    cardRc.right + shadowGrow[i],
+                    cardRc.bottom + shadowGrow[i] + shadowOffY[i]
+                };
+                float sr = rad + static_cast<float>(shadowGrow[i]);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(scope.ToD2DRect(sRc), sr, sr), scope.Brush(RGB(0, 0, 0), shadowAlpha[i]));
+            }
+
+            D2D1_RECT_F cF = scope.ToD2DRect(cardRc);
+            D2D1_RECT_F innerC = D2D1::RectF(cF.left + 0.5f, cF.top + 0.5f, cF.right - 0.5f, cF.bottom - 0.5f);
+            float innerR = std::max(0.0f, rad - 0.5f);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(innerC, innerR, innerR), scope.Brush(cardBg, 0.98f));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(innerC, innerR, innerR), scope.Brush(cardBd, 1.0f), 1.0f);
+
+            D2D1_RECT_F barF = D2D1::RectF(
+                cF.left + static_cast<float>(res.S(4)),
+                cF.top + static_cast<float>(res.S(9)),
+                cF.left + static_cast<float>(res.S(4)) + 3.0f * sf,
+                cF.bottom - static_cast<float>(res.S(9)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(barF, 1.5f * sf, 1.5f * sf), scope.Brush(accentCol, 1.0f));
+        }
+    }
+
     {
         Gdiplus::Graphics g(memDc);
         g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
-        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-
-        float rad = 7.0f * sf;
-        RECT cardRc{ shadowPad, shadowPad, shadowPad + cardW, shadowPad + cardH };
-
-        // 多层柔和投影（清晰区分于下方列表内容，呈现轻量浮窗质感）
-        const int shadowAlpha[3] = { th.isDark ? 36 : 14, th.isDark ? 48 : 20, th.isDark ? 64 : 28 };
-        const int shadowGrow[3]  = { res.S(4), res.S(2), res.S(1) };
-        const int shadowOffY[3]  = { res.S(3), res.S(2), res.S(1) };
-        for (int i = 0; i < 3; ++i) {
-            RECT sRc{
-                cardRc.left - shadowGrow[i],
-                cardRc.top - shadowGrow[i] + shadowOffY[i],
-                cardRc.right + shadowGrow[i],
-                cardRc.bottom + shadowGrow[i] + shadowOffY[i]
-            };
-            Gdiplus::GraphicsPath sp;
-            AddRoundRectPath(sp,
-                static_cast<float>(sRc.left), static_cast<float>(sRc.top),
-                static_cast<float>(sRc.right - sRc.left), static_cast<float>(sRc.bottom - sRc.top),
-                rad + static_cast<float>(shadowGrow[i]));
-            Gdiplus::SolidBrush sb(Gdiplus::Color(static_cast<BYTE>(shadowAlpha[i]), 0, 0, 0));
-            g.FillPath(&sb, &sp);
-        }
-
-        // 浮窗主体卡片（Windows 11 Fluent 卡片质感 + 左侧语义细条）
-        COLORREF cardBg = th.isDark ? RGB(34, 40, 52) : RGB(255, 255, 255);
-        COLORREF cardBd = isError_ ? th.dangerBorder : (th.isDark ? th.borderStrong : RGB(212, 220, 232));
-        COLORREF accentCol = isError_ ? th.dangerFg : acc.base;
-        COLORREF fgCol = th.textPrimary;
-
-        DrawRoundRectAA(g, cardRc, rad, ToGpColor(cardBg, 250), ToGpColor(cardBd, 255), 1.0f);
-
-        Gdiplus::GraphicsPath barPath;
-        AddRoundRectPath(barPath,
-            static_cast<float>(cardRc.left + res.S(4)),
-            static_cast<float>(cardRc.top + res.S(9)),
-            3.0f * sf,
-            static_cast<float>(cardH - res.S(18)),
-            1.5f * sf);
-        Gdiplus::SolidBrush barBr(ToGpColor(accentCol, 255));
-        g.FillPath(&barBr, &barPath);
-
         float icSz = 14.0f * sf;
         DrawVectorIcon(g, isError_ ? VectorIconId::Alert : VectorIconId::Check,
             static_cast<float>(cardRc.left + padL),
             static_cast<float>(cardRc.top) + (static_cast<float>(cardH) - icSz) * 0.5f,
             icSz, isError_ ? th.dangerFg : th.successFg, 1.85f * sf);
-
-        float txtX = static_cast<float>(cardRc.left + padL + iconW + iconGap);
-        float txtW = std::max(10.0f, static_cast<float>(cardRc.right - padR) - txtX);
-        Gdiplus::RectF txtRect(txtX, static_cast<float>(cardRc.top), txtW, static_cast<float>(cardH));
-        Gdiplus::SolidBrush txtBr(ToGpColor(fgCol, 255));
-        g.DrawString(text_.c_str(), static_cast<INT>(text_.size()), &font, txtRect, &fmt, &txtBr);
     }
+
+    RECT txtRc{ cardRc.left + padL + iconW + iconGap, cardRc.top, cardRc.right - padR, cardRc.bottom };
+    DirectRender::DrawTextDirect(
+        memDc, text_, txtRc,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        fgCol, res.fontRegular, true);
 
     surfaceDc_ = memDc;
     surfaceBmp_ = bmp;

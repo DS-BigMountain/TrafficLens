@@ -342,16 +342,16 @@ void OverviewView::PaintTrendCard(HDC hdc, Gdiplus::Graphics& g) {
     SetTextColor(hdc, pal.textPrimary);
     std::wstring title = Localization::TW("Overview.TrendTitle");
     SIZE tsz{};
-    GetTextExtentPoint32W(hdc, title.c_str(), static_cast<int>(title.size()), &tsz);
-    RECT tr = { rcTrendCard_.left + pad, rcTrendCard_.top + res.S(8), rcTrendCard_.left + pad + tsz.cx + res.S(8), rcTrendCard_.top + res.S(30) };
-    DrawTextW(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DWriteGetTextExtent(hdc, title.c_str(), static_cast<int>(title.size()), &tsz);
+    RECT tr = { rcTrendCard_.left + pad, rcTrendCard_.top + res.S(7), rcTrendCard_.left + pad + tsz.cx + res.S(8), rcTrendCard_.top + res.S(31) };
+    DWriteDrawText(hdc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(hdc, res.fontSmall);
     std::wstring meta = Localization::TW(trendHourly_ ? "Overview.TrendHourly" : "Overview.TrendDaily");
     SetTextColor(hdc, pal.textMuted);
     RECT hr = { tr.right + res.S(4), rcTrendCard_.top + res.S(9), rcTrendCard_.right - res.S(210), rcTrendCard_.top + res.S(29) };
     if (hr.right > hr.left + res.S(36)) {
-        DrawTextW(hdc, meta.c_str(), -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, meta.c_str(), -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, meta, hr);
     }
 
@@ -364,11 +364,11 @@ void OverviewView::PaintTrendCard(HDC hdc, Gdiplus::Graphics& g) {
     int lx = rcTrendCard_.right - pad;
     for (int i = static_cast<int>(legends.size()) - 1; i >= 0; --i) {
         SIZE lsz{};
-        GetTextExtentPoint32W(hdc, legends[i].label.c_str(), static_cast<int>(legends[i].label.size()), &lsz);
+        DWriteGetTextExtent(hdc, legends[i].label.c_str(), static_cast<int>(legends[i].label.size()), &lsz);
         int textL = lx - lsz.cx;
         RECT lr = { textL, rcTrendCard_.top + res.S(9), lx, rcTrendCard_.top + res.S(29) };
         SetTextColor(hdc, pal.textSecondary);
-        DrawTextW(hdc, legends[i].label.c_str(), -1, &lr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DWriteDrawText(hdc, legends[i].label.c_str(), -1, &lr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         Gdiplus::SolidBrush swBr(ToGpColor(legends[i].color));
         Gdiplus::GraphicsPath sp;
         AddRoundRectPath(sp, static_cast<float>(textL - res.S(14)), static_cast<float>(rcTrendCard_.top + res.S(17)), res.Sf(10.0f), res.Sf(4.0f), res.Sf(2.0f));
@@ -397,9 +397,9 @@ void OverviewView::PaintBottomHeaders(HDC hdc, Gdiplus::Graphics& g) {
     SetTextColor(hdc, pal.textPrimary);
     std::wstring procTitle = Localization::TW("Overview.TopProcesses");
     SIZE ptsz{};
-    GetTextExtentPoint32W(hdc, procTitle.c_str(), static_cast<int>(procTitle.size()), &ptsz);
+    DWriteGetTextExtent(hdc, procTitle.c_str(), static_cast<int>(procTitle.size()), &ptsz);
     RECT pr = { rcProcCard_.left + pad, rcProcCard_.top, std::min<int>(procMaxR, rcProcCard_.left + pad + ptsz.cx + res.S(6)), rcProcCard_.top + hdrH };
-    DrawTextW(hdc, procTitle.c_str(), -1, &pr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DWriteDrawText(hdc, procTitle.c_str(), -1, &pr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, procTitle, pr);
 
     if (!topProcs_.empty() && procMaxR > pr.right + res.S(36)) {
@@ -407,7 +407,7 @@ void OverviewView::PaintBottomHeaders(HDC hdc, Gdiplus::Graphics& g) {
         SetTextColor(hdc, pal.textMuted);
         std::wstring cnt = Localization::F1W("Overview.ResultCount", std::to_wstring(topProcs_.size()));
         RECT pcr = { pr.right + res.S(6), rcProcCard_.top, procMaxR, rcProcCard_.top + hdrH };
-        DrawTextW(hdc, cnt.c_str(), -1, &pcr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, cnt.c_str(), -1, &pcr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, cnt, pcr);
     }
 
@@ -420,17 +420,17 @@ void OverviewView::PaintBottomHeaders(HDC hdc, Gdiplus::Graphics& g) {
     SetTextColor(hdc, pal.textPrimary);
     std::wstring liveTitle = Localization::TW("Overview.LiveConnections");
     SIZE ltsz{};
-    GetTextExtentPoint32W(hdc, liveTitle.c_str(), static_cast<int>(liveTitle.size()), &ltsz);
+    DWriteGetTextExtent(hdc, liveTitle.c_str(), static_cast<int>(liveTitle.size()), &ltsz);
     RECT lr = { rcLiveListCard_.left + pad, rcLiveListCard_.top, std::min<int>(liveMaxR, rcLiveListCard_.left + pad + ltsz.cx + res.S(6)), rcLiveListCard_.top + hdrH };
-    DrawTextW(hdc, liveTitle.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DWriteDrawText(hdc, liveTitle.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, liveTitle, lr);
 
     if (liveMaxR > lr.right + res.S(24)) {
-        SelectObject(hdc, res.fontSmall);
+        SelectObject(hdc, res.fontMonoSmall);
         SetTextColor(hdc, liveConns_.empty() ? pal.textMuted : acc.base);
         std::wstring liveCnt = std::to_wstring(liveSummary_.activeConnections);
         RECT lcr = { lr.right + res.S(6), rcLiveListCard_.top, liveMaxR, rcLiveListCard_.top + hdrH };
-        DrawTextW(hdc, liveCnt.c_str(), -1, &lcr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DWriteDrawText(hdc, liveCnt.c_str(), -1, &lcr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         if (host_.tooltip) host_.tooltip->RegisterIfTruncated(hdc, liveCnt, lcr);
     }
 
@@ -617,27 +617,26 @@ LRESULT OverviewView::OnTopProcCustomDraw(NMLVCUSTOMDRAW* cd) {
                 double ratio = static_cast<double>(r.TotalBytes()) / static_cast<double>(maxVal);
                 DrawStackedUsageBarCellAA(cd->nmcd.hdc, cellRc, ratio,
                     r.proxyBytes, r.directBytes, r.systemBytes, r.rejectBytes,
-                    FormatBytesW(r.TotalBytes()), host_.res->fontRegular, host_.res->dpi);
+                    FormatBytesW(r.TotalBytes()), host_.res->fontMono, host_.res->dpi);
                 VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                return CDRF_SKIPDEFAULT;
+            }
+            if (cd->iSubItem == 2) {
+                DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, FormatSharePercentW(r.sharePercent),
+                    host_.res->fontMonoSmall, bg, pal.textSecondary, DT_RIGHT, host_.res->dpi, true, 4, 8);
                 return CDRF_SKIPDEFAULT;
             }
             if (cd->iSubItem == 3 || cd->iSubItem == 4) {
-                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                 bool isDown = (cd->iSubItem == 3);
                 std::wstring txt = FormatBytesW(isDown ? r.downloadBytes : r.uploadBytes);
-                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, isDown ? host_.res->fontMedium : host_.res->fontRegular);
-                SetBkMode(cd->nmcd.hdc, TRANSPARENT);
-                SetTextColor(cd->nmcd.hdc, isDown ? pal.textPrimary : pal.textSecondary);
-                RECT tr = cellRc;
-                tr.left += host_.res->S(4);
-                tr.right -= host_.res->S(8);
-                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                SelectObject(cd->nmcd.hdc, oldF);
-                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, txt,
+                    isDown ? host_.res->fontMonoMedium : host_.res->fontMono,
+                    bg, isDown ? pal.textPrimary : pal.textSecondary, DT_RIGHT, host_.res->dpi, true, 4, 8);
                 return CDRF_SKIPDEFAULT;
             }
-            VirtualListView::ApplySubItemColors(cd, bg, (cd->iSubItem == 2) ? pal.textSecondary : pal.textBody);
-            return CDRF_NEWFONT;
+            DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, L"",
+                host_.res->fontRegular, bg, pal.textBody, DT_LEFT, host_.res->dpi, true, 8, 8);
+            return CDRF_SKIPDEFAULT;
         }
         default: return CDRF_DODEFAULT;
     }
@@ -652,12 +651,12 @@ LRESULT OverviewView::OnLiveCustomDraw(NMLVCUSTOMDRAW* cd) {
             if (liveConns_.empty()) {
                 RECT cli{};
                 GetClientRect(lvLive_, &cli);
-                int hdrH = host_.res->S(34);
+                int hdrH = host_.res->S(36);
                 RECT emp{ cli.left, cli.top + hdrH, cli.right, cli.bottom };
                 HGDIOBJ of = SelectObject(cd->nmcd.hdc, host_.res->fontSmall);
                 SetBkMode(cd->nmcd.hdc, TRANSPARENT);
                 SetTextColor(cd->nmcd.hdc, pal.textMuted);
-                DrawTextW(cd->nmcd.hdc, Localization::TW("Overview.LiveEmpty").c_str(), -1, &emp, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DWriteDrawText(cd->nmcd.hdc, Localization::TW("Overview.LiveEmpty").c_str(), -1, &emp, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(cd->nmcd.hdc, of);
             }
             return CDRF_DODEFAULT;
@@ -680,28 +679,24 @@ LRESULT OverviewView::OnLiveCustomDraw(NMLVCUSTOMDRAW* cd) {
                 return CDRF_SKIPDEFAULT;
             }
             if (cd->iSubItem == 2) {
-                VirtualListView::FillSubItemBackground(cd->nmcd.hdc, cellRc, bg);
                 bool downDom = (c.downloadRateBps > 0 && c.downloadRateBps >= c.uploadRateBps);
                 bool upOnly = (!downDom && c.uploadRateBps > 0);
                 std::wstring txt = downDom
                     ? (L"↓ " + FormatRateW(c.downloadRateBps))
                     : (upOnly ? (L"↑ " + FormatRateW(c.uploadRateBps)) : L"-");
-                HFONT useFont = downDom ? host_.res->fontMedium : host_.res->fontRegular;
+                HFONT useFont = downDom ? host_.res->fontMonoMedium : host_.res->fontMono;
                 COLORREF fg = downDom ? pal.textPrimary : (upOnly ? pal.textSecondary : pal.textMuted);
-                HGDIOBJ oldF = SelectObject(cd->nmcd.hdc, useFont);
-                SetBkMode(cd->nmcd.hdc, TRANSPARENT);
-                SetTextColor(cd->nmcd.hdc, fg);
-                RECT tr = cellRc;
-                tr.left += host_.res->S(6);
-                tr.right -= host_.res->S(6);
-                DrawTextW(cd->nmcd.hdc, txt.c_str(), -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                SelectObject(cd->nmcd.hdc, oldF);
-                VirtualListView::DrawRowBottomHairline(cd->nmcd.hdc, cellRc);
+                DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, txt, useFont, bg, fg, DT_RIGHT, host_.res->dpi, true, 6, 8);
                 return CDRF_SKIPDEFAULT;
             }
-            COLORREF fg = (cd->iSubItem == 3) ? pal.textSecondary : pal.textBody;
-            VirtualListView::ApplySubItemColors(cd, bg, fg);
-            return CDRF_NEWFONT;
+            {
+                std::wstring txt = (cd->iSubItem == 1)
+                    ? Utf8ToWide(FormatLiveEndpoint(c))
+                    : Utf8ToWide(!c.outbound.empty() ? c.outbound : c.trafficType);
+                COLORREF fg = (cd->iSubItem == 3) ? pal.textSecondary : pal.textBody;
+                DirectRender::DrawListSubItemDWrite(cd->nmcd.hdc, cellRc, txt, host_.res->fontRegular, bg, fg, DT_LEFT, host_.res->dpi, true, 8, 8);
+                return CDRF_SKIPDEFAULT;
+            }
         }
         default: return CDRF_DODEFAULT;
     }
